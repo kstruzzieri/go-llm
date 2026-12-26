@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/agent/internal/plancleanup"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -158,6 +159,11 @@ func (o *Orchestrator) recordResultWithStart(ctx context.Context, res *Result, s
 			out = ToolResult{IsError: true, Content: blockedResultContent(*block), Origin: out.Origin, RouteOutcome: out.RouteOutcome}
 			rec.IsError, rec.Blocked = true, true
 		} else if len(tags) > 0 {
+			var args json.RawMessage
+			if rec.Invoked && !out.IsError {
+				args = call.Function.Arguments
+			}
+			exposureFrom(ctx).admitWorkspace(tags, call.Function.Name, args)
 			outputCap = addSaturating(outputCap, annotateResult(&out, tags, o.ctxMgr.Mixed))
 		}
 	}
@@ -189,7 +195,7 @@ func (o *Orchestrator) recordResultWithStart(ctx context.Context, res *Result, s
 		if err := tro.OnToolResult(ctx, ToolResultEvent{
 			Step: step, Call: cloneToolCall(call), Effect: cloneEffect(effect), Result: published,
 			Denied: rec.Denied, Invoked: rec.Invoked, Latency: rec.Latency,
-			AutoApproved: rec.AutoApproved, Blocked: rec.Blocked, StartedAt: startedAt,
+			AutoApproved: rec.AutoApproved, ApprovalMode: rec.ApprovalMode, Blocked: rec.Blocked, StartedAt: startedAt,
 		}); err != nil {
 			return false, err
 		}
@@ -228,11 +234,12 @@ func appendInvokedToolCallRecord(res *Result, step int, rec ToolCallRecord, rout
 //     caller must NOT Invoke; use result directly.
 //   - result == nil: tool and effect are populated; the caller runs invokeCall.
 type preparedCall struct {
-	call   provider.ToolCall
-	tool   Tool
-	effect Effect
-	rec    ToolCallRecord
-	result *ToolResult
+	call      provider.ToolCall
+	tool      Tool
+	effect    Effect
+	rec       ToolCallRecord
+	result    *ToolResult
+	callScope string
 	// inspectResult marks a non-invoked diagnostic that includes model- or
 	// tool-derived text rather than a fixed orchestrator message.
 	inspectResult bool
@@ -288,6 +295,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 
 	effect := tool.Effect()
 	var preview, approvalKey string
+	var prefixGrant *ApprovalCandidate
 	if pt, ok := tool.(PlanningTool); ok {
 		plan, err := pt.Plan(ctx, cloneToolCall(call).Function.Arguments)
 		if err != nil {
@@ -297,6 +305,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 			return p, nil
 		}
 		effect, preview, approvalKey = plan.Effect, plan.Preview, plan.ApprovalKey
+		prefixGrant = cloneApprovalCandidate(plan.PrefixGrant)
 	}
 	effect = normalizeEffect(effect)
 	p.effect = effect // capture now so a denial (which returns before invoke) still carries the effect
@@ -305,7 +314,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 	// is raised to it unless it is plain Read or exempt by name. Checked
 	// after Plan, so a per-call effect cannot lower it.
 	if needsApproval(effect.Approval, effect.Class) || (ApprovalsSuspended(ctx) && effect.Class != Read && !strictExempt(ctx, name)) {
-		d, err := approve(ctx, approver, cloneToolCall(call), preview, approvalKey, ic.snapshot())
+		d, err := approve(ctx, approver, cloneToolCall(call), preview, approvalKey, prefixGrant, ic.snapshot())
 		if err != nil {
 			return p, err // ctx cancel / approver failure propagates
 		}
@@ -315,6 +324,9 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 			return p, nil
 		}
 		p.rec.AutoApproved = d.ViaGrant
+		if !d.ViaGrant {
+			p.rec.ApprovalMode = d.ViaMode
+		}
 	}
 	if limit, ok := gov.reserveInvocation(name); !ok {
 		p.rec.IsError = true
@@ -369,7 +381,12 @@ func (o *Orchestrator) invokeCall(ctx context.Context, tool Tool, effect Effect,
 func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call provider.ToolCall,
 	approver Approver, obs Observer, step int, gov *restraintGovernor, ic *interceptorRun) (ToolResult, Effect, ToolCallRecord, bool, time.Time, error) {
 
-	p, err := o.prepareCall(ctx, reg, call, approver, obs, step, gov, ic)
+	callCtx, _ := withToolCallScope(ctx)
+	// Planning tools always dispatch serially. Release their pending plans on
+	// every exit, even when approval, the budget or an observer prevents Invoke.
+	callCtx, cleanup := plancleanup.With(callCtx)
+	defer cleanup()
+	p, err := o.prepareCall(callCtx, reg, call, approver, obs, step, gov, ic)
 	if err != nil {
 		return ToolResult{}, p.effect, p.rec, p.inspectResult, time.Time{}, err
 	}
@@ -377,7 +394,7 @@ func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call pro
 		return *p.result, p.effect, p.rec, p.inspectResult, o.now(), nil
 	}
 	start := o.now()
-	out, err := o.invokeCall(ctx, p.tool, p.effect, p.call.Function.Arguments) // the canonical, inspected bytes
+	out, err := o.invokeCall(callCtx, p.tool, p.effect, p.call.Function.Arguments) // the canonical, inspected bytes
 	if err != nil {
 		return out, p.effect, p.rec, false, start, err
 	}
@@ -390,20 +407,41 @@ func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call pro
 	return out, p.effect, p.rec, false, start, nil
 }
 
+// cloneApprovalCandidate returns a fresh copy of c, or nil when c is nil or
+// carries an empty Key (structurally ungrantable).
+func cloneApprovalCandidate(c *ApprovalCandidate) *ApprovalCandidate {
+	if c == nil || c.Key == "" {
+		return nil
+	}
+	return &ApprovalCandidate{Key: c.Key, Label: c.Label}
+}
+
 // approve applies the fail-safe: a nil approver denies any call that reaches it
 // (read-only tools never reach it because needsApproval is false for them).
-// A RiskApprover receives the run's cumulative RiskReport snapshot (#436); a
+// A PrefixApprover receives the optional prefix-scoped ApprovalCandidate
+// alongside the exact ApprovalKey and cumulative RiskReport (ADR 0004); a
+// RiskApprover receives the run's cumulative RiskReport snapshot (#436); a
 // KeyedApprover receives the plan's structural ApprovalKey and returns the full
 // decision; a plain Approver keeps its existing signature, its bare bool
-// lifted into a decision with no grant provenance. The preview is display
-// data: every tier receives SanitizePreview(preview) (#387), so an embedded
-// approver sees the same inert text as the CLI. The key, the call and the
-// planned arguments pass through byte-identical.
-func approve(ctx context.Context, approver Approver, call provider.ToolCall, preview, approvalKey string, risk RiskReport) (ApprovalDecision, error) {
+// lifted into a decision with no grant provenance. The preview and any
+// prefixGrant.Label are display data: every tier receives SanitizePreview
+// (#387), so an embedded approver sees the same inert text as the CLI. The
+// keys, the call and the planned arguments pass through byte-identical.
+func approve(ctx context.Context, approver Approver, call provider.ToolCall, preview, approvalKey string, prefixGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
 	if approver == nil {
 		return ApprovalDecision{}, nil
 	}
 	preview = SanitizePreview(preview)
+	if pa, ok := approver.(PrefixApprover); ok {
+		var candidate *ApprovalCandidate
+		if prefixGrant != nil && prefixGrant.Key != "" {
+			candidate = &ApprovalCandidate{
+				Key:   prefixGrant.Key,
+				Label: SanitizePreview(prefixGrant.Label),
+			}
+		}
+		return pa.ApproveWithPrefix(ctx, call, preview, approvalKey, candidate, risk)
+	}
 	if ra, ok := approver.(RiskApprover); ok {
 		return ra.ApproveWithRisk(ctx, call, preview, approvalKey, risk)
 	}

@@ -219,9 +219,15 @@ func (s *Server) fimGenerator(priority provider.Priority) completion.Generator {
 // pointer and priority. Within a single GenerateStream call, fn is invoked
 // serially from a single goroutine — Provider.completeStream's stop-token
 // suppression buffer relies on this contract (see Generator interface).
+// defaultFIMStreamMaxBytes caps the aggregated text buffered by
+// mcpFIMGenerator.GenerateStream (4 MiB — far above any real inline FIM
+// completion, while preventing a runaway stream from exhausting memory).
+const defaultFIMStreamMaxBytes = 4 << 20
+
 type mcpFIMGenerator struct {
-	server   *Server
-	priority provider.Priority
+	server         *Server
+	priority       provider.Priority
+	maxStreamBytes int
 }
 
 func (g *mcpFIMGenerator) Generate(ctx context.Context, req completion.GenerateRequest) (completion.GenerateResult, error) {
@@ -256,12 +262,19 @@ func (g *mcpFIMGenerator) GenerateStream(ctx context.Context, req completion.Gen
 	if err != nil {
 		return completion.GenerateResult{}, err
 	}
+	limit := g.maxStreamBytes
+	if limit <= 0 {
+		limit = defaultFIMStreamMaxBytes
+	}
 	var (
 		full    strings.Builder
 		tokens  int
 		outcome *provider.RouteOutcome
 	)
 	streamErr := plan.ExecuteGenerateStream(ctx, func(chunk provider.GenerateResponse) error {
+		if len(chunk.Response) > limit-full.Len() {
+			return fmt.Errorf("fim: %w (max %d bytes)", provider.ErrCollectLimitExceeded, limit)
+		}
 		full.WriteString(chunk.Response)
 		// Cumulative max: providers (notably Ollama) only stamp Usage on the
 		// terminal chunk, but a future provider could stream incremental

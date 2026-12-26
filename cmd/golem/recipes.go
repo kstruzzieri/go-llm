@@ -32,6 +32,13 @@ type recipeInvocationHint struct {
 	hint    recipe.ModelHint
 }
 
+// recipeExecutionHint carries optional per-turn execution guardrails across
+// slash dispatch (#945).
+type recipeExecutionHint struct {
+	readOnly bool
+	maxSteps int
+}
+
 // discoverRecipes is dir's catalog and a diagnostic line per problem
 // candidate, as /recipes reload prints them.
 func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
@@ -368,6 +375,12 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 	}
 	if r.ModelHint != nil {
 		sess.recipeHint = &recipeInvocationHint{command: command, hint: *r.ModelHint}
+	}
+	if r.ReadOnly || r.MaxSteps > 0 {
+		sess.recipeExec = &recipeExecutionHint{
+			readOnly: r.ReadOnly,
+			maxSteps: r.MaxSteps,
+		}
 	}
 	return goal
 }

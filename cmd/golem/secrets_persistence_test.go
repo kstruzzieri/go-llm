@@ -333,7 +333,7 @@ func TestSecretInitialBlockLeavesSessionAndCheckpointEmpty(t *testing.T) {
 	writeSess, journal := newCheckpointWriteSession(t, caller, root)
 	sess.journal, sess.tools = journal, writeSess.tools
 	sess.orch = newOrchestratorFactory(caller, flags{interceptors: true}, nil, testCanaryBinding(t))()
-	sess.runtime = newTestRuntime(t, root, sess.baseSystem, sess.orch, sess.tools)
+	sess.runtime = newTestRuntimeWithStore(t, root, sess.baseSystem, sess.orch, sess.tools, sess.session.store)
 	goal := secretTestValue()
 	var out strings.Builder
 	res, err := runOnce(context.Background(), &out, nil, sess, goal, nil)

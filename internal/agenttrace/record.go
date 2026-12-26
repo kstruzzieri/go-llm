@@ -34,6 +34,9 @@ type TraceMeta struct {
 	// RecoverThinkingOnlyAnswer is agent.Request's opt-in (#767), so a replay
 	// of the recorded request keeps it.
 	RecoverThinkingOnlyAnswer bool
+	// SoftLandOnStepCap is agent.Request's opt-in (#947), so a replay of the
+	// recorded request keeps it.
+	SoftLandOnStepCap bool
 }
 
 // TraceRequest is the serialized request side of a trace.
@@ -49,6 +52,9 @@ type TraceRequest struct {
 	// RecoverThinkingOnlyAnswer is omitted when false, so a trace without the
 	// opt-in stays byte-identical.
 	RecoverThinkingOnlyAnswer bool `json:"recover_thinking_only_answer,omitempty"`
+	// SoftLandOnStepCap is omitted when false, so a trace without the opt-in
+	// stays byte-identical.
+	SoftLandOnStepCap bool `json:"soft_land_on_step_cap,omitempty"`
 }
 
 // TraceRecord is one content-full run trace (#238). It embeds agent.Result but
@@ -158,7 +164,12 @@ type toolCallSpan struct {
 	// grant (#341). Additive within SchemaVersion 2 (same rule as
 	// pressureLite's AnchorOmissions): omitempty keeps every pre-#341 span
 	// byte-identical.
-	AutoApproved bool    `json:"auto_approved,omitempty"`
+	AutoApproved bool `json:"auto_approved,omitempty"`
+	// ApprovalMode records that the approval decision came from a Permission
+	// Mode (e.g. "edit", "auto") rather than a prompt or session grant
+	// (ADR 0003). Additive within SchemaVersion 2: omitempty keeps existing
+	// spans byte-identical.
+	ApprovalMode string  `json:"approval_mode,omitempty"`
 	IsError      bool    `json:"is_error"`
 	Truncated    bool    `json:"truncated"`
 	ContentBytes int     `json:"content_bytes"`

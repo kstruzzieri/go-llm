@@ -2,12 +2,12 @@ package probers
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/responsebound"
@@ -16,6 +16,11 @@ import (
 
 // Compile-time check: the prober runs the streamed recipes.
 var _ fingerprint.CapabilityProber = (*OpenAICompatProber)(nil)
+
+// ErrToolsNotFound marks a 404 from a tools request. A gateway can lack a
+// tool-capable route for an accessible model. The error retains the HTTP
+// failure for callers that back off by status.
+var ErrToolsNotFound = errors.New("fingerprint: tools request returned HTTP 404")
 
 // ProbeCapabilities runs a streamed recipe, chat-stream or chat-stream-tools,
 // and judges the reply by the recipe's contract. Every request is a bounded
@@ -26,9 +31,10 @@ var _ fingerprint.CapabilityProber = (*OpenAICompatProber)(nil)
 // chat-stream-tools it also decides tool_call: yes when every emitted call
 // meets completeToolCall, otherwise an inconclusive attempt with one of the
 // Detail codes. A 400 or 422 on the first tools request sends a second without
-// tool_choice; on the second it records request_rejected. Any other failure,
-// and a cancelled caller, returns an error and no answers: no failure yields a
-// no. result.Requests counts the requests sent, on failure too; a request the
+// tool_choice; on the second it records request_rejected. A tools 404 returns
+// ErrToolsNotFound without retrying. Other failures and caller cancellation
+// return an error and no answers. No failure yields a no.
+// result.Requests counts the requests sent, on failure too; a request the
 // transport could not send while the call was still live (for example a
 // refused connection) is not sent.
 func (p *OpenAICompatProber) ProbeCapabilities(ctx context.Context, model string, req fingerprint.CapabilityProbeRequest) (fingerprint.CapabilityProbeResult, error) {
@@ -75,11 +81,14 @@ func (p *OpenAICompatProber) ProbeCapabilities(ctx context.Context, model string
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, wrap(ctxErr)
 		}
-		var unreadable *responsebound.RejectionReadError
-		if errors.As(err, &unreadable) {
+		status, unreadable := streamRejection(err)
+		if tools && status == http.StatusNotFound {
+			return result, wrap(fmt.Errorf("%w: %w", ErrToolsNotFound, err))
+		}
+		if unreadable {
 			return result, wrap(err)
 		}
-		if tools && rejected(err) {
+		if tools && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
 			continue
 		}
 		if errors.Is(err, bufio.ErrTooLong) {
@@ -93,14 +102,18 @@ func (p *OpenAICompatProber) ProbeCapabilities(ctx context.Context, model string
 	return result, nil
 }
 
-// rejected reports whether err carries status 400 or 422.
-func rejected(err error) bool {
-	var hs interface{ HTTPStatusCode() int }
-	if !errors.As(err, &hs) {
-		return false
+// streamRejection reports the HTTP status and whether the rejection body
+// was unreadable. A broken body precludes a retry but keeps its status.
+func streamRejection(err error) (status int, unreadable bool) {
+	var broken *responsebound.RejectionReadError
+	if errors.As(err, &broken) {
+		return broken.StatusCode, true
 	}
-	code := hs.HTTPStatusCode()
-	return code == 400 || code == 422
+	var hs interface{ HTTPStatusCode() int }
+	if errors.As(err, &hs) {
+		return hs.HTTPStatusCode(), false
+	}
+	return 0, false
 }
 
 // streamOnce sends one recipe request under its own timeout and returns the
@@ -165,7 +178,7 @@ func streamAnswers(final provider.ChatResponse, recipe fingerprint.ProbeRecipe, 
 		tool = probeYes("tool_call", fingerprint.DetailToolCalled)
 	case misidentified || complete > 0:
 		tool = toolAttempt(fingerprint.DetailToolCallInvalid)
-	case final.FinishReason == "length":
+	case final.Finish().Reason == provider.FinishLength:
 		tool = toolAttempt(fingerprint.DetailCutOff)
 	case calls > 0:
 		tool = toolAttempt(fingerprint.DetailToolCallInvalid)
@@ -192,11 +205,8 @@ func toolAttempt(detail string) fingerprint.ProbeAnswer {
 }
 
 // completeToolCall reports whether c meets the probe's certification rule:
-// the expected name, a call ID, function type, and arguments that, trimmed,
-// are a JSON object. The dispatcher checks only the name and json.Valid, so
-// this is the stricter of the two on purpose.
+// the expected name, a call ID, explicit function type, and object arguments.
 func completeToolCall(c provider.ToolCall, expectedName string) bool {
-	args := bytes.TrimSpace(c.Function.Arguments)
 	return c.Function.Name == expectedName && c.ID != "" && c.Type == "function" &&
-		len(args) > 0 && args[0] == '{' && json.Valid(args)
+		c.HasObjectArguments()
 }

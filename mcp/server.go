@@ -118,7 +118,9 @@ type Server struct {
 	legacyHTTP         *http.Client
 	activeProviders    []string
 	cfg                *config.Config
+	viewConfig         *config.Config // installed with the registry under mu, after overrides and credential lookup
 	configOrigin       config.Origin
+	credentialStore    config.CredentialStore
 	store              rag.VectorStore
 	indexer            *rag.Indexer
 	retriever          *rag.Retriever
@@ -156,6 +158,14 @@ type Option func(*Server)
 // request. Its result is authoritative, including an empty principal; errors
 // abort policy identity binding.
 type RetrievalPrincipalResolver func(context.Context, gomcp.Request) (string, error)
+
+// WithCredentialStore installs the OS credential store (or test fake) used to
+// resolve empty provider api_key fields after URL overrides under the Firn v1
+// endpoint-bound scheme (#690). OriginWorkingDir configs never consult store.
+// A nil store disables credential-store lookups.
+func WithCredentialStore(store config.CredentialStore) Option {
+	return func(s *Server) { s.credentialStore = store }
+}
 
 // WithRetrievalPrincipalResolver installs the immutable MCP trust-boundary
 // resolver used to bind retrieval policy principals.
@@ -741,6 +751,8 @@ func (s *Server) ensureModelRegistry(ctx context.Context) error {
 		RouterOptions:     routerOpts,
 		DestinationGate:   s.destGate,
 		ActiveProviders:   s.activeProviders,
+		ConfigOrigin:      s.configOrigin.Source,
+		CredentialStore:   s.credentialStore,
 	})
 	if err != nil {
 		if warmthSource != nil {
@@ -759,6 +771,9 @@ func (s *Server) ensureModelRegistry(ctx context.Context) error {
 		return nil
 	}
 	// Won: install the whole stack from THIS bundle.
+	if s.cfg != nil { // a synthesized Ollama fallback is not a loaded document
+		s.viewConfig = bundle.Config
+	}
 	s.providerRegistry = bundle.Providers
 	s.modelRegistry = bundle.Models
 	s.router = bundle.Router

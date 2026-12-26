@@ -72,12 +72,16 @@ func roleFacts(flag, role string, cfg *config.Config) []string {
 // Each successful delegate call is recorded in usage under "delegate" (ruling
 // P4-n); nil records nothing.
 func buildDelegateTool(router *provider.Router, role string, chain []string, stream func(string), usage *usageLedger) (agent.Tool, []string, error) {
+	return buildDelegateToolWithObserver(router, role, chain, stream, usage, nil)
+}
+
+func buildDelegateToolWithObserver(router *provider.Router, role string, chain []string, stream func(string), usage *usageLedger, obs *observedEvidenceRecorder) (agent.Tool, []string, error) {
 	if len(chain) == 0 {
 		return nil, nil, fmt.Errorf("golem: -delegate-role %q resolved to an empty chain", role)
 	}
 	// delegateUseCase describes the TASK, not the model; -delegate-role selects
 	// which model serves it via the StrictChain-pinned chain.
-	caller := newRouterChainCallerFor(router, chain, delegateUseCase)
+	caller := newRouterChainCallerWithObserver(router, chain, delegateUseCase, obs)
 	if usage != nil {
 		caller = delegateUsageCaller{inner: caller, usage: usage}
 	}
@@ -268,6 +272,10 @@ func resolveDispatchFanout(capacity func(provider.ModelKey) (int, bool), chain [
 // 76-347s), so golem budgets that per-task ceiling times the 4-task maximum;
 // governed fan-out only shrinks wall clock below that worst case.
 func newDispatchTool(caller agent.ModelCaller, f flags, budget agent.Budget, fan dispatchFanout, notify func(string), available []agent.Tool, canary *canaryBinding) (agent.Tool, error) {
+	return newDispatchToolWithChain(caller, f, budget, fan, notify, available, interceptorsFor(f, canary))
+}
+
+func newDispatchToolWithChain(caller agent.ModelCaller, f flags, budget agent.Budget, fan dispatchFanout, notify func(string), available []agent.Tool, chain []agent.Interceptor) (agent.Tool, error) {
 	var onChildComplete func(int, int)
 	if notify != nil {
 		onChildComplete = func(index, total int) {
@@ -280,7 +288,7 @@ func newDispatchTool(caller agent.ModelCaller, f flags, budget agent.Budget, fan
 		Concurrency:     fan.governor,
 		OnChildComplete: onChildComplete,
 		Timeout:         20 * time.Minute, // 5m per task x 4 max tasks
-	}, interceptorsFor(f, canary)...)
+	}, chain...)
 	if err != nil {
 		return nil, fmt.Errorf("golem: build dispatch tool: %w", err)
 	}
@@ -396,6 +404,21 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 	return manager, tools, nil
 }
 
+// buildCheckpointJournal constructs the durable checkpoint journal over root
+// and store, loading and authenticating the workspace signing identity. emit
+// receives the signing-identity receipt when a key is created (nil is allowed).
+func buildCheckpointJournal(ctx context.Context, root string, store *checkpointStore, getenv func(string) string, emit func(string)) (*checkpointJournal, error) {
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		return nil, fmt.Errorf("golem: build write tools: %w", err)
+	}
+	signer, verifier, err := loadMutationSigning(ctx, getenv, root, store, emit)
+	if err != nil {
+		return nil, err
+	}
+	return newCheckpointJournal(ws, store, signer, verifier), nil
+}
+
 // buildWriteTools constructs the workspace-mutating tool set plus the durable
 // checkpoint journal that backs /undo and /checkpoints (#355), both bound to
 // one Workspace over root and the workspace's leased store. Built for
@@ -403,32 +426,21 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 // REPL's /allow-write (#372). emit receives the signing-identity receipt when
 // a key is created (nil is allowed).
 func buildWriteTools(root string, store *checkpointStore, getenv func(string) string, emit func(string)) ([]agent.Tool, *checkpointJournal, error) {
-	ws, err := agenttools.NewWorkspace(root)
-	if err != nil {
-		return nil, nil, fmt.Errorf("golem: build write tools: %w", err)
-	}
-	signer, verifier, err := loadMutationSigning(context.Background(), getenv, root, store, emit)
+	journal, err := buildCheckpointJournal(context.Background(), root, store, getenv, emit)
 	if err != nil {
 		return nil, nil, err
 	}
-	journal := newCheckpointJournal(ws, store, signer, verifier)
-	return agenttools.NewMutatingTools(ws, journal), journal, nil
+	return agenttools.NewMutatingTools(journal.ws, journal), journal, nil
 }
 
-// buildTools returns golem's read-only tool set: the file tools
-// (read_file, search, glob, list) always, plus retrieve appended last when a
-// non-nil retriever tool is supplied. The retrieve argument must be a true nil
-// interface (not a typed-nil pointer) when no retriever is available; a
-// typed-nil would be treated as present.
-func buildTools(root string, retrieve agent.Tool) ([]agent.Tool, error) {
-	fileTools, err := agenttools.NewFileTools(root)
+// buildWorkspaceTools binds the CLI's file tools and inline mentions to the
+// same directory identity for the lifetime of the session.
+func buildWorkspaceTools(root string) (*agenttools.Workspace, []agent.Tool, error) {
+	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, fmt.Errorf("golem: build file tools: %w", err)
+		return nil, nil, fmt.Errorf("golem: build file tools: %w", err)
 	}
-	if retrieve != nil {
-		return append(fileTools, retrieve), nil
-	}
-	return fileTools, nil
+	return ws, agenttools.NewFileToolsForWorkspace(ws), nil
 }
 
 type embedExecutor interface {
@@ -683,7 +695,8 @@ func effectClassName(c agent.EffectClass) string {
 // (#443) plus the startup notice line. The nil check on the CONCRETE journal
 // type happens here, before it becomes an interface value: a typed-nil
 // PreparingJournal would register a promotion tool whose every write
-// crashes, so promotion exists exactly when -allow-write built a journal.
+// crashes, so promotion exists exactly when startup built a journal: under
+// -allow-write, or in a terminal Trusted session, whose journal is lazy.
 func scratchExecOptions(scratch bool, journal *checkpointJournal) (agenttools.ExecToolsOptions, string) {
 	var opts agenttools.ExecToolsOptions
 	if !scratch {

@@ -186,3 +186,109 @@ func TestCollect_ToolCalls(t *testing.T) {
 		t.Errorf("final.ToolCalls[0].Function.Name = %q, want %q", final.ToolCalls[0].Function.Name, "search")
 	}
 }
+
+func TestCollectWithLimit_ExactBoundaryPasses(t *testing.T) {
+	var forwarded int
+	wrapped, getFinal := CollectWithLimit(func(ChatResponse) error {
+		forwarded++
+		return nil
+	}, 10)
+
+	chunks := []ChatResponse{
+		{Content: "12345"},
+		{Thinking: "67890", Done: true},
+	}
+	for _, ch := range chunks {
+		if err := wrapped(ch); err != nil {
+			t.Fatalf("wrapped(%+v) error: %v", ch, err)
+		}
+	}
+	if forwarded != 2 {
+		t.Errorf("forwarded = %d, want 2", forwarded)
+	}
+	final := getFinal()
+	if final.Content != "12345" || final.Thinking != "67890" || !final.Done {
+		t.Errorf("final = %+v, want Content=12345 Thinking=67890 Done=true", final)
+	}
+}
+
+func TestCollectWithLimit_ExceedsContentThinkingOrCombined(t *testing.T) {
+	tests := []struct {
+		name   string
+		limit  int
+		chunks []ChatResponse
+	}{
+		{
+			name:  "content exceeds limit",
+			limit: 5,
+			chunks: []ChatResponse{
+				{Content: "12345"},
+				{Content: "6", Done: true},
+			},
+		},
+		{
+			name:  "thinking exceeds limit",
+			limit: 5,
+			chunks: []ChatResponse{
+				{Thinking: "1234"},
+				{Thinking: "56", Done: true},
+			},
+		},
+		{
+			name:  "combined content and thinking in one chunk exceeds limit",
+			limit: 5,
+			chunks: []ChatResponse{
+				{Content: "123", Thinking: "456", Done: true},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var forwarded int
+			wrapped, getFinal := CollectWithLimit(func(ChatResponse) error {
+				forwarded++
+				return nil
+			}, tt.limit)
+
+			var gotErr error
+			for i, ch := range tt.chunks {
+				err := wrapped(ch)
+				if i < len(tt.chunks)-1 {
+					if err != nil {
+						t.Fatalf("chunk %d unexpected error: %v", i, err)
+					}
+					continue
+				}
+				gotErr = err
+			}
+			if !errors.Is(gotErr, ErrCollectLimitExceeded) {
+				t.Fatalf("error = %v, want ErrCollectLimitExceeded", gotErr)
+			}
+			if IsInfrastructureError(gotErr) {
+				t.Errorf("IsInfrastructureError(%v) = true, want false", gotErr)
+			}
+			if forwarded != len(tt.chunks)-1 {
+				t.Errorf("forwarded = %d, want %d (offending chunk must not be forwarded)", forwarded, len(tt.chunks)-1)
+			}
+			final := getFinal()
+			if final.Done {
+				t.Errorf("final.Done = true after limit error, want false")
+			}
+			if len(final.Content)+len(final.Thinking) > tt.limit {
+				t.Errorf("accumulated bytes = %d, exceeds limit %d", len(final.Content)+len(final.Thinking), tt.limit)
+			}
+		})
+	}
+}
+
+func TestCollectWithLimit_NonPositiveUsesDefault(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		wrapped, getFinal := CollectWithLimit(nil, limit)
+		if err := wrapped(ChatResponse{Content: "ok", Done: true}); err != nil {
+			t.Fatalf("limit=%d: wrapped error: %v", limit, err)
+		}
+		if got := getFinal().Content; got != "ok" {
+			t.Errorf("limit=%d: Content = %q, want ok", limit, got)
+		}
+	}
+}

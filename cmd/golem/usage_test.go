@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -63,7 +64,7 @@ func TestCostUSD(t *testing.T) {
 }
 
 func TestLedgerRenderNoReports(t *testing.T) {
-	l := &usageLedger{}
+	l := newUsageLedger(nil)
 	l.addRun(usageRun(
 		usageStep("p/m", provider.Usage{PromptTokens: 20, CompletionTokens: 4}),
 		usageStep("p/m", provider.Usage{PromptTokens: 10, CompletionTokens: 2}),
@@ -73,7 +74,7 @@ func TestLedgerRenderNoReports(t *testing.T) {
 		"last run: input 30 tok (cached n/a), output 6 tok",
 		"est. cost: unavailable (no prices set)",
 	}
-	if got := l.render(nil); !slices.Equal(got, want) {
+	if got := l.render(); !slices.Equal(got, want) {
 		t.Fatalf("render =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -95,9 +96,9 @@ func TestLedgerRenderPartialReports(t *testing.T) {
 		}, "usage (this process): input 200 tok (60 cached, 30%), output 20 tok, 2 requests"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(nil)
 			l.addRun(usageRun(tc.steps...))
-			if got := l.render(nil)[0]; got != tc.want {
+			if got := l.render()[0]; got != tc.want {
 				t.Fatalf("line 1 = %q; want %q", got, tc.want)
 			}
 		})
@@ -107,7 +108,7 @@ func TestLedgerRenderPartialReports(t *testing.T) {
 // The display clamps per request before summing: line 1 can never show more
 // cached than input, and a negative counter counts as zero.
 func TestLedgerRenderClampsDisplayedTokens(t *testing.T) {
-	l := &usageLedger{}
+	l := newUsageLedger(nil)
 	l.addRun(usageRun(
 		usageStep("p/m", provider.Usage{PromptTokens: 100, CachedPromptTokens: 500, CachedPromptTokensReported: true, CompletionTokens: 5}),
 		usageStep("p/m", provider.Usage{PromptTokens: 100, CachedPromptTokens: 50, CachedPromptTokensReported: true, CompletionTokens: 5}),
@@ -119,7 +120,7 @@ func TestLedgerRenderClampsDisplayedTokens(t *testing.T) {
 		"usage (this process): input 200 tok (150 cached, 75%), output 10 tok, 3 requests; unreliable usage on 2 requests",
 		"last run: input 200 tok (150 cached), output 10 tok; unreliable usage on 2 requests",
 	}
-	if got := l.render(nil)[:2]; !slices.Equal(got, want) {
+	if got := l.render()[:2]; !slices.Equal(got, want) {
 		t.Fatalf("render =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -163,11 +164,11 @@ func TestLedgerLineQualifiers(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(nil)
 			for _, res := range tc.runs {
 				l.addRun(res)
 			}
-			if got := l.render(nil)[:2]; !slices.Equal(got, tc.want) {
+			if got := l.render()[:2]; !slices.Equal(got, tc.want) {
 				t.Fatalf("lines 1-2 =\n%q\nwant\n%q", got, tc.want)
 			}
 		})
@@ -208,12 +209,12 @@ func TestLedgerUnreliableConditions(t *testing.T) {
 // measurement, so the bucket is excluded and named instead.
 func TestLedgerExcludesClampedCacheWrite(t *testing.T) {
 	prices := map[string]*config.ModelPrice{"p/m": {Input: 1000, CachedInput: new(100.0), CacheWrite: new(5000.0), Output: 1000}}
-	l := &usageLedger{}
+	l := newUsageLedger(prices)
 	l.addRun(usageRun(
 		usageStep("p/m", provider.Usage{PromptTokens: 100, CachedPromptTokens: 100, CacheWriteTokens: 100}),
 		usageStep("p/m", provider.Usage{PromptTokens: 100}),
 	))
-	if got, want := l.render(prices)[2], "est. cost: $0.0000 (excludes unreliable usage: p/m)"; got != want {
+	if got, want := l.render()[2], "est. cost: $0.0000 (excludes unreliable usage: p/m)"; got != want {
 		t.Fatalf("line 3 = %q; want %q", got, want)
 	}
 }
@@ -237,11 +238,11 @@ func TestLedgerDispatchChildren(t *testing.T) {
 		{"nothing reported", silent, unreported, "usage (this process): input 600 tok (cached n/a), output 60 tok, 2 requests; dispatch children: 400 input tok, cache coverage unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(nil)
 			res := usageRun(usageStep("p/m", tc.top), usageStep("p/m", tc.top))
 			res.DescendantUsage = tc.children
 			l.addRun(res)
-			if got := l.render(nil)[0]; got != tc.want {
+			if got := l.render()[0]; got != tc.want {
 				t.Fatalf("line 1 = %q; want %q", got, tc.want)
 			}
 		})
@@ -291,9 +292,9 @@ func TestLedgerDispatchExcludesUnavailableUsage(t *testing.T) {
 			if child.i != 1 || len(res.ToolCalls) != 1 || !res.ToolCalls[0].Invoked || res.ToolCalls[0].IsError {
 				t.Fatalf("dispatch did not complete: child calls=%d, tools=%+v", child.i, res.ToolCalls)
 			}
-			ledger := &usageLedger{}
+			ledger := newUsageLedger(map[string]*config.ModelPrice{"local/fast": {Input: 1000, Output: 1000}})
 			ledger.addRun(res)
-			lines := ledger.render(map[string]*config.ModelPrice{"local/fast": {Input: 1000, Output: 1000}})
+			lines := ledger.render()
 			if lines[0] != tc.want {
 				t.Errorf("usage = %q, want %q", lines[0], tc.want)
 			}
@@ -305,8 +306,8 @@ func TestLedgerDispatchExcludesUnavailableUsage(t *testing.T) {
 }
 
 func TestLedgerLastRunAndSideTasks(t *testing.T) {
-	l := &usageLedger{}
-	if got, want := l.render(nil), []string{
+	l := newUsageLedger(nil)
+	if got, want := l.render(), []string{
 		"usage (this process): input 0 tok (cached n/a), output 0 tok, 0 requests",
 		"last run: none",
 		"est. cost: unavailable (no prices set)",
@@ -325,7 +326,7 @@ func TestLedgerLastRunAndSideTasks(t *testing.T) {
 		"side task embed: input 7 tok, output 0 tok, 1 calls",
 		"side task summarize: input 50 tok, output 5 tok, 2 calls",
 	}
-	if got := l.render(nil); !slices.Equal(got, want) {
+	if got := l.render(); !slices.Equal(got, want) {
 		t.Fatalf("render =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -346,12 +347,30 @@ func TestLedgerRenderPartialPrices(t *testing.T) {
 		}, "est. cost: $2.8000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(prices)
 			l.addRun(usageRun(tc.steps...))
-			if got := l.render(prices)[2]; got != tc.want {
+			if got := l.render()[2]; got != tc.want {
 				t.Fatalf("line 3 = %q; want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLedgerPricesCallsWithTheirOwnProfile(t *testing.T) {
+	first := newUsageLedger(map[string]*config.ModelPrice{"p/m": {Input: 2}})
+	second := first.forProfile(map[string]*config.ModelPrice{"p/m": {Input: 5}})
+	unpriced := second.forProfile(nil)
+	u := provider.Usage{PromptTokens: 1_000_000}
+	first.addRun(usageRun(usageStep("p/m", u)))
+	second.addRun(usageRun(usageStep("p/m", u)))
+	unpriced.addSide("embed", "p/m", u)
+	// A background call can report back after the active profile changed.
+	first.addSide("embed", "p/m", u)
+	second.addSide("embed", "p/m", u)
+
+	const want = "est. cost: $14.0000 (excludes unpriced: p/m (embed))"
+	if got := unpriced.render()[2]; got != want {
+		t.Fatalf("cost = %q, want %q", got, want)
 	}
 }
 
@@ -360,7 +379,7 @@ func TestLedgerRenderPartialPrices(t *testing.T) {
 // a side model as "model (task)".
 func TestLedgerCostCoversSideTasksAndNamedBuckets(t *testing.T) {
 	prices := map[string]*config.ModelPrice{"a/priced": {Input: 2, CachedInput: new(0.2), Output: 8}}
-	l := &usageLedger{}
+	l := newUsageLedger(prices)
 	res := usageRun(
 		usageStep("a/priced", provider.Usage{PromptTokens: 1_000_000, CachedPromptTokens: 500_000, CachedPromptTokensReported: true}),
 		usageStep("", provider.Usage{PromptTokens: 10, CompletionTokens: 1}),
@@ -370,7 +389,7 @@ func TestLedgerCostCoversSideTasksAndNamedBuckets(t *testing.T) {
 	l.addSide("summarize", "a/priced", provider.Usage{PromptTokens: 1_000_000})
 	l.addSide("probe", "s/m", provider.Usage{PromptTokens: 5, CompletionTokens: 1})
 	l.addSide("embed", "", provider.Usage{PromptTokens: 3})
-	if got, want := l.render(prices)[2], "est. cost: $3.1000 (excludes unpriced: dispatch children, s/m (probe), unknown)"; got != want {
+	if got, want := l.render()[2], "est. cost: $3.1000 (excludes unpriced: dispatch children, s/m (probe), unknown)"; got != want {
 		t.Fatalf("line 3 = %q; want %q", got, want)
 	}
 }
@@ -427,9 +446,9 @@ func TestLedgerRenderExcludesUnreliableUsage(t *testing.T) {
 		}, "est. cost: $1.1000 (excludes unpriced: b/unpriced, dispatch children; excludes unreliable usage: abacus/route)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(prices)
 			tc.build(l)
-			if got := l.render(prices)[2]; got != tc.want {
+			if got := l.render()[2]; got != tc.want {
 				t.Fatalf("line 3 = %q; want %q", got, tc.want)
 			}
 		})
@@ -439,22 +458,23 @@ func TestLedgerRenderExcludesUnreliableUsage(t *testing.T) {
 // The ledger is shared with background goroutines (auto-index embeddings in
 // Task 4.3); -race is the assertion.
 func TestLedgerConcurrentUse(t *testing.T) {
-	l := &usageLedger{}
+	l := newUsageLedger(map[string]*config.ModelPrice{"p/m": {Input: 1}})
+	other := l.forProfile(nil)
 	var wg sync.WaitGroup
 	for i := range 4 {
 		wg.Go(func() {
 			for range 200 {
 				if i%2 == 0 {
-					l.addSide("embed", "e/x", provider.Usage{PromptTokens: 1})
+					other.addSide("embed", "e/x", provider.Usage{PromptTokens: 1})
 				} else {
 					l.addRun(usageRun(usageStep("p/m", provider.Usage{PromptTokens: 1})))
 				}
-				_ = l.render(map[string]*config.ModelPrice{"p/m": {Input: 1}})
+				_ = l.render()
 			}
 		})
 	}
 	wg.Wait()
-	if got, want := l.render(nil)[0], "usage (this process): input 400 tok (cached n/a), output 0 tok, 400 requests"; got != want {
+	if got, want := l.render()[0], "usage (this process): input 400 tok (cached n/a), output 0 tok, 400 requests"; got != want {
 		t.Fatalf("line 1 = %q; want %q", got, want)
 	}
 }
@@ -485,8 +505,7 @@ func TestContextPrintsUsageLedger(t *testing.T) {
 			RouteOutcome: &provider.RouteOutcome{ActualModel: provider.ModelKey{Provider: "primary", Model: "m"}},
 		}}}
 		sess := newTestSession(t, caller, t.TempDir())
-		sess.usage = &usageLedger{}
-		sess.prices = map[string]*config.ModelPrice{"primary/m": {Input: 1000, Output: 2000}}
+		sess.usage = newUsageLedger(map[string]*config.ModelPrice{"primary/m": {Input: 1000, Output: 2000}})
 		if sess.obs != nil {
 			t.Fatal("fixture must run with observability off")
 		}
@@ -504,7 +523,7 @@ func TestContextPrintsUsageLedger(t *testing.T) {
 	})
 	t.Run("failed", func(t *testing.T) {
 		sess := newTestSession(t, &usageThenFailCaller{}, t.TempDir())
-		sess.usage = &usageLedger{}
+		sess.usage = newUsageLedger(nil)
 		if _, err := runOnce(t.Context(), io.Discard, nil, sess, "goal", nil); err == nil {
 			t.Fatal("runOnce succeeded; want the provider failure")
 		}
@@ -559,7 +578,7 @@ func TestUsageLedgerSurvivesModelSwitch(t *testing.T) {
 // as the run lines (no prompt, or a counter that needed a clamp). Abacus non-streaming
 // side calls send no prompt_tokens and would otherwise read "input 0 tok".
 func TestLedgerSideTaskUnreliableQualifier(t *testing.T) {
-	l := &usageLedger{}
+	l := newUsageLedger(nil)
 	l.addSide("grounding", "abacus/route", provider.Usage{CompletionTokens: 9})
 	l.addSide("grounding", "abacus/route", provider.Usage{PromptTokens: 80, CompletionTokens: 9})
 	l.addSide("probe", "abacus/route", provider.Usage{PromptTokens: 40, CachedPromptTokens: 400, CompletionTokens: 6})
@@ -569,7 +588,7 @@ func TestLedgerSideTaskUnreliableQualifier(t *testing.T) {
 		"side task probe: input 40 tok, output 6 tok, 1 calls; unreliable usage on 1 calls",
 		"side task summarize: input 300 tok, output 50 tok, 1 calls",
 	}
-	if got := l.render(nil)[3:]; !slices.Equal(got, want) {
+	if got := l.render()[3:]; !slices.Equal(got, want) {
 		t.Fatalf("side task lines =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -594,13 +613,13 @@ func TestChainEmbedderRecordsSideTaskUsage(t *testing.T) {
 		{"failed call", fakeEmbedPlan{resp: ok, err: errors.New("backend down")}, []string{}, "est. cost: $0.0000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := &usageLedger{}
+			l := newUsageLedger(prices)
 			emb := newChainEmbedder(func(context.Context, provider.RoutingRequest) (embedExecutor, error) { return tc.plan, nil }, []string{"e/x"}, l)
 			_, _ = emb.Embed(t.Context(), "e/x", []string{"q"})
-			if got := l.render(nil)[3:]; !slices.Equal(got, tc.want) {
+			if got := l.render()[3:]; !slices.Equal(got, tc.want) {
 				t.Fatalf("side task lines = %q; want %q", got, tc.want)
 			}
-			if got := l.render(prices)[2]; got != tc.wantCost {
+			if got := l.render()[2]; got != tc.wantCost {
 				t.Fatalf("line 3 = %q; want %q", got, tc.wantCost)
 			}
 		})
@@ -822,12 +841,12 @@ func writeSideTaskRunConfig(t *testing.T) (string, string) {
 	return configPath, root
 }
 
-// readyRetrieveOf returns the session's retrieve wrapper.
-func readyRetrieveOf(t *testing.T, tools []agent.Tool) *readyRetrieve {
+// liveRetrieveOf returns the session's mounted *agenttools.LiveRetrieve tool.
+func liveRetrieveOf(t *testing.T, tools []agent.Tool) *agenttools.LiveRetrieve {
 	t.Helper()
 	for _, tool := range tools {
-		if ready, ok := tool.(*readyRetrieve); ok {
-			return ready
+		if live, ok := tool.(*agenttools.LiveRetrieve); ok {
+			return live
 		}
 	}
 	t.Fatal("no retrieve tool mounted")
@@ -870,7 +889,7 @@ func TestLedgerRecordsRetrievalSideTasks(t *testing.T) {
 			err := run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex: func() func() { return func() {} },
 				afterSessionReady: func(sess *replSession) error {
-					out, err := readyRetrieveOf(t, sess.tools).Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
+					out, err := liveRetrieveOf(t, sess.tools).Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
 					if err != nil || out.IsError {
 						t.Fatalf("retrieve = %+v, %v", out, err)
 					}
@@ -914,10 +933,9 @@ func TestLedgerRecordsAutoIndexSideTasks(t *testing.T) {
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory",
 		"-no-project-context", "-no-git-context", "-no-editor", "-progressive"}, stdin, stdout, stderr, runHooks{
 		afterSessionReady: func(s *replSession) error { sess = s; return nil },
-		afterAutoIndexStart: func(_ lineSourceMode, retrieve agent.Tool, _ *feedbackService) error {
-			ready, ok := retrieve.(*readyRetrieve)
-			if !ok {
-				t.Fatalf("retrieve = %T", retrieve)
+		afterAutoIndexStart: func(_ lineSourceMode, ready *readyRetrieve, _ *feedbackService) error {
+			if ready == nil {
+				t.Fatal("retrieve controller is nil")
 			}
 			for deadline := time.Now().Add(30 * time.Second); retrieveStateOf(ready) != retrieveReady; {
 				if retrieveStateOf(ready) == retrieveFailed || time.Now().After(deadline) {
@@ -925,7 +943,7 @@ func TestLedgerRecordsAutoIndexSideTasks(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			out, err := ready.Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
+			out, err := ready.liveTool().Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
 			if err != nil || out.IsError {
 				t.Fatalf("retrieve = %+v, %v", out, err)
 			}

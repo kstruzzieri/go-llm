@@ -17,6 +17,18 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
+// buildTools mirrors the CLI's file tools plus an optional retriever for tests.
+func buildTools(root string, retrieve agent.Tool) ([]agent.Tool, error) {
+	_, tools, err := buildWorkspaceTools(root)
+	if err != nil {
+		return nil, err
+	}
+	if retrieve != nil {
+		tools = append(tools, retrieve)
+	}
+	return tools, nil
+}
+
 // stubTool is a minimal agent.Tool to stand in for retrieve.
 type stubTool struct{ name string }
 

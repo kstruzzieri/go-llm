@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -138,6 +139,7 @@ type sourceDeps struct {
 	embedder            rag.Embedder        // nil => build from the provider bundle
 	embChain            []string            // used only when embedder is non-nil
 	afterInputPreflight func()              // test-only file-change seam
+	credStore           config.CredentialStore
 }
 
 func (d sourceDeps) env() func(string) string {
@@ -149,6 +151,10 @@ func (d sourceDeps) env() func(string) string {
 
 func runSource(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer) error {
 	return runSourceWith(ctx, args, stdin, out, errOut, sourceDeps{})
+}
+
+func runSourceWithStore(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer, credStore config.CredentialStore) error {
+	return runSourceWith(ctx, args, stdin, out, errOut, sourceDeps{credStore: credStore})
 }
 
 func runSourceWith(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer, deps sourceDeps) error {
@@ -272,27 +278,31 @@ func sourceEmbedderFor(ctx context.Context, configPath, ollamaURL string, allowD
 	if deps.embedder != nil {
 		return deps.embedder, deps.embChain, func() {}, nil
 	}
-	cfg, _, err := loadConfig(configPath)
+	cfg, origin, err := loadConfig(configPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	warnLiteralAPIKeys(errOut, nil, cfg)
 	// #477: the embedding route is the command's whole reachability; admit
 	// it (allowlist only, never a prompt) before bootstrap.
 	embChain, err := embeddingChain(cfg)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	gate, netPlan, _, err := admitForSubcommand(ctx, cfg,
+	gate, netPlan, adm, err := admitForSubcommandWithStore(ctx, cfg, origin.Source, deps.credStore,
 		[]providerbootstrap.PlannedRoute{{UseCase: embeddingUseCase, Chain: embChain}},
 		providerbootstrap.PlanOptions{}, allowDest, ollamaURL, compatURLOverride{}, "source", false, errOut)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, adm.effectiveConfigForDiscovery(cfg), false, deps.credStore)
 	bundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
-		Config:            cfg,
+		Config:            bootCfg,
 		OllamaURLOverride: ollamaURL,
 		DestinationGate:   gate,
 		ActiveProviders:   netPlan.ActiveProviders,
+		ConfigOrigin:      origin.Source,
+		CredentialStore:   bootCredStore,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("golem: bootstrap providers: %w", err)

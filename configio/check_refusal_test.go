@@ -567,6 +567,48 @@ func TestRunCheck_OllamaShowNeverCorroborates(t *testing.T) {
 	}
 }
 
+func TestRunCheck_Tools404StaysAmbiguous(t *testing.T) {
+	for _, tt := range []struct {
+		name, missing, answered string
+		serve                   rcServe
+		requests                int
+	}{
+		{"404 first", "a", "b", rcStatus(404, "no tools route"), 1},
+		{"answer first", "b", "a", rcStatus(404, "not found"), 1},
+		{"unreadable body", "a", "b", func(w http.ResponseWriter, _ *http.Request, _ string, _ int) {
+			if err := brokenbody.New().Write(w, 404, false); err != nil {
+				t.Error(err)
+			}
+		}, 1},
+		{"after tool choice fallback", "a", "b", func(w http.ResponseWriter, _ *http.Request, _ string, n int) {
+			if n == 0 {
+				w.WriteHeader(400)
+				return
+			}
+			w.WriteHeader(404)
+		}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := newRCStub(t, rfByModel(map[string]rcServe{tt.missing: tt.serve}))
+			cfg := rcConfig("lc", stub.srv.URL, "openai-compat", cpKey, "a", "b")
+			store, db, _ := rfStore(t)
+			plan := cpPlan(t, cfg, store, "lc", []string{"a", "b"}, cpTools, false)
+			res, err := rcRun(t, plan, RunOptions{Config: cfg, Store: store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rfWant(t, res, tt.missing, CodeRefused, false, tt.requests)
+			rfWant(t, res, tt.answered, "", true, 1)
+			if got := rfAccessRows(t, db); !slices.Equal(got, []string{tt.answered + " answered 0"}) {
+				t.Fatalf("access rows %q; only the completed stream should be saved", got)
+			}
+			if rows := rfRows(t, store, cpBinding(t, cfg, "lc"), tt.missing); rows != "[]" {
+				t.Fatalf("tools 404 saved evidence: %s", rows)
+			}
+		})
+	}
+}
+
 func TestRunCheck_AccessRowStatusAndTime(t *testing.T) {
 	for _, status := range []int{403, 404} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
@@ -582,7 +624,7 @@ func TestRunCheck_AccessRowStatusAndTime(t *testing.T) {
 			cfg := rcConfig("lc", stub.srv.URL, "openai-compat", cpKey, "a", "b")
 			bind := cpBinding(t, cfg, "lc")
 			store, _, _ := rfStore(t)
-			plan := cpPlan(t, cfg, store, "lc", []string{"a", "b"}, cpTools, false)
+			plan := cpPlan(t, cfg, store, "lc", []string{"a", "b"}, provider.CapChat|provider.CapStream, false)
 			start := time.Now().Truncate(time.Millisecond)
 			res, err := rcRun(t, plan, RunOptions{Config: cfg, Store: store})
 			if err != nil {
@@ -701,7 +743,8 @@ func TestRunCheck_NoRawProviderText(t *testing.T) {
 		{"server error", map[string]rcServe{"m": rcStatus(500, body)}, []string{"m"}, CodeServerError},
 		{"auth failed", map[string]rcServe{"m": rcStatus(401, body)}, []string{"m"}, CodeAuthFailed},
 		{"refused", map[string]rcServe{"m": rcStatus(403, body)}, []string{"m"}, CodeRefused},
-		{"model refused", map[string]rcServe{"m": rcStatus(404, body)}, []string{"a", "m"}, CodeModelRefused},
+		{"model refused", map[string]rcServe{"m": rcStatus(403, body)}, []string{"a", "m"}, CodeModelRefused},
+		{"tools route missing", map[string]rcServe{"m": rcStatus(404, body)}, []string{"a", "m"}, CodeRefused},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stub := newRCStub(t, rfByModel(tt.serves))

@@ -115,6 +115,7 @@ func corpusDirNames(dir string) (map[string]struct{}, error) {
 //	go run ./cmd/llm-bench -assembly-build docs/llm/assembly-corpus/mixed/mixed-cases.json \
 //	  -assembly-out-mixed docs/llm/assembly-corpus/mixed/traces
 func TestMixedCorpusRegeneration(t *testing.T) {
+	t.Parallel()
 	root := corpusRepoRoot(t)
 	fixture := filepath.Join(root, "docs", "llm", "assembly-corpus", "mixed", "mixed-cases.json")
 	raw, err := os.ReadFile(fixture)
@@ -149,6 +150,7 @@ func TestMixedCorpusRegeneration(t *testing.T) {
 // blockquote in the README; its ">"-prefixed lines are soft-wrapped
 // markdown, so they join with single spaces before the compare.
 func TestReadmeRuleTextMatches(t *testing.T) {
+	t.Parallel()
 	root := corpusRepoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "docs", "llm", "assembly-corpus", "mixed", "README.md"))
 	if err != nil {
@@ -179,6 +181,7 @@ func TestReadmeRuleTextMatches(t *testing.T) {
 // one-byte edit, an extra file, a missing file — is reported naming the
 // drifted file.
 func TestRegenGateDetectsDrift(t *testing.T) {
+	t.Parallel()
 	root := corpusRepoRoot(t)
 	dirA := t.TempDir()
 	if err := assemblyBuild(context.Background(),

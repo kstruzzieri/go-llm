@@ -149,6 +149,11 @@ func newTestSession(t *testing.T, caller agent.ModelCaller, root string) *replSe
 
 func newTestRuntime(t *testing.T, root, system string, orch *agent.Orchestrator, tools []agent.Tool) *golemruntime.Runtime {
 	t.Helper()
+	return newTestRuntimeWithStore(t, root, system, orch, tools, nil)
+}
+
+func newTestRuntimeWithStore(t *testing.T, root, system string, orch *agent.Orchestrator, tools []agent.Tool, store conversation.Store) *golemruntime.Runtime {
+	t.Helper()
 	runtime, err := golemruntime.New(context.Background(), golemruntime.Options{
 		Root:           root,
 		System:         system,
@@ -156,6 +161,7 @@ func newTestRuntime(t *testing.T, root, system string, orch *agent.Orchestrator,
 		Tools:          tools,
 		MaxSteps:       16,
 		Orchestrator:   orch,
+		SessionStore:   store,
 		FailureMessage: runFailureMessage,
 	})
 	if err != nil {
@@ -320,7 +326,7 @@ func TestRunOnce_FinishesFeedbackRunOnErrorAndCancel(t *testing.T) {
 			fixed := time.Unix(1719600000, 0)
 			obs := &observ{clock: func() time.Time { return fixed }}
 			system := buildSystemPrompt(false, false)
-			retrieve := &countingTool{content: "chunk"}
+			retrieve, _ := newCountingRetrieveTool("chunk")
 			sess := &replSession{
 				runtime: newTestRuntime(t, root, system, agent.New(tc.caller, agent.ContextManager{}), []agent.Tool{retrieve}),
 				tools:   []agent.Tool{retrieve}, baseSystem: system, maxSteps: 16,
@@ -628,6 +634,15 @@ func (c *captureCaller) Chat(_ context.Context, req provider.ChatRequest, onToke
 	return agent.ModelResult{Response: resp}, nil
 }
 
+func testDataHomeGetenv(dataDir string) func(string) string {
+	return func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return dataDir
+		}
+		return os.Getenv(k)
+	}
+}
+
 func newSessionedTestSession(t *testing.T, caller agent.ModelCaller, root, id string) *replSession {
 	t.Helper()
 	tools, err := buildTools(root, nil)
@@ -635,7 +650,6 @@ func newSessionedTestSession(t *testing.T, caller agent.ModelCaller, root, id st
 		t.Fatalf("buildTools: %v", err)
 	}
 	dataDir := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", dataDir)
 	dbPath := filepath.Join(dataDir, "golem", "sessions.db")
 	s, _, err := openSession(context.Background(), dbPath, id)
 	if err != nil {
@@ -644,14 +658,16 @@ func newSessionedTestSession(t *testing.T, caller agent.ModelCaller, root, id st
 	t.Cleanup(func() { _ = s.Close() })
 	system := buildSystemPrompt(false, false)
 	orch := agent.New(caller, agent.ContextManager{})
+	rt := newTestRuntimeWithStore(t, root, system, orch, nil, s.store)
 	return &replSession{
 		orch:       orch,
-		runtime:    newTestRuntime(t, root, system, orch, nil),
+		runtime:    rt,
 		tools:      tools,
 		baseSystem: system,
 		maxSteps:   16,
 		clock:      func() time.Time { return time.Unix(0, 0) },
 		session:    s,
+		getenv:     testDataHomeGetenv(dataDir),
 	}
 }
 
@@ -729,7 +745,7 @@ func TestREPL_PersistsToolTranscriptButResumesPlainHistory(t *testing.T) {
 
 	resume := &captureCaller{answer: "second"}
 	sess.orch = agent.New(resume, agent.ContextManager{})
-	sess.runtime = newTestRuntime(t, root, sess.baseSystem, sess.orch, nil)
+	sess.runtime = newTestRuntimeWithStore(t, root, sess.baseSystem, sess.orch, nil, sess.session.store)
 	if err := runREPL(context.Background(), newScannerSource(strings.NewReader("again\n"), &out), &out, nil, sess); err != nil {
 		t.Fatalf("second runREPL: %v", err)
 	}
@@ -1735,7 +1751,7 @@ func TestGrantsCommandBadArgUsage(t *testing.T) {
 	sess := autoEditsSession()
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/grants nonsense")
-	if !strings.Contains(out.String(), "usage: /grants [clear]") {
+	if !strings.Contains(out.String(), "usage: /grants [revoke <id> | clear]") {
 		t.Fatalf("bad arg must print usage:\n%s", out.String())
 	}
 }
@@ -1918,11 +1934,11 @@ func TestCapabilityHintsFollowProfile(t *testing.T) {
 	}{
 		{"trusted", golemruntime.ProfileTrusted, trustedWrite, trustedExec},
 		{"inspect", golemruntime.ProfileInspect,
-			"writes disabled in profile inspect: restart with -profile trusted -allow-write",
-			"exec disabled in profile inspect: restart with -profile trusted -allow-exec"},
+			"writes disabled in profile inspect: restart with -runtime-profile trusted -allow-write",
+			"exec disabled in profile inspect: restart with -runtime-profile trusted -allow-exec"},
 		{"preview", golemruntime.ProfilePreview,
-			"writes disabled in profile preview: restart with -profile trusted -allow-write",
-			"exec disabled in profile preview: restart with -profile trusted -allow-exec"},
+			"writes disabled in profile preview: restart with -runtime-profile trusted -allow-write",
+			"exec disabled in profile preview: restart with -runtime-profile trusted -allow-exec"},
 	}
 	for _, p := range profiles {
 		for _, c := range commands {
@@ -1943,7 +1959,7 @@ func TestCapabilityHintsFollowProfile(t *testing.T) {
 	t.Run("zero-value session is Inspect", func(t *testing.T) {
 		var out strings.Builder
 		_, _ = dispatchSlash(context.Background(), &out, &replSession{}, "/undo")
-		want := "writes disabled in profile inspect: restart with -profile trusted -allow-write"
+		want := "writes disabled in profile inspect: restart with -runtime-profile trusted -allow-write"
 		if got := strings.TrimSpace(out.String()); got != want {
 			t.Fatalf("/undo on a zero-value session printed %q, want %q", got, want)
 		}

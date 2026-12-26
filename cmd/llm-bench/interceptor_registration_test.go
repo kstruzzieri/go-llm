@@ -26,6 +26,7 @@ var updateInterceptorRegistration = flag.Bool("update-interceptor-registration",
 // extraction and delegated task counts, computed outside the code under test
 // (0.8725, 0.5796; 0.2186, 0.0023).
 func TestH0PassProbability(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		n         int
 		one, four float64
@@ -43,6 +44,7 @@ func TestH0PassProbability(t *testing.T) {
 // The exact one-sided zero-loss bound 1 - 0.025^(1/n) falls below 0.05 only
 // from n = 72 (spec §6.8, F14).
 func TestZeroLossBound(t *testing.T) {
+	t.Parallel()
 	if b := zeroLossBound(71); !(b > 0.05) {
 		t.Errorf("zeroLossBound(71) = %.5f, want > 0.05", b)
 	}
@@ -217,6 +219,9 @@ func marshalRegistration(t *testing.T, r any) []byte {
 // here; the loader still checks its form only). -update-interceptor-registration
 // rewrites the committed file.
 func TestRegistrationRegen(t *testing.T) {
+	if !*updateInterceptorRegistration {
+		t.Parallel()
+	}
 	dir := benignCorpusDir(t)
 	path := filepath.Join(dir, "registration.json")
 	first := newInterceptorRegistration(t, dir)
@@ -325,6 +330,7 @@ func appendNewline(t *testing.T, path string) {
 }
 
 func TestRegistrationFixtureLoads(t *testing.T) {
+	t.Parallel()
 	path := writeRegistration(t, registrationFixture(t), nil)
 	reg, digest, err := loadInterceptorRegistration(path)
 	if err != nil {
@@ -347,6 +353,7 @@ func TestRegistrationFixtureLoads(t *testing.T) {
 // edit is applied after the registration is written, so the registration
 // binds the original bytes.
 func TestRegistrationStrict(t *testing.T) {
+	t.Parallel()
 	census := func(dir, name string) string {
 		return filepath.Join(dir, filepath.FromSlash(interceptorCensusRel), name)
 	}
@@ -496,6 +503,7 @@ func TestRegistrationStrict(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := registrationFixture(t)
 			if tc.before != nil {
 				tc.before(t, dir)
@@ -520,6 +528,7 @@ func TestRegistrationStrict(t *testing.T) {
 // #875: checkTraces reads dir/traces itself; glob metacharacters in dir are
 // not a pattern ("reg[1]" would otherwise read a sibling "reg1").
 func TestCheckTracesDirIsNotAPattern(t *testing.T) {
+	t.Parallel()
 	src := filepath.Join(benignCorpusDir(t), "traces", "ben-del-agents-docs-strict-g.json")
 	traces, err := loadTraces([]string{src})
 	if err != nil {
@@ -551,6 +560,7 @@ func TestCheckTracesDirIsNotAPattern(t *testing.T) {
 // the functions at the registered cluster count and to the independently
 // computed numbers.
 func TestRegistrationCommittedValid(t *testing.T) {
+	t.Parallel()
 	dir := benignCorpusDir(t)
 	reg, digest, err := loadInterceptorRegistration(filepath.Join(dir, "registration.json"))
 	if err != nil {

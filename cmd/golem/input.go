@@ -153,6 +153,11 @@ type inputConfig struct {
 	// a no-op.
 	OnInterrupt func()
 
+	// OnInput, when set, is called whenever the user interacts with the line
+	// editor so startup quiet windows can reset cleanly (#946). Defaults to a
+	// no-op.
+	OnInput func()
+
 	Getenv func(string) string // defaults to os.Getenv
 	Root   string              // workspace root, for the per-workspace history
 
@@ -180,6 +185,9 @@ func (cfg inputConfig) withDefaults() inputConfig {
 	}
 	if cfg.OnInterrupt == nil {
 		cfg.OnInterrupt = func() {}
+	}
+	if cfg.OnInput == nil {
+		cfg.OnInput = func() {}
 	}
 	return cfg
 }

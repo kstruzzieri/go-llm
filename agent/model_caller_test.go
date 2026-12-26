@@ -32,6 +32,28 @@ func TestModelCallCapabilities(t *testing.T) {
 	}
 }
 
+func TestUseCaseRequirements(t *testing.T) {
+	want := map[string]provider.Capability{
+		"agent":      provider.CapChat | provider.CapStream | provider.CapToolCall,
+		"planning":   provider.CapChat | provider.CapStream | provider.CapToolCall,
+		"chat":       provider.CapChat | provider.CapStream,
+		"analysis":   provider.CapChat | provider.CapStream,
+		"embedding":  provider.CapEmbed,
+		"completion": provider.CapGenerate | provider.CapInsert,
+	}
+	got := UseCaseRequirements()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("UseCaseRequirements() = %v, want %v", got, want)
+	}
+	// Mutating the returned map must not affect later calls.
+	got["agent"] = 0
+	got["custom"] = provider.CapChat
+	delete(got, "completion")
+	if fresh := UseCaseRequirements(); !reflect.DeepEqual(fresh, want) {
+		t.Fatalf("UseCaseRequirements() after caller mutation = %v, want %v", fresh, want)
+	}
+}
+
 // fakePlan emits two content deltas then a Done chunk carrying RouteOutcome.
 type fakePlan struct {
 	outcome *provider.RouteOutcome

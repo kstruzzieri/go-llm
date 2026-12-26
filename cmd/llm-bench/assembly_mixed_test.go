@@ -74,6 +74,7 @@ func mustMixedReport(t *testing.T, arts []Artifact, labels []Label) *AssemblyRep
 }
 
 func TestTraceValidatesMixedAssemblyModes(t *testing.T) {
+	t.Parallel()
 	valid := func(mode AssemblyMode, mut func(*AssemblyEval)) Trace {
 		return mixedArtifact("case-1", mode, "m", mut).Trace
 	}
@@ -134,6 +135,7 @@ func TestTraceValidatesMixedAssemblyModes(t *testing.T) {
 // one artifact set: pairing must key on (kind, pair, model) and complete both
 // pairs in separate sections without collision.
 func TestAssemblyReportKindKeyedPairing(t *testing.T) {
+	t.Parallel()
 	ids := []string{"c1", "c2"}
 	f := assemblyArtifact("case-0", AssemblyFlat, "m", 1000, ids)
 	p := assemblyArtifact("case-0", AssemblyProgressive, "m", 500, ids)
@@ -169,6 +171,7 @@ func TestAssemblyReportKindKeyedPairing(t *testing.T) {
 // TestAssemblyReportInvalidPairContract: a bad pair is excluded WITH a reason
 // and the report still emits with every other pair intact.
 func TestAssemblyReportInvalidPairContract(t *testing.T) {
+	t.Parallel()
 	arts, labels := appendMixedPairs(nil, nil, "m", 0, 2, 0.5, 1.0, nil)
 
 	// Cross-kind mode split: flat arm + mixed arm under one PairID.
@@ -276,6 +279,7 @@ func TestAssemblyReportInvalidPairContract(t *testing.T) {
 // float64(-0.10) drift to -0.0999999999999999084, so no constructed label
 // set can produce that CI bound through the bootstrap.
 func TestAssemblyReportRuleV2Boundaries(t *testing.T) {
+	t.Parallel()
 	buildReport := func(legacyQ, mixedQ float64) AssemblyMixedModelReport {
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, legacyQ, mixedQ, nil)
 		return mustMixedReport(t, arts, labels).LegacyMixedModels[0]
@@ -340,6 +344,7 @@ func TestAssemblyReportRuleV2Boundaries(t *testing.T) {
 // integrity (scenario-family clusters resample as a unit), and the
 // pooled-CI-only contract for per-stratum entries.
 func TestAssemblyReportStratifiedBootstrap(t *testing.T) {
+	t.Parallel()
 	build := func(clustered bool) ([]Artifact, []Label) {
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, 58, 0.5, 1.0, nil)
 		// Two strongly-negative twin pairs in conversation_only (the
@@ -425,6 +430,7 @@ func TestAssemblyReportStratifiedBootstrap(t *testing.T) {
 }
 
 func TestAssemblyReportCompleteness(t *testing.T) {
+	t.Parallel()
 	exclusionsOf := func(lm AssemblyMixedModelReport) map[string]string {
 		got := map[string]string{}
 		for _, e := range lm.Exclusions {
@@ -434,6 +440,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	}
 
 	t.Run("insufficient corpus below pooled floor", func(t *testing.T) {
+		t.Parallel()
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs-1, 0.5, 1.0, nil)
 		lm := mustMixedReport(t, arts, labels).LegacyMixedModels[0]
 		if lm.Pairs != assemblyMixedMinimumPairs-1 || lm.Decision != "insufficient-corpus" {
@@ -443,6 +450,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("stratum floor", func(t *testing.T) {
+		t.Parallel()
 		// 60 pooled, but one registered stratum holds only 11: move pair
 		// mx-000 out of conversation_only into memory_only (11 vs 13).
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, func(i int, ae *AssemblyEval) {
@@ -458,6 +466,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("absent registered stratum trips the stratum floor", func(t *testing.T) {
+		t.Parallel()
 		// 60 pooled and every PRESENT stratum holds >= 12, but
 		// chain_retention is entirely absent (its pairs folded into
 		// conversation_only). The registered set demands all five.
@@ -474,6 +483,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("unregistered stratum is excluded, never pooled", func(t *testing.T) {
+		t.Parallel()
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, nil)
 		il := mixedArtifact("pair-invented", AssemblyLegacy, "m", func(ae *AssemblyEval) { ae.Stratum = "shallow" })
 		im := mixedArtifact("pair-invented", AssemblyMixed, "m", func(ae *AssemblyEval) { ae.Stratum = "shallow" })
@@ -493,6 +503,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("missing scenario family is excluded", func(t *testing.T) {
+		t.Parallel()
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, nil)
 		nl := mixedArtifact("pair-nofam", AssemblyLegacy, "m", func(ae *AssemblyEval) { ae.ScenarioFamily = "" })
 		nm := mixedArtifact("pair-nofam", AssemblyMixed, "m", func(ae *AssemblyEval) { ae.ScenarioFamily = "" })
@@ -512,6 +523,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("one unlabeled built pair gates the whole verdict", func(t *testing.T) {
+		t.Parallel()
 		// 61 built non-control pairs, 60 labeled: completeness is EVERY
 		// eligible pair labeled, so one unlabeled pair means
 		// incomplete-labeling regardless of the floors being met.
@@ -534,6 +546,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("structural exclusions never trip incomplete-labeling", func(t *testing.T) {
+		t.Parallel()
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, nil)
 		// Missing-arm pair, its lone arm UNLABELED: a capture gap, not a
 		// labeling gap.
@@ -566,6 +579,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("cluster diversity floor", func(t *testing.T) {
+		t.Parallel()
 		// Fold conversation_only's 12 pairs into 5 families (3/3/3/2/1):
 		// floors all pass, but 5 distinct clusters < the registered 6.
 		fam := []int{0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4}
@@ -582,6 +596,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 	})
 
 	t.Run("oversized cluster is excluded loudly", func(t *testing.T) {
+		t.Parallel()
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, nil)
 		// Four extra pairs sharing one family in one stratum: one past the
 		// registered cap of 3, so ALL four pairs leave, listed.
@@ -613,6 +628,7 @@ func TestAssemblyReportCompleteness(t *testing.T) {
 // paired, never counted toward completeness) and control pairs are excluded
 // from the verdict CI (flipping their labels cannot move the CI or status).
 func TestAssemblyReportAuxModes(t *testing.T) {
+	t.Parallel()
 	build := func(controlLegacyQ, controlMixedQ float64) ([]Artifact, []Label) {
 		arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, nil)
 		for _, pair := range []string{"ct-000", "ct-001"} {
@@ -695,6 +711,7 @@ func TestAssemblyReportAuxModes(t *testing.T) {
 // more than one stratum cannot cluster-within-stratum; every pair it touches
 // is excluded with a structural reason instead of silently splitting.
 func TestAssemblyReportScenarioFamilyCrossesStrata(t *testing.T) {
+	t.Parallel()
 	arts, labels := appendMixedPairs(nil, nil, "m", 0, 58, 0.5, 1.0, nil)
 	for i, stratum := range []string{"conversation_only", "memory_only"} {
 		pair := fmt.Sprintf("xf-%03d", i)
@@ -737,6 +754,7 @@ func TestAssemblyReportScenarioFamilyCrossesStrata(t *testing.T) {
 }
 
 func TestMedianOf(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		xs   []float64
@@ -761,6 +779,7 @@ func TestMedianOf(t *testing.T) {
 // set inside arm_pressure and no pressure-flavored key anywhere else — a
 // cross-arm cause-diff field has nowhere to hide.
 func TestAssemblyReportNoCrossArmCauseDiff(t *testing.T) {
+	t.Parallel()
 	arts, labels := appendMixedPairs(nil, nil, "m", 0, assemblyMixedMinimumPairs, 0.5, 1.0, func(_ int, ae *AssemblyEval) {
 		if ae.Mode == AssemblyLegacy {
 			ae.ShedMessages, ae.ShedBytes, ae.PressureLevel = 10, 2000, "high"
@@ -851,6 +870,7 @@ func TestAssemblyReportNoCrossArmCauseDiff(t *testing.T) {
 // tail = C(10,8)+C(10,9)+C(10,10) = 45+10+1 = 56; p = 2*56/2^10 =
 // 112/1024 = 0.109375 (every term exactly representable in float64).
 func TestSignTestTwoSidedP(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		wins, n int
 		want    float64
@@ -924,6 +944,7 @@ func fcRowFor(arts []Artifact, pair, preference string) FCPreference {
 }
 
 func TestAssemblyForcedChoiceSection(t *testing.T) {
+	t.Parallel()
 	arts, labels := fcReportFixture()
 	report := func(prefs []FCPreference) *AssemblyReport {
 		t.Helper()
@@ -1174,6 +1195,7 @@ func TestAssemblyForcedChoiceSection(t *testing.T) {
 // separate. Equal-to-zero endpoints are therefore a scheme-distinguishing
 // pin, not a tautology.
 func TestAssemblyStratifiedClusterCIFixedWeights(t *testing.T) {
+	t.Parallel()
 	cluster := func(size int, d float64) []float64 {
 		c := make([]float64, size)
 		for i := range c {
@@ -1199,6 +1221,7 @@ func TestAssemblyStratifiedClusterCIFixedWeights(t *testing.T) {
 // band — including the exact upper end when removing the only negative
 // group leaves a uniform +0.5 corpus (every replicate exactly 0.5).
 func TestAssemblyReportClusterDiagnostics(t *testing.T) {
+	t.Parallel()
 	// 58 pairs of +0.5 (round-robin strata, singleton families), then 2
 	// pairs of -1.0 sharing twin_group tg-x across two strata: 60 pairs,
 	// 12 per stratum, 60 singleton clusters, 59 independence groups.

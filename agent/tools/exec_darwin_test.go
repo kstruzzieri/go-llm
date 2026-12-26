@@ -2699,8 +2699,9 @@ func TestSeatbeltAbandonedStartJoinsCleanup(t *testing.T) {
 // never registered, so command_status cannot show its note; start_command's
 // canceled result must, on the plain and the scratched path.
 func TestSeatbeltAbandonedStartNoteReachesStartResult(t *testing.T) {
-	for _, scratch := range []bool{false, true} {
-		t.Run(fmt.Sprintf("scratch=%t", scratch), func(t *testing.T) {
+	// Short names: t.TempDir puts them in the path replacedNote must fit.
+	for name, scratch := range map[string]bool{"plain": false, "scratch": true} {
+		t.Run(name, func(t *testing.T) {
 			b, _ := testSeatbeltBackend(t, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

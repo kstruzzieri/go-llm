@@ -41,11 +41,12 @@ type verifierNotice struct {
 // screenBudget is the credential screen's time budget for the verifier's
 // workspace (zero: the default); it comes from -credential-screen-budget only.
 //
-// It has exactly two call sites, both REPL-only: startup under f.allowWrite
-// (AFTER mode normalization: applyOneShotMode clears the flag, and task,
-// planning and Agentflow modes reject it outright) and the REPL's
-// /allow-write (#372). Together those keep every non-interactive mode from
-// reading the file at all; do not add a third site outside the REPL.
+// Its call sites are REPL-only: startup when writes are mounted (a terminal
+// Trusted session, -allow-write or -mode edit|auto, AFTER mode normalization:
+// applyOneShotMode clears the flag, and task, planning and Agentflow modes
+// reject it outright) and the late mounts in mount.go (#372). Together those
+// keep every one-shot and Agentflow run from reading the file at all; do not
+// add a site outside the REPL.
 func buildVerifier(root string, policy agenttools.SandboxConfig, screenBudget time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 	// disabled is the notice for err; invalid says .golem.json itself did
 	// not load, otherwise its command could not be prepared.

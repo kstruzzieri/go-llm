@@ -192,6 +192,22 @@ func runBudgetStopped(ctx context.Context) bool {
 	return ok && b.stopped()
 }
 
+// descendantSnapshot returns a mutex-protected copy of accumulated descendant
+// usage mid-turn, or nil when no descendant usage has been recorded (#946).
+func (b *runBudget) descendantSnapshot() *provider.Usage {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	snapshot := b.descendants
+	hasSuccessfulDescendant := b.descendantSucceeded
+	b.mu.Unlock()
+	if snapshot == (provider.Usage{}) && !hasSuccessfulDescendant {
+		return nil
+	}
+	return &snapshot
+}
+
 func (b *runBudget) close() *provider.Usage {
 	b.mu.Lock()
 	b.closed = true

@@ -64,6 +64,7 @@ type ChatResponse struct {
 	Model              string      `json:"model"`
 	Message            ChatMessage `json:"message"`
 	Done               bool        `json:"done"`
+	DoneReason         string      `json:"done_reason,omitempty"`
 	TotalDuration      int64       `json:"total_duration,omitempty"`       // nanoseconds
 	EvalCount          int         `json:"eval_count,omitempty"`           // tokens generated
 	EvalDuration       int64       `json:"eval_duration,omitempty"`        // nanoseconds for generation
@@ -112,6 +113,7 @@ type GenerateResponse struct {
 	Model         string `json:"model"`
 	Response      string `json:"response"`
 	Done          bool   `json:"done"`
+	DoneReason    string `json:"done_reason,omitempty"`
 	TotalDuration int64  `json:"total_duration,omitempty"`
 	EvalCount     int    `json:"eval_count,omitempty"`
 	EvalDuration  int64  `json:"eval_duration,omitempty"`

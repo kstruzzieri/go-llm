@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
 )
 
@@ -103,12 +104,38 @@ func (r *renderer) OnStep(_ context.Context, e agent.StepEvent) error {
 	if e.RouteOutcome != nil {
 		model = e.RouteOutcome.ActualModel.String()
 	}
-	line := fmt.Sprintf("%s · %.1fs · ctx %.0f%% · step %d/%d",
-		model, lat, e.Pressure.UsedPct*100, e.Index+1, r.maxSteps)
+	stepLabel := fmt.Sprintf("step %d/%d", e.Index+1, r.maxSteps)
+	if r.maxSteps > 0 && e.Index >= r.maxSteps {
+		stepLabel = "wrap-up"
+	}
+	line := fmt.Sprintf("%s · %.1fs · ctx %.0f%% · %s",
+		model, lat, e.Pressure.UsedPct*100, stepLabel)
 	return r.writeDim(line)
 }
 
-func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration) {
+// footerCheckpoint describes a sealed turn checkpoint to surface in the footer.
+type footerCheckpoint struct {
+	ID    int64
+	Files int
+}
+
+// formatSavedCheckpointHint renders the post-turn undo reminder for a sealed
+// checkpoint. It never suggests "/undo <ID>" because /undo <N> reverts N turns.
+func formatSavedCheckpointHint(cp footerCheckpoint) string {
+	if cp.ID <= 0 || cp.Files <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s changed · checkpoint #%d saved · /undo to revert",
+		plural(cp.Files, "file", "files"), cp.ID)
+}
+
+func (r *renderer) checkpointHint(cp footerCheckpoint) {
+	if hint := formatSavedCheckpointHint(cp); hint != "" {
+		_ = r.writeDim(hint)
+	}
+}
+
+func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration, prices map[string]*config.ModelPrice, cp ...footerCheckpoint) {
 	_ = r.flushPending()
 	_ = r.markdown.Finish()
 	// #767: a turn with no answer says so, whatever its stop reason.
@@ -116,13 +143,8 @@ func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration) {
 	if strings.TrimSpace(res.Answer) == "" {
 		prefix = "no answer"
 	}
-	line := fmt.Sprintf("%s · %s · %.1fs · %d tok",
-		prefix, plural(len(res.Steps), "step", "steps"), elapsed.Seconds(), res.Usage.TotalTokens)
-	if res.Usage.CachedPromptTokensReported {
-		// Cache hits are shown only when the backend measured them, so a
-		// backend that reports nothing keeps its footer unchanged.
-		line += fmt.Sprintf(" (%d cached)", res.Usage.CachedPromptTokens)
-	}
+	line := fmt.Sprintf("%s · %s · %.1fs · %s",
+		prefix, plural(len(res.Steps), "step", "steps"), elapsed.Seconds(), formatTurnFooterMetrics(res, prices))
 	// Both events re-render earlier request bytes, so each one explains a
 	// prompt-cache miss; a run with neither keeps its footer unchanged.
 	var compactions, rotations int
@@ -150,6 +172,9 @@ func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration) {
 		line += "  stopped: " + res.StopReason.String()
 	}
 	_ = r.writeDim(line)
+	if len(cp) > 0 {
+		r.checkpointHint(cp[0])
+	}
 }
 
 func (r *renderer) writeDim(line string) error {

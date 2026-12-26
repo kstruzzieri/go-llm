@@ -1,6 +1,6 @@
 # Containment mutation ledger (#452)
 
-Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 553 entries: 548 guard and five effect-detection entries.
+Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 562 entries, comprising 557 guard and five effect-detection entries.
 
 The original #777 and #789 history is preserved by tag `archive/pr-797-before-restack-254431e` at `254431e5f65387835807392d76739e472777c519`. PR #792 was squash-merged, and #797 was then rebased onto that squash; the baseline hashes below still name the original tested revisions. Fetch the archive with `git fetch origin tag archive/pr-797-before-restack-254431e` before reproducing those entries. Do not substitute the rebased commit hashes for the recorded baselines.
 
@@ -14436,3 +14436,73 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (0.01s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestAdmitRootsBwrap/runtime_dirs` and `TestAdmitRootsBwrap/under_a_runtime_dir` (`sandbox_policy_test.go:499: admitRootsFor("/run/user/1000/gnupg") = <nil>, want reason "broad"`), and `TestBuildBwrapArgsDeclaredRootRejections/runtime_dirs` and `/under_runtime` (`bwrap_test.go:667: accepted invalid declared root "/run/user/1000/gnupg"`). Restored: pass (0.01s).
 - Kind: guard
 - Notes: The patch drops the `/run/user` subtree from the Linux broad-root rule, which covers the runtime directory's default place when `XDG_RUNTIME_DIR` is unset (M-557 covers a relocated one). The rule's neighbours stay admissible: `/run/media/u/disk/go` and `/run/username` are checked not broad in the same test.
+
+## M-559 — A network-allowed native command must return foreign output
+- Affected refs: STRICT-10: `TestSandboxCommandExposure`, `TestSandboxJobOutputOrigin`. STRICT-11: `TestStrictModeEvaluationNative`, `TestNativeCommandExposureHeadless`
+- Baseline: #819 worktree on `b1ff358a` with the implementation and tests in this change
+- Platform: darwin/arm64, go1.27.1
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1 go test -count=1 -timeout 120s -run '^(TestSandboxCommandExposure|TestSandboxJobOutputOrigin|TestStrictModeEvaluationNative|TestNativeCommandExposureHeadless)$' ./agent/tools ./cmd/golem`
+- Patch applied to a copy via `go test -overlay` for the mutant only:
+  ```diff
+  --- a/agent/tools/sandbox.go
+  +++ b/agent/tools/sandbox.go
+  @@ -279 +279 @@
+  -		return agent.OriginForeign
+  +		return agent.OriginUnknown
+  ```
+- Baseline and replay: Both packages passed. The mutant failed all four tests. The strict run reported `fresh prompts = 0, denied runs = 0, original runs = 2, want 1, 1, 1`. Both job readers returned `origin = unknown, want foreign`. On Seatbelt, `/grants` stayed clean, the second probe reported `listener received 1 connection(s), want 0`, and the headless repeat ran. Both packages passed again without the overlay.
+- Kind: guard
+- Notes: Dispatch falls back to the workspace declaration when the per-call origin is unset. The TCP probe verifies the effect of losing the first command’s provenance.
+
+## M-560 — A background read retains the job’s effective policy
+- Affected refs: STRICT-10: `TestSandboxJobOutputOrigin`
+- Baseline: #819 worktree on `b1ff358a` with the implementation and tests in this change
+- Platform: darwin/arm64, go1.27.1
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1 go test -count=1 -timeout 120s -run '^TestSandboxJobOutputOrigin$' ./agent/tools`
+- Patch applied to a copy via `go test -overlay` for the mutant only:
+  ```diff
+  --- a/agent/tools/background_manager.go
+  +++ b/agent/tools/background_manager.go
+  @@ -293 +293 @@
+  -		origin:    backend.approval.outputOrigin(),
+  +		origin:    m.backend.approval.outputOrigin(),
+  ```
+- Baseline and replay: Passed before and after the overlay in the M-559 selection. The mutant failed for both sandbox policies, with and without scratch. Both `command_status` and `command_tail` reported `job 1: origin = foreign, want workspace`.
+- Kind: guard
+- Notes: The manager allows network, but the second job was launched on its denied variant. Both jobs are read after completion. The test uses bound policy fixtures and synthetic output.
+
+## M-561 — A command that ran and failed keeps its launch policy's origin
+- Affected refs: STRICT-10: `TestSandboxCommandExposure`
+- Baseline: #819 worktree on `15837cde` with the review fixes in this change
+- Platform: darwin/arm64, go1.27.1
+- Profile / command: darwin-host / `go test -count=1 -timeout 120s -run '^(TestSandboxCommandExposure|TestSandboxJobOutputOrigin)$' ./agent/tools`
+- Patch applied to a copy via `go test -overlay` for the mutant only:
+  ```diff
+  --- a/agent/tools/exec.go
+  +++ b/agent/tools/exec.go
+  @@ -573 +573,3 @@
+  -	out.Origin = pp.sandbox.outputOrigin()
+  +	if runErr == nil {
+  +		out.Origin = pp.sandbox.outputOrigin()
+  +	}
+  ```
+- Baseline and replay: Both tests passed. The mutant failed `TestSandboxCommandExposure` in 12 leaves: both network-allowed policies, strict on and off, for each of `end=timeout`, `end=canceled` and `end=failed` without scratch. Each reported `exposure = {Recorded:true Foreign:false Unknown:false First:}`, and the strict leaves reported no fresh prompt and two runs on the network-allowed backend. Both tests passed again without the overlay.
+- Kind: guard
+- Notes: The patch restores the first version of this change, which set the origin only on a result that carried output. A server can stall a command until its timeout, so the way a command ends must not decide whether it counts. The scratch path stamps every outcome at one site, which M-559 covers.
+
+## M-562 — A stop result reads with the job's origin
+- Affected refs: STRICT-10: `TestSandboxJobOutputOrigin`
+- Baseline: #819 worktree on `15837cde` with the review fixes in this change
+- Platform: darwin/arm64, go1.27.1
+- Profile / command: darwin-host / `go test -count=1 -timeout 120s -run '^(TestSandboxCommandExposure|TestSandboxJobOutputOrigin)$' ./agent/tools`
+- Patch applied to a copy via `go test -overlay` for the mutant only:
+  ```diff
+  --- a/agent/tools/background_tools.go
+  +++ b/agent/tools/background_tools.go
+  @@ -599 +599 @@
+  -	return agent.ToolResult{Content: content, Truncated: truncated, Origin: origin}, nil
+  +	return agent.ToolResult{Content: content, Truncated: truncated}, nil
+  ```
+- Baseline and replay: Both tests passed. The mutant failed `TestSandboxJobOutputOrigin` in all 10 leaves with `stop_command job 0: origin = unknown`, where the network-allowed leaves want `foreign` and the others `workspace`. Both tests passed again without the overlay.
+- Kind: guard
+- Notes: `stop_command` reports the state, exit code and notes that `command_status` reports for the same job. With no origin set, dispatch falls back to the tool's workspace declaration and the read leaves the conversation clean.

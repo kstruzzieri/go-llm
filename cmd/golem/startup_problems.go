@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
@@ -623,9 +624,10 @@ func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []at
 
 // bootstrapIssue is one provider bootstrap warning as facts (#857 C4-C6):
 // op "register" is a provider that could not be set up, cause its safe
-// words; an empty op is a warning golem cannot classify; any other op is a
-// failed model listing, lookup its failure. purposes are the request
-// purposes the provider was admitted for.
+// words; op "credential" is an OS credential store lookup failure, cause its
+// bounded secret-free summary; an empty op is a warning golem cannot classify;
+// any other op is a failed model listing, lookup its failure. purposes are the
+// request purposes the provider was admitted for.
 type bootstrapIssue struct {
 	provider, op string
 	lookup       lookupDetail
@@ -644,9 +646,33 @@ func bootstrapIssues(warns []error, purposes func(provider string) []string, res
 			continue
 		}
 		bi := bootstrapIssue{provider: pw.Provider, op: pw.Op}
-		if pw.Op == "register" {
+		switch pw.Op {
+		case "register":
 			bi.cause = safeCause(pw.Err)
-		} else {
+		case "credential":
+			isLocal := false
+			if resolve != nil {
+				if ep, ok := resolve(pw.Provider); ok && ep.BaseURL != "" {
+					if d, err := provider.NewDestination(pw.Provider, ep.BaseURL); err == nil && d.IsLocal() {
+						isLocal = true
+					}
+				}
+			}
+			switch {
+			case errors.Is(pw.Err, config.ErrCredentialAccessDenied):
+				bi.cause = "access denied or OS credential store locked"
+			case errors.Is(pw.Err, config.ErrCredentialStoreUnavailable):
+				if isLocal {
+					continue
+				}
+				bi.cause = "OS credential store unavailable"
+			default:
+				if isLocal {
+					continue
+				}
+				bi.cause = "OS credential store lookup failed"
+			}
+		default:
 			bi.lookup, bi.purposes = lookupDetailFor(resolve, pw.Provider, "", pw.Err), purposes(pw.Provider)
 		}
 		out = append(out, bi)
@@ -677,6 +703,15 @@ func bootstrapProblems(issues []bootstrapIssue, chain []chainOutcome, rf repairF
 				headline:    parts(field(bi.provider), " could not be set up"),
 				consequence: "Requests routed to " + name + " fail.",
 				fix:         parts("check ", field(bi.provider), "'s entry", inConfig(rf)),
+				detail:      bi.cause,
+			})
+			continue
+		}
+		if bi.op == "credential" {
+			problems = append(problems, attentionEntry{
+				headline:    parts(field(bi.provider), " could not read its api_key from the OS credential store"),
+				consequence: "Requests to " + name + " will run without a stored key.",
+				fix:         parts("unlock or allow access to the OS credential store, or configure a ${NAME} api_key", inConfig(rf)),
 				detail:      bi.cause,
 			})
 			continue

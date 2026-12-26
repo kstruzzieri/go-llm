@@ -66,6 +66,54 @@ func acquireFlockLease(path string) (*flockLease, error) {
 	return lease, nil
 }
 
+// acquireSharedFlockIfExists takes a non-blocking shared lock on an existing
+// lock file without creating or modifying it. A missing file returns (nil, nil);
+// active exclusive contention returns errIndexWriterLeaseHeld; non-regular
+// files or identity swaps are refused.
+func acquireSharedFlockIfExists(path string) (*flockLease, error) {
+	linfo, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("golem: stat lease %s: %w", path, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("golem: unsafe lease %s", path)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("golem: open lease %s: %w", path, err)
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		closeErr := wrapLeaseCloseError(f.Close())
+		return nil, errors.Join(fmt.Errorf("golem: stat open lease %s: %w", path, err), closeErr)
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		closeErr := wrapLeaseCloseError(f.Close())
+		return nil, errors.Join(fmt.Errorf("golem: unsafe lease %s", path), closeErr)
+	}
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	lock := kernel32.NewProc("LockFileEx")
+	lease := &flockLease{file: f, unlock: kernel32.NewProc("UnlockFileEx")}
+	r1, _, callErr := lock.Call(
+		f.Fd(), lockfileFailImmediately, 0,
+		^uintptr(0), ^uintptr(0), uintptr(unsafe.Pointer(&lease.overlapped)),
+	)
+	if r1 == 0 {
+		closeErr := wrapLeaseCloseError(f.Close())
+		if errors.Is(callErr, errorLockViolation) {
+			return nil, errors.Join(errIndexWriterLeaseHeld, closeErr)
+		}
+		return nil, errors.Join(fmt.Errorf("golem: lock lease %s: %w", path, callErr), closeErr)
+	}
+	return lease, nil
+}
+
 func wrapLeaseCloseError(err error) error {
 	if err == nil {
 		return nil

@@ -30,11 +30,15 @@ type modelsRegistry interface {
 	ExplainToolCall(ctx context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error)
 }
 
-// reportedModelsCancellation preserves the context error after runModels has
-// printed its cancellation line.
+// reportedModelsCancellation preserves the context error after a capability
+// check or startup has printed its cancellation line.
 type reportedModelsCancellation struct{ error }
 
 func (e *reportedModelsCancellation) Unwrap() error { return e.error }
+
+func capabilitySignalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
 
 // runModels is the `golem models` entry point: resolve the agent chain and
 // print each entry's capabilities + tool_call provenance, after checking the
@@ -42,9 +46,13 @@ func (e *reportedModelsCancellation) Unwrap() error { return e.error }
 // under its own interrupt handling: Ctrl-C or SIGTERM cancels a check in
 // flight, so nothing more is sent, and prints one "cancelled" line.
 func runModels(ctx context.Context, args []string, out, errOut io.Writer) error {
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	return runModelsWithStore(ctx, args, out, errOut, nil)
+}
+
+func runModelsWithStore(ctx context.Context, args []string, out, errOut io.Writer, credStore config.CredentialStore) error {
+	ctx, stop := capabilitySignalContext(ctx)
 	defer stop()
-	err := runModelsCommand(ctx, args, out, errOut)
+	err := runModelsCommand(ctx, args, out, errOut, credStore)
 	if cancelled := ctx.Err(); cancelled != nil && (err == nil || errors.Is(err, cancelled)) {
 		_, _ = fmt.Fprintln(errOut, "cancelled")
 		return &reportedModelsCancellation{cancelled}
@@ -54,7 +62,7 @@ func runModels(ctx context.Context, args []string, out, errOut io.Writer) error 
 
 // runModelsCommand builds the real providerbootstrap deps then delegates
 // rendering to runModelsWith.
-func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer, credStore config.CredentialStore) error {
 	var (
 		configPath string
 		rootFlag   string
@@ -117,6 +125,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 			return err
 		}
 	}
+	warnLiteralAPIKeys(errOut, nil, cfg)
 
 	root, err := filepath.Abs(rootFlag)
 	if err != nil {
@@ -150,7 +159,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if explicitURL != "" && targetOK {
 		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
-	gate, netPlan, adm, err := admitForSubcommand(ctx, cfg, routes,
+	gate, netPlan, adm, err := admitForSubcommandWithStore(ctx, cfg, origin.Source, credStore, routes,
 		providerbootstrap.PlanOptions{CapabilityProbes: !jsonOut},
 		allowDest, ollamaURL, override, "models", false, errOut)
 	if err != nil {
@@ -206,19 +215,23 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		}
 	}
 
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, adm.effectiveConfigForDiscovery(cfg), backendRes.source == "discovered", credStore)
 	bundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
-		Config:                          cfg,
+		Config:                          bootCfg,
 		OllamaURLOverride:               ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		EvidenceLog:                     evidenceLog,
 		DestinationGate:                 gate,
 		ActiveProviders:                 netPlan.ActiveProviders,
+		ConfigOrigin:                    origin.Source,
+		CredentialStore:                 bootCredStore,
 	})
 	if err != nil {
 		return modelsPhaseError("the providers could not be started", "bootstrap providers: %w", err)
 	}
 	defer func() { _ = bundle.Close() }()
+	warnBundleCredentialWarnings(errOut, nil, bundle.Effective, bundle.Warnings)
 
 	// #477 D8: the agent chain comes from the frozen route, never
 	// re-resolved after admission.
@@ -242,7 +255,11 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return renderModelsJSON(out, modelsJSONInput(doc, inv))
+		// Retain document provenance, but describe the endpoint and credential
+		// that actually produced this inventory, including URL overrides.
+		in := modelsJSONInput(doc, inv)
+		in.Doc.Config = bundle.Config
+		return renderModelsJSON(out, in)
 	}
 
 	var checks *modelsCheck
@@ -295,9 +312,11 @@ func runModelsWith(
 		_, _ = fmt.Fprintln(out, "configure a defaults.agent chain in models.json to list per-entry capabilities.")
 		return nil
 	}
+	var checkErr error
 	if checks != nil {
-		if err := checks.run(ctx, chain, errOut); err != nil {
-			return err
+		checkErr = checks.run(ctx, chain, errOut)
+		if checkErr != nil && !errors.Is(checkErr, errAllCheckPlansRefused) {
+			return checkErr
 		}
 	}
 
@@ -309,7 +328,7 @@ func runModelsWith(
 		key, parsed := parseSelector(sel)
 		if !parsed {
 			// Bare selector: no single provider/model to explain per-entry.
-			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", displayField(sel))
+			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", quotedField(sel))
 			continue
 		}
 		entry := chainOutcome{selector: sel, key: key}
@@ -339,7 +358,10 @@ func runModelsWith(
 		}
 		_, _ = fmt.Fprintln(out, renderModelLine(sel, key, exp, cfg, now))
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkErr
 }
 
 // modelsLookupText is a failed request's bounded detail, or a fixed sentence
@@ -358,7 +380,7 @@ func modelsLookupText(l lookupDetail) string {
 // the roles that named it when known; any other failure gives its bounded
 // detail, or a fixed sentence. Each field is cleaned once.
 func modelsFailedRow(o chainOutcome) string {
-	row := cappedField(o.selector) + "\t"
+	row := cappedQuotedField(o.selector) + "\t"
 	if o.cause != outcomeNotListed {
 		return row + "lookup failed: " + modelsLookupText(o.lookup)
 	}
@@ -378,7 +400,7 @@ func modelsFailedRow(o chainOutcome) string {
 // another role declares caps for the same key) and a remediation hint line.
 // The selector is cleaned once.
 func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExplanation, cfg *config.Config, now time.Time) string {
-	line := fmt.Sprintf("%s\tcaps=%s\t%s", displayField(sel), exp.Caps.String(), toolCallField(exp, now))
+	line := fmt.Sprintf("%s\tcaps=%s\t%s", quotedField(sel), exp.Caps.String(), toolCallField(exp, now))
 	if opts := samplingDefaultsForKey(cfg, key); opts != nil {
 		if field := samplingDefaultsField(opts); field != "" {
 			line += "\t" + field

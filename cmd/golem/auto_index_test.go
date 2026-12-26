@@ -166,7 +166,7 @@ func newAutoIndexTestJob(root, dbPath string, emb rag.Embedder, notices *[]strin
 		workspaceID: "workspace:k",
 		embedder:    emb,
 		embChain:    []string{"ollama/nomic"},
-		ready:       newReadyRetrieve(warmingRetrieveMessage),
+		ready:       newReadyRetrieve(),
 		notice:      func(s string) { *notices = append(*notices, s) },
 
 		openRetriever: realReadOnlyOpen(dbPath),
@@ -184,7 +184,7 @@ func installActiveTestReader(t *testing.T, ready *readyRetrieve, dbPath string) 
 		t.Fatal(err)
 	}
 	reader.bindGeneration(dbPath, "workspace:k", gen)
-	if !ready.install(reader, "active") {
+	if !ready.install(reader) {
 		t.Fatal("install active reader")
 	}
 	return gen
@@ -250,7 +250,7 @@ func TestRunAutoIndex_PolicyFailuresDetach(t *testing.T) {
 			if job.ready.hasReader() {
 				t.Error("affected failure retained local reader")
 			}
-			result, _ := job.ready.Invoke(context.Background(), nil)
+			result, _ := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 			assertNamesFileTools(t, result.Content)
 			if strings.Contains(strings.Join(notices, "\n"), indexPolicyCandidate()) {
 				t.Error("notice exposed candidate")
@@ -266,7 +266,8 @@ func TestRunAutoIndex_PolicyFailuresDetach(t *testing.T) {
 			} else if err != nil || !pointer.Retired {
 				t.Error("affected failure retained active pointer")
 			}
-			if !job.ready.install(newRetrievalReader(&countingTool{content: "replacement"}, nil), "replacement") {
+			replTool, _ := newCountingRetrieveTool("replacement")
+			if !job.ready.install(newRetrievalReader(replTool, nil)) {
 				t.Error("affected failure permanently disabled replacement")
 			}
 		})
@@ -295,7 +296,7 @@ func TestAutoIndex_ManagedIdentityOnBuildAndAdoption(t *testing.T) {
 			if err := retireActiveGeneration(context.Background(), dbPath, "workspace:k"); err != nil {
 				t.Fatal(err)
 			}
-			result, _ := job.ready.Invoke(context.Background(), nil)
+			result, _ := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 			if job.ready.hasReader() {
 				t.Error("installed managed reader ignored pointer retirement")
 			}
@@ -341,11 +342,11 @@ func TestRunAutoIndex_RebuiltStoreUsesBorrowedFeedbackWeighter(t *testing.T) {
 		root: root, dbPath: dbPath, workspaceID: "workspace:k",
 		cfg: cfg, router: router, embedder: autoIndexTestEmbedder("embed-test/a", ""),
 		embChain: []string{"embed-test/a"}, weighter: weighter,
-		ready: newReadyRetrieve(warmingRetrieveMessage), notice: func(s string) { notices = append(notices, s) },
+		ready: newReadyRetrieve(), notice: func(s string) { notices = append(notices, s) },
 	}
 
 	runAutoIndex(context.Background(), job)
-	result, err := job.ready.Invoke(context.Background(), json.RawMessage(`{"query":"find A"}`))
+	result, err := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"find A"}`))
 	if err != nil || result.IsError {
 		t.Fatalf("Invoke = %+v, %v; notices=%v", result, err, notices)
 	}
@@ -794,8 +795,9 @@ func TestRunAutoIndex_RetrieverOpenFailureDoesNotPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ready := newReadyRetrieve(warmingRetrieveMessage)
-	ready.install(newRetrievalReader(&countingTool{content: "old"}, nil), "old")
+	ready := newReadyRetrieve()
+	oldTool, _ := newCountingRetrieveTool("old")
+	ready.install(newRetrievalReader(oldTool, nil))
 	var notices []string
 	job := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &notices)
 	job.ready = ready
@@ -811,7 +813,7 @@ func TestRunAutoIndex_RetrieverOpenFailureDoesNotPublish(t *testing.T) {
 	if !bytes.Equal(gotPointer, wantPointer) {
 		t.Fatal("retriever open failure changed the active generation pointer")
 	}
-	result, err := ready.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	result, err := ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil || result.Content != "old" {
 		t.Fatalf("active reader after failed replacement = %+v, %v", result, err)
 	}
@@ -865,8 +867,9 @@ func TestRunAutoIndex_ServesActiveWhileBlockedThenPublishesAndSwaps(t *testing.T
 		t.Fatal(err)
 	}
 
-	ready := newReadyRetrieve(warmingRetrieveMessage)
-	ready.install(newRetrievalReader(&countingTool{content: "old"}, nil), "old")
+	ready := newReadyRetrieve()
+	oldTool, _ := newCountingRetrieveTool("old")
+	ready.install(newRetrievalReader(oldTool, nil))
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	emb := rag.EmbedderFunc(func(_ context.Context, _ string, inputs []string) (rag.EmbedResult, error) {
@@ -889,18 +892,19 @@ func TestRunAutoIndex_ServesActiveWhileBlockedThenPublishesAndSwaps(t *testing.T
 		if err != nil {
 			return nil, vsDecision{}, rag.StoreStats{}, errors.Join(err, store.Close())
 		}
-		return newOwnedRetrievalReader(&countingTool{content: "new"}, store), vsDecision{}, stats, nil
+		newTool, _ := newCountingRetrieveTool("new")
+		return newOwnedRetrievalReader(newTool, store), vsDecision{}, stats, nil
 	}
 	done := make(chan struct{})
 	go func() { runAutoIndex(context.Background(), job); close(done) }()
 	<-entered
-	result, err := ready.Invoke(context.Background(), json.RawMessage(`{"query":"during"}`))
+	result, err := ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"during"}`))
 	if err != nil || result.Content != "old" {
 		t.Fatalf("retrieval during refresh = %+v, %v", result, err)
 	}
 	close(release)
 	<-done
-	result, err = ready.Invoke(context.Background(), json.RawMessage(`{"query":"after"}`))
+	result, err = ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"after"}`))
 	if err != nil || result.Content != "new" {
 		t.Fatalf("retrieval after swap = %+v, %v", result, err)
 	}
@@ -942,8 +946,9 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 		}
 	})
 
-	ready := newReadyRetrieve(warmingRetrieveMessage)
-	ready.install(newRetrievalReader(&countingTool{content: "active"}, nil), "active")
+	ready := newReadyRetrieve()
+	activeTool, _ := newCountingRetrieveTool("active")
+	ready.install(newRetrievalReader(activeTool, nil))
 	var embedCalls atomic.Int32
 	emb := rag.EmbedderFunc(func(context.Context, string, []string) (rag.EmbedResult, error) {
 		embedCalls.Add(1)
@@ -1046,7 +1051,7 @@ func TestRunAutoIndex_AdoptedStoreUsesBorrowedFeedbackWeighter(t *testing.T) {
 		root: root, dbPath: dbPath, workspaceID: "workspace:k",
 		cfg: cfg, router: router, embedder: autoIndexTestEmbedder("embed-test/a", ""),
 		embChain: []string{"embed-test/a"}, weighter: weighter,
-		ready: newReadyRetrieve(warmingRetrieveMessage), notice: func(s string) { notices = append(notices, s) },
+		ready: newReadyRetrieve(), notice: func(s string) { notices = append(notices, s) },
 	}
 	done := make(chan struct{})
 	go func() { runAutoIndex(context.Background(), job); close(done) }()
@@ -1059,7 +1064,7 @@ func TestRunAutoIndex_AdoptedStoreUsesBorrowedFeedbackWeighter(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("adoption did not finish")
 	}
-	result, err := job.ready.Invoke(context.Background(), json.RawMessage(`{"query":"find A"}`))
+	result, err := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"find A"}`))
 	if err != nil || result.IsError {
 		t.Fatalf("Invoke = %+v, %v; notices=%v", result, err, notices)
 	}
@@ -1202,12 +1207,12 @@ func TestAutoIndexHumanLineErrnoOnly(t *testing.T) {
 		if len(notices) != 1 || notices[0] != want {
 			t.Fatalf("notices = %q, want [%q]", notices, want)
 		}
-		res, err := job.ready.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+		res, err := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 		if err != nil || res.IsError {
 			t.Fatalf("Invoke = %+v, %v; want a non-error result", res, err)
 		}
-		if want := "retrieve: the workspace auto-index failed (golem index: corpus not usable (sources=0, vector spaces=[], legacy=false); not writing index marker); use read_file, search, glob, and list instead."; res.Content != want {
-			t.Errorf("model text = %q, want %q", res.Content, want)
+		if res.Content != testUnavailableRetrieveMessage {
+			t.Errorf("model text = %q, want %q", res.Content, testUnavailableRetrieveMessage)
 		}
 	})
 	for _, c := range hostileCorpus() {

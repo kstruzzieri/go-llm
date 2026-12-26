@@ -521,6 +521,9 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, run r
 		if names := cfg.APIKeyRefNames(p); len(names) > 0 {
 			return "$" + strings.Join(names, ", $"), false
 		}
+		if cfg.APIKeyFromStore(p) {
+			return "the OS credential store", false
+		}
 		return "", cfg != nil && cfg.Providers[p].APIKey != ""
 	}
 	rf.explicitCapsFor = func(k provider.ModelKey) bool { return explicit[k] }
@@ -1059,6 +1062,8 @@ func inconclusiveWords(check provider.ToolCallEvidence) string {
 		return "the model's call did not match the check's rules"
 	case fingerprint.DetailCheckFailed:
 		return "the check request failed before it settled anything"
+	case provider.DetailCredentialCooldown:
+		return "an earlier request with this credential failed, so this check was skipped"
 	}
 	return ""
 }

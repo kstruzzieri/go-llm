@@ -190,6 +190,13 @@ type ToolCall struct {
 	Function ToolCallFunction `json:"function"`
 }
 
+// HasObjectArguments reports whether the arguments form a complete JSON
+// object. Adapters may preserve incomplete JSON as a quoted string.
+func (c ToolCall) HasObjectArguments() bool {
+	args := bytes.TrimSpace(c.Function.Arguments)
+	return len(args) > 0 && args[0] == '{' && json.Valid(args)
+}
+
 // ToolCallFunction holds the name and parsed arguments of a tool call.
 type ToolCallFunction struct {
 	Index     int             `json:"index"`
@@ -241,9 +248,9 @@ type ChatResponse struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	Done      bool       `json:"done"`
 	Partial   bool       `json:"partial,omitempty"`
-	// FinishReason is the server's reason the generation ended ("stop",
-	// "length", "tool_calls", ...), set only by the openai-compat provider
-	// and empty on a cancelled partial.
+	// FinishReason maps finish_reason or done_reason to a known reason or
+	// "unknown". Empty when unreported or on a cancelled partial. Use Finish
+	// to distinguish those cases from a reported but unknown reason.
 	FinishReason string        `json:"finish_reason,omitempty"`
 	Usage        Usage         `json:"usage,omitempty"`
 	Latency      LatencyInfo   `json:"latency,omitempty"`
@@ -271,11 +278,14 @@ type GenerateRequest struct {
 
 // GenerateResponse is the provider-agnostic response from text generation.
 type GenerateResponse struct {
-	Model        string                `json:"model"`
-	Provider     string                `json:"provider"`
-	Response     string                `json:"response"`
-	Done         bool                  `json:"done"`
-	Partial      bool                  `json:"partial,omitempty"`
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+	Response string `json:"response"`
+	Done     bool   `json:"done"`
+	Partial  bool   `json:"partial,omitempty"`
+	// FinishReason has the same mapping as ChatResponse.FinishReason.
+	// Use Finish for the classification and reporting flag.
+	FinishReason string                `json:"finish_reason,omitempty"`
 	Usage        Usage                 `json:"usage,omitempty"`
 	Latency      LatencyInfo           `json:"latency,omitempty"`
 	Confidence   *CompletionConfidence `json:"confidence,omitempty"`

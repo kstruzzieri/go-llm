@@ -318,6 +318,7 @@ func TestProjectTrustPersistentLifecycle(t *testing.T) {
 			sess, caller := newTrustSession(t, "session-guidance")
 			saved := newSessionedTestSession(t, caller, sess.root, "workspace:current")
 			sess.session = saved.session
+			sess.runtime = newTestRuntimeWithStore(t, sess.root, sess.baseSystem, sess.orch, nil, sess.session.store)
 			if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other", Title: "other", Messages: []conversation.Message{{Role: "user", Content: "hi"}}}); err != nil {
 				t.Fatal(err)
 			}

@@ -8,13 +8,18 @@ reference.
 
 ## Prerequisites
 
-1. **Go 1.27+** installed
+1. **Go 1.27.0 or later** installed. Use Go 1.27.5 for development to match CI and releases.
 2. A model backend — one of:
    - **llama.cpp** (recommended) — `llama-server` per model, exposing the OpenAI-compatible API
    - **Ollama** (alternative) — running locally ([install](https://ollama.com/download))
    - **A hosted OpenAI-compatible API** — no local model needed; see
      [Running Golem against a hosted API](#running-golem-against-a-hosted-api)
 3. Models available to your backend (see [Model Configuration](#model-configuration))
+
+The `go` directive in [go.mod](../go.mod) sets the library minimum. The
+`toolchain` directive recommends Go 1.27.5 when working in this checkout.
+It does not raise the minimum for modules that import go-llm. Run `go version`
+in the checkout to check which compiler Go selected.
 
 ## Install
 
@@ -286,8 +291,11 @@ golem -config models.json
 Expansion happens when the config file loads and fails fast if the variable is
 unset or empty — it never falls back to the literal `${...}` string, and the
 error names the provider and variable, never the secret value. Never commit a
-literal key to a config file. Expansion applies only to file-loaded configs;
-a `config.Config` built programmatically keeps `api_key` as written.
+literal key to a config file. Plain-text literal keys still load so existing
+configs keep working, but Golem prints a startup warning on stderr naming each
+provider with a plain-text `api_key` and pointing to `${NAME}`. Expansion
+applies only to file-loaded configs; a `config.Config` built programmatically
+keeps `api_key` as written.
 
 A `models.json` that Golem finds only because it is in the working directory
 cannot use `${ENV_VAR}` keys: loading it fails with `key_reference_refused`
@@ -322,11 +330,17 @@ the config elsewhere. Literal keys and the user config are unchanged.
   matching inconclusive attempt suppresses automatic checks for 24 hours (5
   minutes for the `check_failed` attempt a check leaves when it sent a request
   and then failed with a server error, its own timeout, or a broken or
-  oversized reply; a 4xx leaves none); answers in the old `capability_probes`
-  table no longer count. The startup view, `-v` and `/status` name the reason
+  oversized reply). A sent automatic check that gets HTTP 401, 403, 404
+  or 429 starts a separate five-minute cooldown for that credential,
+  endpoint and model. The next run can check a fallback. Changing credentials
+  or running `golem models -probe-all` or `-reprobe` bypasses that cooldown.
+  Answers in the old `capability_probes` table no longer count.
+  The startup view, `-v` and `/status` name the reason
   an inconclusive attempt recorded and when its cooldown ends (see
   [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
-  also ignores stored answers. Declaring `capabilities` explicitly (as in the
+  also ignores stored answers; what your real model turns prove is still
+  recorded there, with no extra request (see
+  [What Golem calls](golem.md#what-golem-calls)). Declaring `capabilities` explicitly (as in the
   example above) makes the check unnecessary: an explicit declaration is
   authoritative and no check is sent.
 - `-base-url` — overrides the primary openai-compat agent provider's base URL.
@@ -358,9 +372,10 @@ server without `/v1/completions` is fine — the Router never sends it
 unsupported requests.
 
 RAG is optional. To index and use `retrieve`, add a hosted embedding model
-(`"type": "embedding"`) and set `defaults.embedding` to it, and start golem with
-`-profile trusted` or a retrieval opt-in (`-progressive`, `-grounding` or
-`-rag-db`), because the default Inspect profile mounts no `retrieve` tool. Without
+(`"type": "embedding"`) and set `defaults.embedding` to it, and start golem
+on an interactive terminal. Piped input and `-p` start in the Inspect profile,
+which mounts no `retrieve` tool, so there add `-runtime-profile trusted` or a
+retrieval opt-in (`-progressive`, `-grounding` or `-rag-db`). Without
 an embedding model, golem runs with file tools only.
 
 ### Verify the setup

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 func TestDuration_UnmarshalJSON(t *testing.T) {
@@ -839,6 +841,20 @@ func TestProviderFor(t *testing.T) {
 	}
 }
 
+func TestProviderConfig_ObservedProviderEndpoint(t *testing.T) {
+	pc := ProviderConfig{
+		BaseURL:   "https://api.example.test",
+		APIFormat: "openai-compat",
+		APIKey:    "sk-synthetic",
+	}
+	var iface provider.ObservedProviderConfig = pc
+	baseURL, apiFormat, apiKey := iface.ObservedProviderEndpoint()
+	if baseURL != pc.BaseURL || apiFormat != pc.APIFormat || apiKey != pc.APIKey {
+		t.Fatalf("ObservedProviderEndpoint() = (%q, %q, %q), want (%q, %q, %q)",
+			baseURL, apiFormat, apiKey, pc.BaseURL, pc.APIFormat, pc.APIKey)
+	}
+}
+
 func TestMustLoad_Panics(t *testing.T) {
 	defer func() {
 		if r := recover(); r == nil {
@@ -990,7 +1006,7 @@ func TestExpandAPIKeyRefs(t *testing.T) {
 					}
 				})
 			}
-			got, _, _, err := expandAPIKeyRefs(tc.provider, tc.value, os.LookupEnv)
+			got, _, _, _, err := expandAPIKeyRefs(tc.provider, tc.value, os.LookupEnv)
 			if tc.wantErr != "" {
 				if err == nil || !contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)

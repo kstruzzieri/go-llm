@@ -116,7 +116,7 @@ func (t *EditFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPla
 		return agent.ToolPlan{Effect: eff}, err
 	}
 	key, reason := t.ws.fileToolApprovalKey(ctx, args.Path)
-	t.store(ContentHash(raw), pendingPlan{
+	t.store(ctx, ContentHash(raw), pendingPlan{
 		path:         args.Path,
 		priorContent: before,
 		priorExists:  true,
@@ -141,7 +141,7 @@ func (t *EditFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolR
 	if err != nil {
 		return errResult(err.Error()), nil
 	}
-	pp, ok := t.consume(ContentHash(raw))
+	pp, ok := t.consume(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("mutation preview missing; retry"), nil
 	}

@@ -11,7 +11,7 @@ A local-first LLM toolkit and terminal coding agent for Go. Run models through *
 
 Use it directly in a terminal through **Golem**, the bundled coding agent ([full guide](docs/golem.md)); expose it as a standalone [MCP server](#mcp-server); or embed the Go packages in your own application ([library reference](docs/library.md)). Pure Go with minimal dependencies (no CGo).
 
-**v0.9.0 release notes** — [changelog](CHANGELOG.md#090---2026-12-11) · [consumer upgrade notes](https://github.com/kstruzzieri/go-llm/blob/develop/docs/releases/v0.9.0.md). Available versions and binaries are listed on the [releases page](https://github.com/kstruzzieri/go-llm/releases); a changelog stamp alone does not publish a version.
+**v0.10.0 release notes** — [changelog](CHANGELOG.md#0100---2026-12-25) · [consumer upgrade notes](docs/releases/v0.10.0.md). Available versions and binaries are listed on the [releases page](https://github.com/kstruzzieri/go-llm/releases); a changelog stamp alone does not publish a version.
 
 ## Contents
 
@@ -27,7 +27,7 @@ Use it directly in a terminal through **Golem**, the bundled coding agent ([full
 ### What's included
 
 - **Model backends** — `openai-compat` provider (llama.cpp / vLLM / LM Studio) and a native Ollama REST client: chat, completions, embeddings, model management, tool calling, streaming
-- **Golem terminal agent** — read-only Inspect profile by default, with persistent per-workspace sessions, project-context trust, `/consult` to an external subscription CLI, and destination admission that shows reachable remote model endpoints before provider traffic; the Trusted profile (`-profile trusted`, or any opt-in flag) adds automatic workspace RAG retrieval and approval-gated write/exec with session grants, background jobs and signed mutation receipts
+- **Golem terminal agent** — approval-gated writes and commands on an interactive terminal (`/mode plan|ask|edit|auto`) and a read-only Inspect profile for piped and `-p` runs, with persistent per-workspace sessions, project-context trust, `/consult` to an external subscription CLI, and destination admission that shows reachable remote model endpoints before provider traffic; the Trusted profile (the terminal default, `-runtime-profile trusted`, or any opt-in flag) adds automatic workspace RAG retrieval, session grants, background jobs and signed mutation receipts
 - **Execution sandboxing** — deny-default sandbox backends for the exec tools in `agent/`: macOS Seatbelt (`sandbox-exec` per-invocation profiles scoping writes to the workspace plus a private temp directory and reads to reviewed system roots, any host-declared read-only toolchain roots, the workspace and that temp) and Linux Bubblewrap (fresh user/mount/pid namespaces per invocation, network unshared unless allowed). Selecting a runtime the host cannot enforce fails closed. Golem runs Trusted commands on the host by default; `-sandbox seatbelt` or `-sandbox bwrap` runs them, scratch execution and post-write verification under these backends ([details](docs/golem.md#native-command-sandbox--sandbox))
 - **Zero-trust agent runtime** — tool-observation fencing, always-on argument guards and egress labels in Golem (opt-in for library callers), opt-in injection and secret detectors (`-interceptors`, [why opt-in](docs/security/interceptor-defaults-decision.md)), signed agent-memory provenance, and an offline audit verifier
 - **RAG pipeline** — code-aware chunking, SQLite vector store with hybrid search, concurrent `.gitignore`-aware indexing, context-building retrieval
@@ -40,7 +40,7 @@ Package-by-package map: [docs/library.md#packages](docs/library.md#packages).
 
 ## Requirements
 
-- Go 1.27+
+- Go 1.27.0 or later for library consumers. Use Go 1.27.5 to match CI and release builds.
 - A local model backend (choose one or run both side by side):
   - **llama.cpp** (recommended) — `llama-server` exposing its OpenAI-compatible API
   - **Ollama** — running locally (default: `http://localhost:11434`)
@@ -77,11 +77,12 @@ Start your configured model backend first. The checked-in `models.json` defaults
 golem -root /path/to/project
 ```
 
-Golem starts in the read-only Inspect profile: it can inspect files, search the workspace, route through the configured `agent` model chain, and keep a persistent per-workspace session; retrieval, memory tools, writes and commands need the Trusted profile ([runtime profiles](docs/golem.md#runtime-profiles)). `/help` lists every command. Opt in to project mutation explicitly (these flags select Trusted):
+On an interactive terminal Golem starts in the Trusted profile with mode `ask`: it can search the workspace, index it for retrieval when an embedding model is configured, and propose writes and commands that each wait for your approval ([runtime profiles](docs/golem.md#runtime-profiles)). Piped and `-p` runs start in the read-only Inspect profile. `/help` lists every command. Choose a narrower or wider start:
 
 ```bash
-golem -root /path/to/project -allow-write              # apply write/edit calls after approval
-golem -root /path/to/project -allow-write -allow-exec  # also run shell commands after approval
+golem -root /path/to/project -runtime-profile inspect  # four read-only tools, no retrieval
+golem -root /path/to/project -mode plan                # read-only turns; /mode ask to allow changes
+golem -root /path/to/project -mode edit                # apply workspace edits without asking
 golem -root /path/to/project -p "Summarize this repo"  # one-shot, no REPL; final answer on stdout
 ```
 
@@ -131,7 +132,7 @@ Setup for each — llama-swap, pinned `llama-server` processes, Ollama, and the 
 
 ## Use a hosted API (bring your own key)
 
-No local GPU? Point an `openai-compat` provider at any hosted OpenAI-compatible endpoint with your own key. Keep the secret out of the file with `"api_key": "${OPENAI_API_KEY}"`: go-llm expands the reference at load time and fails fast if the variable is unset. A `./models.json` found only because it sits in the working directory cannot use `${NAME}` references (a cloned repository must not choose which of your secrets go to which URL): pass it with `-config ./models.json` or set `GO_LLM_CONFIG`. Before the first outbound byte, Golem shows the model servers the config can reach, grouped by location, and asks for consent — loopback auto-admits, a remote not covered by `-allow-destination` waits for a yes; scripts pre-admit exact destinations with `-allow-destination "provider/https://host"`. Compatibility table, mixing providers, and fallback chains: [docs/backends.md](docs/backends.md#use-a-hosted-api-bring-your-own-key).
+No local GPU? Point an `openai-compat` provider at any hosted OpenAI-compatible endpoint with your own key. Keep the secret out of the file with `"api_key": "${OPENAI_API_KEY}"` — go-llm expands the reference at load time and fails fast if the variable is unset — or omit `api_key` and store the key in your operating system's credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service) under the Firn v1 endpoint-bound address, resolved after URL overrides. A `./models.json` found only because it sits in the working directory cannot use `${NAME}` references or consult the OS credential store (a cloned repository must not choose which of your secrets go to which URL or spend your quota): pass it with `-config ./models.json` or set `GO_LLM_CONFIG`. Before the first outbound byte, Golem shows the model servers the config can reach, grouped by location, and asks for consent — loopback auto-admits, a remote not covered by `-allow-destination` waits for a yes; scripts pre-admit exact destinations with `-allow-destination "provider/https://host"`. Compatibility table, mixing providers, and fallback chains: [docs/backends.md](docs/backends.md#use-a-hosted-api-bring-your-own-key).
 
 ## MCP Server
 
@@ -149,9 +150,9 @@ Tools cover chat, generation, code completion, embeddings, RAG, model management
 
 | Release | Scope | Tracking |
 |---|---|---|
-| **v0.8.0** | Security, on by default: working-directory key references (#776), launchd reachability from the macOS sandbox (#712), always prompting on writes to harness files and the files they load (#725, #784), sandboxed `.git` metadata (#721), exec output of credential files (#777). Capability evidence by endpoint, with Golem routing on the evidence log and explicit checks that delete nothing (#734-#737). Provenance and opt-in strict approval (#581: runtime exposure #582, persistence #583, strict grant suspension and network narrowing #584). The AgentFlow 1.3 floor (#766) and retried-step fixes (#765, #774), `provider_rejected` for a provider's refusal of a run (#740), and final answers left only in the reasoning recovered (#767) | [CHANGELOG](CHANGELOG.md#080---2026-11-19) · [upgrade notes](https://github.com/kstruzzieri/go-llm/blob/v0.8.0/docs/releases/v0.8.0.md) |
-| **v0.9.0** | Declared read-only toolchain roots on macOS Seatbelt (#722) and Linux Bubblewrap (#883), Seatbelt automatic linked-library loading (#923) and process-group cleanup (#908), host git bare-repository hardening (#803), and post-run git metadata checks on Linux (#802) and macOS (#885). Unified SQLite path and URI resolution (#680, #886, #891), strict UTF-8 refusal in config loaders and `Document` setters (#894, #899, #903, #904), role intent options (#739), and clean `Document` saves omitting zero timeouts and empty sections (#912). Separated Golem startup output (#857), safe-cause failure lines (#917), secret-scanner and capture-redaction fixes (#934), and the read-only `golem workbench` loopback console (Ops, Runs, and Profiles & Recipes — #654, #937) | [CHANGELOG](CHANGELOG.md#090---2026-12-11) · [upgrade notes](https://github.com/kstruzzieri/go-llm/blob/develop/docs/releases/v0.9.0.md) · [milestone](https://github.com/kstruzzieri/go-llm/milestone/6) |
-| **v0.10.0** | Carried-over Shoulds from v0.9.0: OS credential store for provider keys (#690, #816), capability and config follow-ups (#738, #741, #828, #829), provider and stream fixes (#709, #793, #809, #810), `llm-bench` agent-memory recall metric (#469), and strict-approval follow-ups (#819, #820, #822). Final Must scope to be set after v0.9.0 ships | [milestone](https://github.com/kstruzzieri/go-llm/milestone/7) |
+| **v0.9.0** | Declared read-only toolchain roots on macOS Seatbelt (#722) and Linux Bubblewrap (#883), Seatbelt automatic linked-library loading (#923) and process-group cleanup (#908), host git bare-repository hardening (#803), and post-run git metadata checks on Linux (#802) and macOS (#885). Unified SQLite path and URI resolution (#680, #886, #891), strict UTF-8 refusal in config loaders and `Document` setters (#894, #899, #903, #904), role intent options (#739), and clean `Document` saves omitting zero timeouts and empty sections (#912). Separated Golem startup output (#857), safe-cause failure lines (#917), secret-scanner and capture-redaction fixes (#934), and the read-only `golem workbench` loopback console (Ops, Runs, and Profiles & Recipes — #654, #937) | [CHANGELOG](CHANGELOG.md#090---2026-12-11) · [upgrade notes](https://github.com/kstruzzieri/go-llm/blob/v0.9.0/docs/releases/v0.9.0.md) |
+| **v0.10.0** | Interactive TTY `Trusted` + `ask` default, unified `/mode` permissions, lazy/eager checkpoint leases, surfaced `/undo` and `/rewind`, read-only Git tools, and session-only command-prefix approvals (#944, ADRs 0003–0004). Saved Model Profiles (`golem use`, `-use`, `/use`, advisory `"golem"` defaults), persistent interactive TOFU destination trust (`/destinations`), and single-turn `/escalate` (#943). Recipe hints and inline `@file`/`@diff`/`@staged`/`@pr` mentions with `OriginForeign` screening and concrete `LiveRetrieve` (#945, #972). Compact `<=3`-line TTY startup header, lazy preflight, turn-aware `turnGate` indexing, usage footer, soft guardrails (#946), and step-cap soft landing (#947). Firn v1 OS credential store (#690) and plain-text `api_key` warnings (#816), passive real-run capability evidence (#741) and startup/`-probe-all` fixes (#828, #829), strict-approval exposure follow-ups (#819, #820), secret-scanner CLI flag detection (#990), `finish_reason` truncation stops (#793), bounded `openaicompat` streams with scalar parity (#809, #810), `provider_auth` 401/403 (#709), exported `agent.UseCaseRequirements` (#738), scoped pending tool plans (#822), and honest missing `context_window` reporting (#890) | [CHANGELOG](CHANGELOG.md#0100---2026-12-25) · [upgrade notes](docs/releases/v0.10.0.md) · [milestone](https://github.com/kstruzzieri/go-llm/milestone/7) |
+| **v0.11.0** | Early backlog (unfrozen): `llm-bench` agent-memory recall metric and seeded corpus (#469) | [milestone](https://github.com/kstruzzieri/go-llm/milestone/8) |
 | Later | Hosted-native transports (Anthropic Messages, Gemini, OpenAI Responses), quarantined ingestion for foreign content (#434), injection-aware retrieval tagging (#435), scoped retrieval for dispatch children (#554), Golem Workbench PR 3 (evals and benchmarks), complete Golem usage accounting (#770, #771), a routing cost evaluation (#772), agentic RAG orchestration, in-band routing transparency in MCP responses, evidence-governed feedback, vision inputs, ANN search | [open issues](https://github.com/kstruzzieri/go-llm/issues) |
 
 Security work is coordinated under epic [#429](https://github.com/kstruzzieri/go-llm/issues/429). The [least-privilege roadmap](docs/least-privilege.md) records current boundaries, planned operational controls, and provenance-aware approval work. Roadmap dependencies do not assign work to a release; milestone placement requires a separate scope decision. The [release runbook](docs/releases/README.md) covers the release gate, the stamp, tagging and the merge-back.
@@ -168,6 +169,7 @@ Minimal by design:
 - `github.com/modelcontextprotocol/go-sdk` — official MCP Go SDK (imported by `mcp/`, `mcpclient/`, and `cmd/llm-bench/`)
 - `github.com/parquet-go/parquet-go` — Parquet file writer (only imported by `rag/parquet/`)
 - `github.com/santhosh-tekuri/jsonschema/v6` — JSON Schema validator (only imported by `cmd/llm-bench/`)
+- `github.com/zalando/go-keyring` — pure Go OS credential store bindings (macOS Keychain, Windows Credential Manager, Linux Secret Service; imported by `config/` behind `darwin || linux || windows` build tags)
 
 ## Testing
 
@@ -175,7 +177,7 @@ Minimal by design:
 go test ./...
 ```
 
-The Docker-backed local CI — lint, hardening contracts, `go test -race`, compile smoke — runs as a pre-push hook once enabled with `scripts/setup-local-ci`; see [docs/local-ci.md](docs/local-ci.md).
+The Docker-backed local CI — `--mode full` (lint, hardening contracts, `go test -race`, compile smoke) or `--mode docs` for verified fast-forward docs-only updates — runs as a pre-push hook once enabled with `scripts/setup-local-ci`; see [docs/local-ci.md](docs/local-ci.md).
 
 ## License
 

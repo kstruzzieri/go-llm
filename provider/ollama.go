@@ -295,12 +295,13 @@ func (p *OllamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 	}
 
 	return &ChatResponse{
-		Model:     oResp.Model,
-		Provider:  p.name,
-		Content:   content,
-		Thinking:  thinking,
-		ToolCalls: toProviderToolCalls(oResp.Message.ToolCalls),
-		Done:      true,
+		Model:        oResp.Model,
+		Provider:     p.name,
+		Content:      content,
+		Thinking:     thinking,
+		ToolCalls:    toProviderToolCalls(oResp.Message.ToolCalls),
+		Done:         true,
+		FinishReason: NormalizeFinishReason(oResp.DoneReason),
 		Usage: Usage{
 			PromptTokens:     oResp.PromptEvalCount,
 			CompletionTokens: oResp.EvalCount,
@@ -320,6 +321,7 @@ func (p *OllamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 
 // ChatStream sends a streaming chat request. Each chunk is processed through
 // a per-request ThinkParser to separate reasoning from content in real time.
+// Tool calls are delivered once, in order, on the final Done chunk.
 //
 // If the context is cancelled after at least one chunk has been received, the
 // parser is flushed and a final synthetic chunk with Partial=true and Done=true
@@ -335,7 +337,7 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, fn fun
 
 	// Build a per-request ThinkParser with callbacks that emit chunks.
 	var lastModel string
-	var lastToolCalls []ToolCall
+	var toolCalls []ToolCall
 	var lastUsage Usage
 	var lastLatency LatencyInfo
 	chunksReceived := 0
@@ -381,7 +383,9 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, fn fun
 		lastModel = oResp.Model
 
 		if len(oResp.Message.ToolCalls) > 0 {
-			lastToolCalls = toProviderToolCalls(oResp.Message.ToolCalls)
+			// Collect appends deltas. Publishing these now and again on Done
+			// would dispatch the last batch twice.
+			toolCalls = append(toolCalls, toProviderToolCalls(oResp.Message.ToolCalls)...)
 		}
 
 		// Emit Ollama's separate reasoning field as a Thinking delta as it
@@ -423,24 +427,15 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, fn fun
 			}
 
 			doneResp := ChatResponse{
-				Model:     oResp.Model,
-				Provider:  p.name,
-				ToolCalls: lastToolCalls,
-				Done:      true,
-				Usage:     lastUsage,
-				Latency:   lastLatency,
+				Model:        oResp.Model,
+				Provider:     p.name,
+				ToolCalls:    toolCalls,
+				Done:         true,
+				FinishReason: NormalizeFinishReason(oResp.DoneReason),
+				Usage:        lastUsage,
+				Latency:      lastLatency,
 			}
 			return fn(doneResp)
-		}
-
-		// Emit tool calls as they arrive (separate from content/thinking).
-		if len(oResp.Message.ToolCalls) > 0 {
-			tcResp := ChatResponse{
-				Model:     oResp.Model,
-				Provider:  p.name,
-				ToolCalls: toProviderToolCalls(oResp.Message.ToolCalls),
-			}
-			return fn(tcResp)
 		}
 
 		return nil
@@ -460,7 +455,7 @@ func (p *OllamaProvider) ChatStream(ctx context.Context, req ChatRequest, fn fun
 		partial := ChatResponse{
 			Model:     model,
 			Provider:  p.name,
-			ToolCalls: lastToolCalls,
+			ToolCalls: toolCalls,
 			Done:      true,
 			Partial:   true,
 			Usage:     lastUsage,
@@ -496,10 +491,11 @@ func (p *OllamaProvider) Generate(ctx context.Context, req GenerateRequest) (*Ge
 	}
 
 	return &GenerateResponse{
-		Model:    oResp.Model,
-		Provider: p.name,
-		Response: oResp.Response,
-		Done:     true,
+		Model:        oResp.Model,
+		Provider:     p.name,
+		Response:     oResp.Response,
+		Done:         true,
+		FinishReason: NormalizeFinishReason(oResp.DoneReason),
 		Usage: Usage{
 			CompletionTokens: oResp.EvalCount,
 		},
@@ -538,8 +534,10 @@ func (p *OllamaProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		chunksReceived++
 		lastModel = oResp.Model
 
+		var finishReason string
 		if oResp.Done {
 			lastDone = true
+			finishReason = NormalizeFinishReason(oResp.DoneReason)
 			lastUsage = Usage{
 				CompletionTokens: oResp.EvalCount,
 			}
@@ -549,12 +547,13 @@ func (p *OllamaProvider) GenerateStream(ctx context.Context, req GenerateRequest
 		}
 
 		resp := GenerateResponse{
-			Model:    oResp.Model,
-			Provider: p.name,
-			Response: oResp.Response,
-			Done:     oResp.Done,
-			Usage:    lastUsage,
-			Latency:  lastLatency,
+			Model:        oResp.Model,
+			Provider:     p.name,
+			Response:     oResp.Response,
+			Done:         oResp.Done,
+			FinishReason: finishReason,
+			Usage:        lastUsage,
+			Latency:      lastLatency,
 		}
 		if err := fn(resp); err != nil {
 			callbackErr = err

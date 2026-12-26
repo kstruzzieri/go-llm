@@ -13,10 +13,10 @@ import (
 // commands. Keep this list in agreement with cmd/golem's dispatchSlash switch.
 var reservedSlashCommands = []string{
 	"/exit", "/quit", "/trust", "/help", "/recipes", "/context", "/clear", "/new",
-	"/sessions", "/search-sessions", "/resume", "/consult", "/model", "/undo",
+	"/sessions", "/search-sessions", "/resume", "/rewind", "/consult", "/model", "/mode", "/undo",
 	"/checkpoints", "/jobs", "/remember", "/forget", "/memories", "/records",
 	"/tools", "/auto-edits", "/grants", "/edit", "/allow-write", "/allow-exec",
-	"/git-context", "/compact", "/think", "/status",
+	"/git-context", "/compact", "/think", "/status", "/use", "/profile", "/destinations", "/escalate",
 }
 
 // ReservedSlashCommands returns a defensive copy of Golem's built-in slash

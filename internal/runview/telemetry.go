@@ -53,6 +53,7 @@ type rawTelemetrySpan struct {
 	Invoked                bool   `json:"invoked"`
 	Denied                 bool   `json:"denied"`
 	AutoApproved           bool   `json:"auto_approved"`
+	ApprovalMode           string `json:"approval_mode"`
 	IsError                bool   `json:"is_error"`
 	Truncated              bool   `json:"truncated"`
 	ContentBytes           int    `json:"content_bytes"`
@@ -583,6 +584,7 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 			sv.Invoked = ch.Invoked
 			sv.Denied = ch.Denied
 			sv.AutoApproved = ch.AutoApproved
+			sv.ApprovalMode = ch.ApprovalMode
 			sv.IsError = ch.IsError
 			sv.Truncated = ch.Truncated
 			sv.ContentBytes = ch.ContentBytes

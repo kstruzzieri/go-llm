@@ -43,6 +43,12 @@ func Build(ctx context.Context, in Input) Snapshot {
 
 	activeOpsIndex := buildOpsIndex(in.Doc, in.Ops)
 	active := buildActiveConfig(in.Doc, in.ReloadDiagnostic, activeOpsIndex, lookupEnv)
+	for i := range active.Profile.Providers {
+		p := &active.Profile.Providers[i]
+		if p.AuthKind == AuthKindNone && in.ActiveStoredKeys[p.Name] {
+			p.AuthKind, p.AuthLabel = AuthKindCredentialStore, credentialStoreLabel
+		}
+	}
 	catalog := buildProfileCatalog(ctx, in.StoreRoot, active, activeOpsIndex, lookupEnv)
 
 	commandsDir := in.CommandsDir
@@ -221,7 +227,7 @@ func projectProvider(
 	lookupEnv func(string) (string, bool),
 ) ProviderView {
 	loopback := isLoopbackEndpoint(ps.Endpoint)
-	authKind, authLabel, envRefs := projectAuth(ps, cfg, loopback, lookupEnv)
+	authKind, authLabel, envRefs := projectAuth(ps, loopback, lookupEnv)
 
 	opsState := "unknown"
 	opsRuntime := ""
@@ -268,20 +274,18 @@ func projectProvider(
 	}
 }
 
+const credentialStoreLabel = "OS credential store"
+
 func projectAuth(
 	ps configview.ProviderSummary,
-	cfg *config.Config,
 	loopback bool,
 	lookupEnv func(string) (string, bool),
 ) (kind, label string, refs []EnvRefStatus) {
-	var refNames []string
-	if cfg != nil {
-		refNames = cfg.APIKeyRefNames(ps.Name)
-	}
-	if len(refNames) > 0 {
-		refs = make([]EnvRefStatus, 0, len(refNames))
-		labels := make([]string, 0, len(refNames))
-		for _, name := range refNames {
+	switch ps.KeySource {
+	case configview.KeySourceEnvRef:
+		refs = make([]EnvRefStatus, 0, len(ps.KeyRefNames))
+		labels := make([]string, 0, len(ps.KeyRefNames))
+		for _, name := range ps.KeyRefNames {
 			v, ok := lookupEnv(name)
 			refs = append(refs, EnvRefStatus{
 				Name:   name,
@@ -290,14 +294,19 @@ func projectAuth(
 			labels = append(labels, "${"+name+"}")
 		}
 		return AuthKindEnvRef, strings.Join(labels, ", "), refs
-	}
-	if ps.HasKey {
+	case configview.KeySourceCredentialStore:
+		return AuthKindCredentialStore, credentialStoreLabel, nil
+	case configview.KeySourceLiteral:
 		return AuthKindLiteralRedacted, "Literal key (redacted)", nil
+	default:
+		if ps.HasKey {
+			return AuthKindLiteralRedacted, "Literal key (redacted)", nil
+		}
+		if loopback {
+			return AuthKindNone, "None (loopback)", nil
+		}
+		return AuthKindNone, "None", nil
 	}
-	if loopback {
-		return AuthKindNone, "None (loopback)", nil
-	}
-	return AuthKindNone, "None", nil
 }
 
 func projectRoleRoute(rb configview.RoleBinding, providers map[string]ProviderView) RoleRouteView {

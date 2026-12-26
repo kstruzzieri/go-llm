@@ -579,6 +579,17 @@ func cloneFixture() *Config {
 			},
 		}},
 		Defaults: map[string]string{"agent": role},
+		Golem: &GolemDefaults{
+			Dispatch:          provider.Ptr(true),
+			DispatchRole:      role,
+			Delegate:          provider.Ptr(false),
+			DelegateRole:      role,
+			MaxSteps:          provider.Ptr(24),
+			EscalationProfile: "user/cloud\xff",
+			WarnTokens:        provider.Ptr(1000000),
+			WarnCostUSD:       provider.Ptr(2.0),
+			problem:           "kept",
+		},
 		resolved: map[string]resolvedKey{prov: {
 			effective: key, components: []string{key}, names: []string{"SYN"},
 		}},

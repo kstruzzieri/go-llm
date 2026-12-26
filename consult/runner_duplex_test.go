@@ -704,11 +704,18 @@ func TestDuplexChild(t *testing.T) {
 	if os.WriteFile(pidTmp, []byte(strconv.Itoa(os.Getpid())), 0600) != nil || os.Rename(pidTmp, filepath.Join(dir, "pid")) != nil {
 		syscall.Exit(2)
 	}
-	if mode == "empty" {
-		syscall.Exit(0)
-	}
-	if mode == "truncated" {
-		_, _ = fmt.Fprint(os.Stdout, `{"id":1`)
+	if mode == "empty" || mode == "truncated" {
+		// Consume the initial request before exiting so an EPIPE on stdin
+		// cannot race cmd.Wait() and turn a clean early-EOF test into a
+		// write-error cancellation (covered separately by
+		// TestDuplexCleanExitCannotHideIncompleteWrite).
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil || line != duplexInitialize {
+			syscall.Exit(21)
+		}
+		if mode == "truncated" {
+			_, _ = fmt.Fprint(os.Stdout, `{"id":1`)
+		}
 		syscall.Exit(0)
 	}
 	switch mode {

@@ -26,9 +26,11 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/testtemp"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -55,6 +57,11 @@ func TestMain(m *testing.M) {
 	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
 		os.Exit(m.Run())
 	}
+	// Subprocess tests re-enter main with production hooks. Keep them off
+	// the developer's keyring even when a mock server uses a familiar port.
+	if err := os.Setenv("GO_LLM_NO_CREDENTIAL_STORE", "1"); err != nil {
+		panic(err)
+	}
 	// The developer's backend, config and proxies never reach a test: every
 	// in-process run and every child that inherits this environment sees
 	// none. A test that wants a backend or config sets it with t.Setenv.
@@ -67,6 +74,22 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	// Strip an ambient urlmaxqueryparams limit so SQLite DSN opens in
+	// parallel tests do not need per-test t.Setenv("GODEBUG", ...), while
+	// keeping unrelated GODEBUG entries and letting limit tests override it.
+	if raw, ok := os.LookupEnv("GODEBUG"); ok {
+		stripped := stripGodebugKey(raw, "urlmaxqueryparams")
+		var err error
+		if stripped == "" {
+			err = os.Unsetenv("GODEBUG")
+		} else {
+			err = os.Setenv("GODEBUG", stripped)
+		}
+		if err != nil {
+			panic(err)
+		}
+	}
+	removeTemp := testtemp.Use()
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
 		panic(err)
@@ -91,7 +114,48 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
+	removeTemp()
 	os.Exit(code)
+}
+
+func stripGodebugKey(val, key string) string {
+	if val == "" || key == "" {
+		return val
+	}
+	prefix := key + "="
+	parts := strings.Split(val, ",")
+	kept := parts[:0]
+	for _, part := range parts {
+		if part == key || strings.HasPrefix(part, prefix) {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, ",")
+}
+
+func TestStripGodebugKey(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "empty", val: "", want: ""},
+		{name: "single key", val: "urlmaxqueryparams=1", want: ""},
+		{name: "bare key", val: "urlmaxqueryparams", want: ""},
+		{name: "absent key", val: "http2debug=2,x509sha1=1", want: "http2debug=2,x509sha1=1"},
+		{name: "multiple preserving order", val: "http2debug=2,urlmaxqueryparams=1,x509sha1=1", want: "http2debug=2,x509sha1=1"},
+		{name: "duplicate and bare", val: "urlmaxqueryparams=1,http2debug=2,urlmaxqueryparams", want: "http2debug=2"},
+		{name: "prefix mismatch kept", val: "urlmaxqueryparams2=1,urlmaxqueryparams=0", want: "urlmaxqueryparams2=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripGodebugKey(tc.val, "urlmaxqueryparams"); got != tc.want {
+				t.Fatalf("stripGodebugKey(%q) = %q, want %q", tc.val, got, tc.want)
+			}
+		})
+	}
 }
 
 // TestEnvReportHelper is not a test. Re-executed with GOLEM_ENV_REPORT set,
@@ -599,7 +663,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 					return nil, errors.New("open failed")
 				},
 				startAutoIndex: func() func() { return func() {} },
-				afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+				afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 					return errStop
 				},
 			})
@@ -649,7 +713,7 @@ func TestRunReportsDerivedInputCeilingFromConfig(t *testing.T) {
 	// auto-index hook this run stops at.
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -698,7 +762,7 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 	errStop := errors.New("stop after startup")
 	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -724,7 +788,7 @@ func TestRunWarnsWhenFingerprintCacheDegradesWithCapProbeDisabled(t *testing.T) 
 	errStop := errors.New("stop after startup")
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -757,7 +821,7 @@ func TestRunStopsAutoIndexInEveryDispatchBranch(t *testing.T) {
 				startAutoIndex: func() func() {
 					return func() { events = append(events, "auto-index") }
 				},
-				afterAutoIndexStart: func(got lineSourceMode, _ agent.Tool, _ *feedbackService) error {
+				afterAutoIndexStart: func(got lineSourceMode, _ *readyRetrieve, _ *feedbackService) error {
 					if got != tc.mode {
 						t.Fatalf("dispatch mode = %v, want %v", got, tc.mode)
 					}
@@ -799,7 +863,7 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 			return svc, nil
 		},
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -880,19 +944,17 @@ func TestRunShutdownDrainsBorrowedWeighterBeforeFeedbackClose(t *testing.T) {
 						mu.Unlock()
 					}
 				},
-				afterAutoIndexStart: func(mode lineSourceMode, retrieve agent.Tool, gotSvc *feedbackService) error {
+				afterAutoIndexStart: func(mode lineSourceMode, ready *readyRetrieve, gotSvc *feedbackService) error {
 					if mode != sourceREPL || gotSvc != svc {
 						t.Fatalf("startup hook mode/service = %v/%p, want REPL/%p", mode, gotSvc, svc)
 					}
-					active := retrieve
-					if !current {
-						ready, ok := retrieve.(*readyRetrieve)
-						if !ok {
-							t.Fatalf("retrieve tool = %T, want *readyRetrieve", retrieve)
-						}
-						ready.install(newRetrievalReader(runBorrowingTool{weighter: gotSvc.behavioralWeighter()}, func() error { return nil }), "ready")
-						active = ready
+					if ready == nil {
+						t.Fatal("retrieve controller is nil")
 					}
+					if !current {
+						ready.install(newRetrievalReader(&agenttools.Retrieve{R: runBorrowingRetriever{weighter: gotSvc.behavioralWeighter()}}, func() error { return nil }))
+					}
+					active := ready.liveTool()
 					type invokeOutcome struct {
 						result agent.ToolResult
 						err    error
@@ -973,16 +1035,13 @@ func (w *runBlockingWeighter) WeightsBatch(context.Context, []string) (map[strin
 	return map[string]float64{}, nil
 }
 
-type runBorrowingTool struct{ weighter rag.BehavioralWeighter }
+type runBorrowingRetriever struct{ weighter rag.BehavioralWeighter }
 
-func (runBorrowingTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{Name: "retrieve", Parameters: json.RawMessage(`{"type":"object"}`)}
-}
-func (runBorrowingTool) Effect() agent.Effect { return agent.Effect{Class: agent.Read} }
-func (t runBorrowingTool) Invoke(ctx context.Context, _ json.RawMessage) (agent.ToolResult, error) {
+func (t runBorrowingRetriever) Retrieve(ctx context.Context, _ string, _ int) ([]rag.SearchResult, error) {
 	_, err := t.weighter.WeightsBatch(ctx, []string{"chunk"})
-	return agent.ToolResult{Content: "done"}, err
+	return nil, err
 }
+func (runBorrowingRetriever) BuildContext([]rag.SearchResult, int) string { return "done" }
 
 // isolateUserDirs gives one test its own home and config dirs, as
 // isolateTestHome does for the whole package: HOME and XDG_CONFIG_HOME on
@@ -2478,7 +2537,7 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	// #857: the safe-fallback ceiling, the think ignore and the retrieval
 	// problems (PR 3 retired the batch) are entries; the names they carry
 	// reach them cleaned.
-	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
+	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
 	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
 	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
 		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {

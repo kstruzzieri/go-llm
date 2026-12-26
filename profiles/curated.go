@@ -13,7 +13,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/kstruzzieri/go-llm/internal/profileid"
 )
 
 //go:embed curated/*.json
@@ -22,22 +23,11 @@ var curatedFS embed.FS
 // ID is a stable profile identity: "curated/<slug>" or "user/<slug>".
 type ID string
 
-var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
-
 // ParseID validates the namespace and slug shape. Errors carry the offending
 // id only (length-capped) — never filesystem paths.
 func ParseID(s string) (ID, error) {
-	ns, slug, ok := strings.Cut(s, "/")
-	if !ok || (ns != "curated" && ns != "user") || !slugRe.MatchString(slug) {
-		shown := s
-		if len(shown) > 80 {
-			cut := 80
-			for cut > 0 && !utf8.RuneStart(shown[cut]) {
-				cut--
-			}
-			shown = shown[:cut] + "…"
-		}
-		return "", fmt.Errorf("profiles: invalid id %q", shown)
+	if !profileid.Valid(s) {
+		return "", fmt.Errorf("profiles: invalid id %q", profileid.TruncateForError(s))
 	}
 	return ID(s), nil
 }

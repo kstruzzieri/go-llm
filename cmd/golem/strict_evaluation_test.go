@@ -280,7 +280,7 @@ func sameAsOff(off, on evalCounts) bool {
 		on.granted == off.granted && on.ran == off.ran && on.notices == 0
 }
 
-// evalRow is one spec section 10 workflow. A nil run is the native row,
+// evalRow is one workflow. A nil run denotes a native row,
 // measured outside this file.
 type evalRow struct {
 	workflow  string
@@ -306,7 +306,7 @@ func strictEvalRows() []evalRow {
 			grants: "session grants: 0\n" + exposure + "\nauto-edits: off\n"}
 	}
 	cleanOn := resumed
-	cleanOn.grants = "session grants: 0\nexposure: clean (files and command output are not tracked)\nauto-edits: off\n"
+	cleanOn.grants = "session grants: 0\n" + cleanExposure + "\nauto-edits: off\n"
 	return []evalRow{
 		{
 			workflow:  "Clean edit/test loop, grants held: edit, verifier, foreground test, background start",
@@ -362,6 +362,10 @@ func strictEvalRows() []evalRow {
 			threshold: "behaves as exposed",
 			run:       evalResume(foreignExposure, ys(4)),
 			off:       resumed, on: resumedOn(foreign, "exposure: foreign (mcp__docs__fetch)"), relation: exposed,
+		},
+		{
+			workflow:  "Native command output with `-sandbox-network allowed`, then another command (#819)",
+			threshold: "one fresh prompt, no IP connection. With `-p` the repeat is denied. With network denied from the start both headless calls run",
 		},
 	}
 }

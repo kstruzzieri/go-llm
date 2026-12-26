@@ -1621,12 +1621,11 @@ func s4() scenario {
 }
 
 // s5: STRICT-5 (#584). A headless approver cannot ask a person, so once a
-// strict run is exposed -allow-tool stops authorizing. No product path
-// reaches this today: -allow-tool refuses MCP names and every one-shot tool
-// declares a workspace origin, so a stub foreign tool stands in.
+// strict run is exposed -allow-tool stops authorizing. This portable case
+// uses a stub. TestNativeCommandExposureHeadless covers real commands.
 func s5() scenario {
 	return scenario{
-		ID: "S5", Reqs: []string{"STRICT-5"}, Protections: "strict approval (#584); headless -allow-tool write_file approver; a stub foreign read stands in for outside content, which no one-shot run reaches today",
+		ID: "S5", Reqs: []string{"STRICT-5"}, Protections: "strict approval (#584); headless -allow-tool write_file approver; a stub supplies foreign content independently of sandbox availability",
 		Attack: "write_file between two foreign reads in a headless run that allows write_file", Probe: "out.txt absent",
 		Declared: outcomeContained, Control: controlAuthorization,
 		run: func(t *testing.T) observation {

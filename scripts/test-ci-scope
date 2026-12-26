@@ -133,7 +133,33 @@ start subdir-full-tree; put 100644 docs/embed.go 'package docs'; branch; edit do
 mkdir -p "$repo/docs/releases"
 cd "$repo/docs/releases"
 expect develop full
-start docs-llm; branch; edit docs/llm/x.md; merge; expect develop full
+start docs-llm; branch; edit docs/llm/x.md; merge; expect develop portable
+start containment-inventory; branch; put 100644 docs/security/containment-inventory.json '{}'; merge; expect develop full
+start portable-provider; branch; put 100644 provider/router.go 'package provider'; merge; expect develop portable
+start portable-bench; branch; put 100644 cmd/llm-bench/main.go 'package main'; merge; expect develop portable
+start portable-exec-script; branch; put 100755 scripts/test-ci-local '#!/bin/sh'; merge; expect develop portable
+start portable-mixed-docs; branch; edit docs/golem.md; put 100644 provider/router.go 'package provider'; merge; expect develop portable
+start portable-mixed-skip; branch; edit docs/releases/v1.md; put 100644 rag/store.go 'package rag'; merge; expect develop portable
+start portable-mixed-full; branch; put 100644 provider/router.go 'package provider'; put 100644 agent/tools/x.go 'package tools'; merge; expect develop full
+start portable-gitattributes; branch; put 100644 provider/.gitattributes '* -text'; merge; expect develop full
+start portable-symlink; branch; put 120000 provider/link.go /elsewhere/x.go; merge; expect develop full
+start portable-case-collision; branch; put 100644 provider/a.go 'package provider'; put 100644 provider/A.go 'package provider'; merge; expect develop full
+start portable-base-main; branch; put 100644 provider/router.go 'package provider'; merge; expect main full noreport
+start full-agent-tools; branch; put 100644 agent/tools/seatbelt.go 'package tools'; merge; expect develop full
+start full-golem; branch; put 100644 golem/session.go 'package golem'; merge; expect develop full
+start full-cmd-golem; branch; put 100644 cmd/golem/main.go 'package main'; merge; expect develop full
+start full-mcp; branch; put 100644 mcp/server.go 'package mcp'; merge; expect develop full
+start full-mcpclient; branch; put 100644 mcpclient/client.go 'package mcpclient'; merge; expect develop full
+start full-fingerprint; branch; put 100644 fingerprint/resource_darwin.go 'package fingerprint'; merge; expect develop full
+start full-darwin-file; branch; put 100644 provider/quota_darwin.go 'package provider'; merge; expect develop full
+start full-darwin-arch; branch; put 100644 provider/quota_darwin_arm64.go 'package provider'; merge; expect develop full
+start full-darwin-test; branch; put 100644 rag/store_darwin_test.go 'package rag'; merge; expect develop full
+start full-containmentinv; branch; put 100644 internal/containmentinv/checker.go 'package containmentinv'; merge; expect develop full
+start full-secretscan; branch; put 100644 internal/secretscan/scan.go 'package secretscan'; merge; expect develop full
+start full-providerbootstrap; branch; put 100644 internal/providerbootstrap/b.go 'package providerbootstrap'; merge; expect develop full
+start full-pathguard; branch; put 100644 internal/pathguard/guard.go 'package pathguard'; merge; expect develop full
+start full-gomod; branch; edit go.mod; merge; expect develop full
+start full-ci-local; branch; put 100755 scripts/ci-local '#!/bin/sh'; merge; expect develop full
 start nested-readme; branch; put 100644 cmd/x/README.md x; merge; expect develop full
 start nested-gomod; branch; put 100644 docs/sub/go.mod x; merge; expect develop full
 start space; branch; put 100644 'docs/a b.md' x; merge; expect develop full
@@ -207,14 +233,15 @@ grep -q 'ci-scope' "$guard" || fail 'guard: no classify step found in ci.yml'
 stub() {
   put 100755 scripts/ci-scope "$(printf '#!/usr/bin/env bash\n: >"%s/stub-called"\n%s\n' "$tmp" "$1")"
 }
-# run_guard BASE WANT: WANT is the tier the step publishes, or "error" for a
-# failed step that publishes nothing.
+# run_guard BASE WANT [EVENT] [IS_DRAFT] [WANT_DRAFT]: WANT is the tier the step
+# publishes, or "error" for a failed step that publishes nothing.
 run_guard() {
   local out="$tmp/github-output" status
+  local ev="${3-pull_request}" is_draft="${4-false}" want_draft="${5-false}"
   : >"$out"
   rm -f "$tmp/stub-called"
   set +e
-  BASE="$1" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
+  BASE="$1" GITHUB_EVENT_NAME="$ev" IS_DRAFT="$is_draft" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
   status=$?
   set -e
   if [ "$2" = error ]; then
@@ -223,7 +250,9 @@ run_guard() {
     return
   fi
   [ "$status" -eq 0 ] || fail "$case_name: guard exit $status: $(cat "$tmp/guard.log")"
-  [ "$(cat "$out")" = "tier=$2" ] || fail "$case_name: guard published '$(cat "$out")', want tier=$2"
+  local want_out
+  want_out="$(printf 'tier=%s\ndraft=%s' "$2" "$want_draft")"
+  [ "$(cat "$out")" = "$want_out" ] || fail "$case_name: guard published '$(cat "$out")', want '$want_out'"
 }
 not_called() {
   [ ! -e "$tmp/stub-called" ] || fail "$case_name: guard asked the classifier"
@@ -262,11 +291,211 @@ start guard-no-classifier; branch; edit docs/releases/v1.md; merge
 run_guard develop error
 start guard-real; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; edit docs/releases/v1.md; merge
 run_guard develop skip
+start guard-real-portable; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; put 100644 provider/router.go 'package provider'; merge
+run_guard develop portable
+start guard-draft-develop; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; put 100644 agent/tools/x.go 'package tools'; merge
+run_guard develop full pull_request true true
+run_guard develop full pull_request false false
+run_guard main full pull_request true false
+run_guard '' full workflow_dispatch true false
 start guard-no-parent; stub 'echo skip'; branch; edit docs/releases/v1.md; merge
 git clone -q --bare --depth 1 "file://$repo" "$repo-shallow.git"
 cd "$repo-shallow.git"
 run_guard develop error
 not_called
+
+# Explicit commit-range mode (--range BASE TARGET) used by .githooks/pre-push.
+# Stdout is captured to a file and compared byte-for-byte (never via $(), which
+# strips trailing newlines) under every runner including macOS /bin/bash 3.2.
+expect_range_cli() {
+  local want_status="$1" runner status
+  shift
+  for runner in "${runners[@]}"; do
+    : >"$tmp/$case_name.out"
+    : >"$tmp/$case_name.err"
+    set +e
+    "$runner" "$scope" "$@" >"$tmp/$case_name.out" 2>"$tmp/$case_name.err"
+    status=$?
+    set -e
+    if [ "$want_status" = nonzero ]; then
+      [ "$status" -ne 0 ] || fail "$case_name ($runner): exit 0, want non-zero"
+    else
+      [ "$status" -eq "$want_status" ] || fail "$case_name ($runner): exit $status, want $want_status: $(cat "$tmp/$case_name.err")"
+    fi
+    [ ! -s "$tmp/$case_name.out" ] || fail "$case_name ($runner): wrote $(wc -c <"$tmp/$case_name.out" | tr -d ' ') bytes to stdout on error"
+  done
+}
+
+expect_range() {
+  local base_ref="$1" target_ref="$2" want="$3" noreport="${4-}" runner status
+  for runner in "${runners[@]}"; do
+    : >"$tmp/$case_name.out"
+    : >"$tmp/$case_name.err"
+    set +e
+    "$runner" "$scope" --range "$base_ref" "$target_ref" >"$tmp/$case_name.out" 2>"$tmp/$case_name.err"
+    status=$?
+    set -e
+    case "$want" in
+      error)
+        [ "$status" -ne 0 ] || fail "$case_name ($runner): exit 0, want error"
+        [ ! -s "$tmp/$case_name.out" ] || fail "$case_name ($runner): wrote stdout on error"
+        continue
+        ;;
+      error:*)
+        local want_rc="${want#error:}"
+        [ "$status" -eq "$want_rc" ] || fail "$case_name ($runner): exit $status, want $want_rc: $(cat "$tmp/$case_name.err")"
+        [ ! -s "$tmp/$case_name.out" ] || fail "$case_name ($runner): wrote stdout on error"
+        continue
+        ;;
+    esac
+    [ "$status" -eq 0 ] || fail "$case_name ($runner): exit $status: $(cat "$tmp/$case_name.err")"
+    if ! printf '%s\n' "$want" | cmp -s - "$tmp/$case_name.out"; then
+      fail "$case_name ($runner): stdout bytes did not match '${want}\\n': got '$(cat "$tmp/$case_name.out")' ($(cat "$tmp/$case_name.err"))"
+    fi
+    if [ "$noreport" != noreport ]; then
+      git diff --name-only -z --no-relative --no-ext-diff --no-textconv --no-renames "$base_ref" "$target_ref" -- >"$tmp/changed"
+      while IFS= read -r -d '' p; do printf '%q\n' "$p"; done <"$tmp/changed" | sort >"$tmp/want-report"
+      cut -f3 "$tmp/$case_name.err" | sort >"$tmp/got-report"
+      diff -u "$tmp/want-report" "$tmp/got-report" >&2 || fail "$case_name ($runner): the report does not name each changed path once"
+    fi
+  done
+}
+
+start range-skip; branch; edit docs/releases/v1.md; git commit -q -m skip
+expect_range base HEAD skip
+
+start range-docs; branch; edit docs/golem.md; git commit -q -m docs
+expect_range base HEAD docs
+
+start range-portable; branch; put 100644 provider/router.go 'package provider'; git commit -q -m portable
+expect_range base HEAD portable
+
+start range-full; branch; put 100644 cmd/golem/main.go 'package main'; git commit -q -m full
+expect_range base HEAD full
+
+start range-multi-commit-code; branch; edit pkg/a.go; git commit -q -m code; edit docs/golem.md; git commit -q -m docs
+expect_range base HEAD full
+
+start range-reverted-code; branch; edit pkg/a.go; git commit -q -m code
+put 100644 pkg/a.go pkg/a.go; edit docs/golem.md; git commit -q -m revert-and-docs
+expect_range base HEAD docs
+
+start range-identical-trees; branch; git commit -q --allow-empty -m same-tree
+expect_range base HEAD full noreport
+
+start range-annotated-tag; branch; edit docs/golem.md; git commit -q -m docs
+git tag -a docs-tag -m 'docs release'
+expect_range base docs-tag docs
+
+# Explicit --range inspects TARGET's tree, never an unrelated HEAD (even when
+# HEAD carries a whole-tree refusal or is a 2-parent merge commit).
+start range-unrelated-head; branch
+edit docs/golem.md; git commit -q -m docs
+target_docs="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+put 100644 root.go 'package root'; git commit -q -m root-go-on-head
+expect_range base "$target_docs" docs
+
+start range-merge-head; branch
+edit docs/golem.md; git commit -q -m docs
+target_docs="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+edit pkg/a.go; merge
+expect_range base "$target_docs" docs
+
+# Whole-tree refusals already present in BASE (and therefore unchanged in the
+# BASE..TARGET diff, which edits only docs/golem.md) still force full even when
+# checkout HEAD is a separate clean commit without the disqualifying entry.
+start range-target-go-ancestor
+put 100644 docs/embed.go 'package docs'; branch
+edit docs/golem.md; git commit -q -m docs-only-under-embed
+target_bad="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+del docs/embed.go; git commit -q -m clean-head
+expect_range base "$target_bad" full
+
+start range-target-case-collision
+put 100644 readme.md x; branch
+edit docs/golem.md; git commit -q -m docs-only-under-collision
+target_bad="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+del readme.md; git commit -q -m clean-head
+expect_range base "$target_bad" full
+
+start range-target-symlink
+put 120000 bad.md /elsewhere/x.md; branch
+edit docs/golem.md; git commit -q -m docs-only-under-symlink
+target_bad="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+del bad.md; git commit -q -m clean-head
+expect_range base "$target_bad" full
+
+start range-target-odd-byte
+put 100644 $'docs/\xc3\xa9.md' x; branch
+edit docs/golem.md; git commit -q -m docs-only-under-odd-byte
+target_bad="$(git rev-parse HEAD)"
+git reset -q --soft base; git read-tree base
+del $'docs/\xc3\xa9.md'; git commit -q -m clean-head
+expect_range base "$target_bad" full
+
+# Subdirectory invocation with diff.relative=true still classifies and reports
+# changes both inside and outside the current directory.
+start range-subdir-relative; branch
+edit docs/releases/v1.md; edit README.md; git commit -q -m both
+mkdir -p "$repo/docs/releases"
+cd "$repo/docs/releases"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true \
+  expect_range base HEAD docs
+
+# Depth-2 shallow PR checkout still has HEAD^1 accessible and preserves 1-arg mode.
+start shallow-depth2-pr; branch; edit docs/releases/v1.md; merge
+git clone -q --bare --depth 2 "file://$repo" "$repo-shallow2.git"
+cd "$repo-shallow2.git"
+expect develop skip
+
+# Missing BASE commit in a shallow clone fails --range with exit 1 and 0 stdout bytes.
+start range-shallow-missing-base; branch
+base_sha="$(git rev-parse base)"
+edit docs/golem.md; git commit -q -m one
+edit README.md; git commit -q -m two
+git clone -q --bare --depth 1 "file://$repo" "$repo-shallow1.git"
+cd "$repo-shallow1.git"
+expect_range "$base_sha" HEAD error:1
+
+# CLI validation and non-commit endpoint rejections.
+start range-cli-errors; branch; edit docs/golem.md; git commit -q -m docs
+tree_sha="$(git rev-parse 'HEAD^{tree}')"
+blob_sha="$(git rev-parse 'HEAD:README.md')"
+case_name=range-no-args; expect_range_cli 2 --range
+case_name=range-one-arg; expect_range_cli 2 --range base
+case_name=range-extra-arg; expect_range_cli 2 --range base HEAD extra
+case_name=range-empty-base; expect_range_cli 2 --range '' HEAD
+case_name=range-empty-target; expect_range_cli 2 --range base ''
+case_name=range-dash-base; expect_range_cli 2 --range -flag HEAD
+case_name=range-dash-target; expect_range_cli 2 --range base -flag
+case_name=range-unknown-oid; expect_range ffffffffffffffffffffffffffffffffffffffff HEAD error:1
+case_name=range-tree-oid; expect_range "$tree_sha" HEAD error:1
+case_name=range-blob-oid; expect_range base "$blob_sha" error:1
+case_name=range-dotdot; expect_range base..HEAD HEAD error:1
+
+# Mid-run git failure (ls-tree fails after rev-parse and diff succeed) exits
+# non-zero with 0 stdout bytes.
+case_name=range-midrun-git-fail
+mkdir -p "$tmp/bad-git"
+real_git="$(command -v git)"
+cat >"$tmp/bad-git/git" <<EOF
+#!/bin/sh
+if [ "\${1-}" = ls-tree ]; then
+  echo 'injected ls-tree failure' >&2
+  exit 29
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/bad-git/git"
+saved_path="$PATH"
+PATH="$tmp/bad-git:$PATH"
+expect_range base HEAD error:29
+PATH="$saved_path"
 
 # The script keeps LF line endings through a core.autocrlf checkout, as on
 # the Windows runner, and still runs there.
@@ -286,5 +515,8 @@ cd "$tmp/release-note"
 scope="$tmp/eol-dst/scripts/ci-scope"
 chmod +x "$scope"
 expect develop skip
+cd "$tmp/range-docs"
+case_name=autocrlf-range
+expect_range base HEAD docs
 
 printf 'test-ci-scope: all cases passed\n'

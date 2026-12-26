@@ -167,7 +167,7 @@ func TestRunWiresInterceptors(t *testing.T) {
 			}, tc.flag...)
 			err := run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex:      func() func() { return func() {} },
-				afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop },
+				afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error { return errStop },
 				afterSessionReady: func(sess *replSession) error {
 					t.Run("parent", func(t *testing.T) {
 						res, err := sess.runtime.Run(t.Context(), golemruntime.Turn{RunID: "wiring-test", Message: goal}, sess.machine.sink())
@@ -452,7 +452,7 @@ func TestRunOnce_ApprovalPromptShowsInterceptorRisk(t *testing.T) {
 		"new file: out.txt\n+hello\n",
 		"interceptor risk 10\n",
 		"Apply this change? [y/N] ",
-		"done · 3 steps · 0.0s · 0 tok · risk 10\n",
+		"done · 3 steps · 0.0s · 0 tok · cache n/a · cost n/a · usage unreliable (3) · risk 10\n",
 	} {
 		i := strings.Index(got[position:], want)
 		if i < 0 {

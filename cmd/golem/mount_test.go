@@ -248,7 +248,7 @@ func countLateMountConstructions(t *testing.T) (stores, execs *int) {
 // is untouched. The XDG data dir is fresh per session, so it staying empty
 // proves no checkpoint directory or key was created either.
 func TestAllowWriteRefusedInInspect(t *testing.T) {
-	const inspect = "/allow-write is unavailable in profile inspect: restart with -profile trusted -allow-write\n"
+	const inspect = "/allow-write is unavailable in profile inspect: restart with -runtime-profile trusted -allow-write\n"
 	for _, tc := range []struct {
 		name    string
 		profile golemruntime.Profile
@@ -265,9 +265,9 @@ func TestAllowWriteRefusedInInspect(t *testing.T) {
 		// message names the profile it saw. A check written as "== Inspect"
 		// would let both through.
 		{"preview", golemruntime.ProfilePreview, "/allow-write", func(*replSession) {},
-			"/allow-write is unavailable in profile preview: restart with -profile trusted -allow-write\n"},
+			"/allow-write is unavailable in profile preview: restart with -runtime-profile trusted -allow-write\n"},
 		{"unknown profile", golemruntime.Profile(200), "/allow-write", func(*replSession) {},
-			"/allow-write is unavailable in profile profile(200): restart with -profile trusted -allow-write\n"},
+			"/allow-write is unavailable in profile profile(200): restart with -runtime-profile trusted -allow-write\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stores, _ := countLateMountConstructions(t)
@@ -299,7 +299,7 @@ func TestAllowWriteRefusedInInspect(t *testing.T) {
 // The exec twin: the refusal comes before the manager is built, so no
 // BackgroundManager (and no goroutine) exists to shut down.
 func TestAllowExecRefusedInInspect(t *testing.T) {
-	const inspect = "/allow-exec is unavailable in profile inspect: restart with -profile trusted -allow-exec\n"
+	const inspect = "/allow-exec is unavailable in profile inspect: restart with -runtime-profile trusted -allow-exec\n"
 	for _, tc := range []struct {
 		name    string
 		profile golemruntime.Profile
@@ -313,9 +313,9 @@ func TestAllowExecRefusedInInspect(t *testing.T) {
 		{"non-interactive stdin", golemruntime.ProfileInspect, "/allow-exec", func(s *replSession) { s.stdinTerminal = false }, inspect},
 		// Fail closed, exec twin of the write table above.
 		{"preview", golemruntime.ProfilePreview, "/allow-exec", func(*replSession) {},
-			"/allow-exec is unavailable in profile preview: restart with -profile trusted -allow-exec\n"},
+			"/allow-exec is unavailable in profile preview: restart with -runtime-profile trusted -allow-exec\n"},
 		{"unknown profile", golemruntime.Profile(200), "/allow-exec", func(*replSession) {},
-			"/allow-exec is unavailable in profile profile(200): restart with -profile trusted -allow-exec\n"},
+			"/allow-exec is unavailable in profile profile(200): restart with -runtime-profile trusted -allow-exec\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, execs := countLateMountConstructions(t)

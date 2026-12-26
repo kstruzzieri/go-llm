@@ -52,6 +52,10 @@ type Client struct {
 	// discount and which omits its cache counter when nothing is cached;
 	// see Chat and ChatStream. Read-only after construction.
 	abacusRouteLLM bool
+
+	// streamLimits holds the resolved per-stream safety bounds for ChatStream
+	// and GenerateStream. Read-only after construction; see WithStreamLimits.
+	streamLimits StreamLimits
 }
 
 // ClientOption configures a Client.
@@ -304,6 +308,7 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.streamLimits = c.streamLimits.withDefaults()
 	c.abacusRouteLLM = isAbacusRouteLLM(c.baseURL)
 	switch c.cacheAffinity {
 	case "":

@@ -89,3 +89,46 @@ func TestAPIKeyRefNamesStaleAndNil(t *testing.T) {
 		t.Fatalf("nil Config names = %v", got)
 	}
 }
+
+func TestAPIKeyHasLiteral(t *testing.T) {
+	tests := []struct {
+		name   string
+		apiKey string
+		want   bool
+	}{
+		{name: "keyless", apiKey: "", want: false},
+		{name: "pure single env ref", apiKey: "${NAMES_TEST_A}", want: false},
+		{name: "pure adjacent env refs", apiKey: "${NAMES_TEST_A}${NAMES_TEST_B}", want: false},
+		{name: "mixed prefix and env ref", apiKey: "Bearer ${NAMES_TEST_A}", want: true},
+		{name: "mixed separator between env refs", apiKey: "${NAMES_TEST_A}x${NAMES_TEST_B}", want: true},
+		{name: "mixed suffix and env ref", apiKey: "${NAMES_TEST_A}-suffix", want: true},
+		{name: "pure literal", apiKey: "sk-literal-value", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadNamesConfig(t, tc.apiKey)
+			if got := cfg.APIKeyHasLiteral("p"); got != tc.want {
+				t.Fatalf("APIKeyHasLiteral(%q) = %v, want %v", tc.apiKey, got, tc.want)
+			}
+			if cloned := cfg.clone(); cloned.APIKeyHasLiteral("p") != tc.want {
+				t.Fatalf("cloned APIKeyHasLiteral(%q) = %v, want %v", tc.apiKey, cloned.APIKeyHasLiteral("p"), tc.want)
+			}
+		})
+	}
+	cfg := loadNamesConfig(t, "${NAMES_TEST_A}")
+	if cfg.APIKeyHasLiteral("missing") {
+		t.Fatal("unknown provider reported literal")
+	}
+	if (*Config)(nil).APIKeyHasLiteral("p") {
+		t.Fatal("nil Config reported literal")
+	}
+	// Stale post-finalize mutation must fail closed as literal.
+	rewritten := *cfg
+	rewritten.Providers = maps.Clone(cfg.Providers)
+	p := rewritten.Providers["p"]
+	p.APIKey = "sk-mutated"
+	rewritten.Providers["p"] = p
+	if !rewritten.APIKeyHasLiteral("p") {
+		t.Fatal("stale mutated api_key did not fail closed as literal")
+	}
+}

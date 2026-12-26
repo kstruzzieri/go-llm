@@ -18,6 +18,8 @@ const (
 	CurrentVersion = 1
 	// MaxBytes is the largest recipe document Parse accepts.
 	MaxBytes = 64 * 1024
+	// MaxStepsLimit is the largest turn step ceiling a recipe may declare.
+	MaxStepsLimit = 200
 )
 
 // Recipe is a reusable prompt bundle.
@@ -29,6 +31,8 @@ type Recipe struct {
 	Context     string     `json:"context"`
 	Inputs      []Input    `json:"inputs"`
 	ModelHint   *ModelHint `json:"model_hint"`
+	ReadOnly    bool       `json:"read_only,omitempty"`
+	MaxSteps    int        `json:"max_steps,omitempty"`
 }
 
 // Input declares a value used by a recipe. A nil Default requires a caller
@@ -236,6 +240,7 @@ func checkJSONKeys(data []byte) error {
 func knownJSONKey(key string) bool {
 	switch key {
 	case "version", "name", "description", "goal", "context", "inputs", "model_hint",
+		"read_only", "max_steps",
 		"default", "role", "use_case":
 		return true
 	default:
@@ -265,6 +270,9 @@ func validate(recipe Recipe) error {
 			return fmt.Errorf("inputs[%d].name: duplicate %q", i, input.Name)
 		}
 		inputNames[input.Name] = struct{}{}
+	}
+	if recipe.MaxSteps < 0 || recipe.MaxSteps > MaxStepsLimit {
+		return fmt.Errorf("max_steps: must be between 0 and %d", MaxStepsLimit)
 	}
 	return validateModelHint(recipe.ModelHint)
 }

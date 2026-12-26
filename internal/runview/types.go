@@ -228,6 +228,7 @@ type SpanView struct {
 	Invoked                bool            `json:"invoked,omitempty"`
 	Denied                 bool            `json:"denied,omitempty"`
 	AutoApproved           bool            `json:"auto_approved,omitempty"`
+	ApprovalMode           string          `json:"approval_mode,omitempty"`
 	IsError                bool            `json:"is_error,omitempty"`
 	Truncated              bool            `json:"truncated,omitempty"`
 	ContentBytes           int             `json:"content_bytes,omitempty"`

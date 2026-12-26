@@ -1165,13 +1165,12 @@ func TestGroundingRetrieverWrappedOnlyWhenRecording(t *testing.T) {
 					t.Error(cerr)
 				}
 			}()
-			tool, ok := reader.tool.(*agenttools.Retrieve)
-			if !ok {
-				t.Fatalf("retrieve tool = %T", reader.tool)
+			if reader.tool == nil {
+				t.Fatal("retrieve tool is nil")
 			}
-			_, wrapped := tool.R.(*recordingRetriever)
+			_, wrapped := reader.tool.R.(*recordingRetriever)
 			if wrapped != tc.want {
-				t.Fatalf("wrapped = %v, want %v (R is %T)", wrapped, tc.want, tool.R)
+				t.Fatalf("wrapped = %v, want %v (R is %T)", wrapped, tc.want, reader.tool.R)
 			}
 		})
 	}
@@ -1288,19 +1287,12 @@ func TestRunWiresGroundingThroughStartup(t *testing.T) {
 				startAutoIndex: func() func() { return func() {} },
 				afterSessionReady: func(sess *replSession) error {
 					gotService = sess.grounding != nil
-					for _, tool := range sess.tools {
-						ready, ok := tool.(*readyRetrieve)
-						if !ok {
-							continue
-						}
+					if ready := sess.retrieval; ready != nil {
 						ready.mu.RLock()
 						reader := ready.reader
 						ready.mu.RUnlock()
-						if reader == nil {
-							continue
-						}
-						if rt, ok := reader.tool.(*agenttools.Retrieve); ok {
-							_, gotWrapped = rt.R.(*recordingRetriever)
+						if reader != nil && reader.tool != nil {
+							_, gotWrapped = reader.tool.R.(*recordingRetriever)
 						}
 					}
 					return errStop

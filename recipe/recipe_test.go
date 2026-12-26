@@ -891,6 +891,148 @@ func TestParseUnknownFieldsUseConsistentDiagnostics(t *testing.T) {
 	}
 }
 
+func TestParseExecutionHints(t *testing.T) {
+	if MaxStepsLimit != 200 {
+		t.Fatalf("MaxStepsLimit = %d, want 200", MaxStepsLimit)
+	}
+
+	accepted := []struct {
+		name         string
+		document     string
+		wantReadOnly bool
+		wantMaxSteps int
+	}{
+		{
+			name:         "omitted defaults",
+			document:     `{"version":1,"name":"review","description":"Review code.","goal":"Review it."}`,
+			wantReadOnly: false,
+			wantMaxSteps: 0,
+		},
+		{
+			name:         "read_only true and max_steps",
+			document:     `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":true,"max_steps":32}`,
+			wantReadOnly: true,
+			wantMaxSteps: 32,
+		},
+		{
+			name:         "read_only false and max_steps zero",
+			document:     `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":false,"max_steps":0}`,
+			wantReadOnly: false,
+			wantMaxSteps: 0,
+		},
+		{
+			name:         "null optional hints",
+			document:     `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":null,"max_steps":null}`,
+			wantReadOnly: false,
+			wantMaxSteps: 0,
+		},
+		{
+			name:         "max_steps at upper bound",
+			document:     fmt.Sprintf(`{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":%d}`, MaxStepsLimit),
+			wantReadOnly: false,
+			wantMaxSteps: MaxStepsLimit,
+		},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Parse([]byte(tt.document))
+			if err != nil {
+				t.Fatalf("Parse(%s) error = %v, want nil", tt.name, err)
+			}
+			if got.ReadOnly != tt.wantReadOnly || got.MaxSteps != tt.wantMaxSteps {
+				t.Errorf("Parse(%s) = {ReadOnly:%v MaxSteps:%d}, want {ReadOnly:%v MaxSteps:%d}",
+					tt.name, got.ReadOnly, got.MaxSteps, tt.wantReadOnly, tt.wantMaxSteps)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name       string
+		document   string
+		diagnostic string
+	}{
+		{
+			name:       "negative max_steps",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":-1}`,
+			diagnostic: "max_steps",
+		},
+		{
+			name:       "max_steps above limit",
+			document:   fmt.Sprintf(`{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":%d}`, MaxStepsLimit+1),
+			diagnostic: "max_steps",
+		},
+		{
+			name:       "fractional max_steps",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":1.5}`,
+			diagnostic: "max_steps",
+		},
+		{
+			name:       "string max_steps",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":"10"}`,
+			diagnostic: "max_steps",
+		},
+		{
+			name:       "string read_only",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":"true"}`,
+			diagnostic: "read_only",
+		},
+		{
+			name:       "object read_only omits contents",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":{"SYNTHETIC_SECRET_MARKER":true}}`,
+			diagnostic: "read_only",
+		},
+		{
+			name:       "array max_steps omits contents",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":[{"SYNTHETIC_SECRET_MARKER":1}]}`,
+			diagnostic: "max_steps",
+		},
+		{
+			name:       "duplicate read_only",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","read_only":true,"read_only":false}`,
+			diagnostic: "duplicate key",
+		},
+		{
+			name:       "duplicate max_steps",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","max_steps":8,"max_steps":16}`,
+			diagnostic: "duplicate key",
+		},
+		{
+			name:       "case variant Read_Only",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","Read_Only":true}`,
+			diagnostic: "Read_Only",
+		},
+		{
+			name:       "case variant Max_Steps",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","Max_Steps":8}`,
+			diagnostic: "Max_Steps",
+		},
+		{
+			name:       "misplaced read_only in input",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","inputs":[{"name":"target","read_only":true}]}`,
+			diagnostic: "read_only",
+		},
+		{
+			name:       "misplaced max_steps in model_hint",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","model_hint":{"role":"reviewer","max_steps":10}}`,
+			diagnostic: "max_steps",
+		},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			requireParseError(t, []byte(tt.document), tt.diagnostic)
+		})
+	}
+
+	// Programmatic ValidateTemplates / Expand must also enforce MaxSteps bounds.
+	bad := Recipe{Version: 1, Name: "review", Description: "Review.", Goal: "Review.", MaxSteps: MaxStepsLimit + 1}
+	if err := ValidateTemplates(bad); err == nil || !strings.Contains(err.Error(), "max_steps") {
+		t.Errorf("ValidateTemplates(over-limit max_steps) = %v, want max_steps error", err)
+	}
+	if _, _, err := Expand(bad, nil, 1024); err == nil || !strings.Contains(err.Error(), "max_steps") {
+		t.Errorf("Expand(over-limit max_steps) = %v, want max_steps error", err)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	invalidUTF8 := append([]byte(`{"version":1,"name":"review","description":"Review code.","goal":"x`), 0xff)
 	invalidUTF8 = append(invalidUTF8, []byte(`y"}`)...)

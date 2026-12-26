@@ -6,6 +6,283 @@ All notable changes to `go-llm` are documented here. Downstream consumers
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### Fixed — Credential and price isolation across configurations (#997)
+
+- Resolving a stored provider key on a shallow copy of a `config.Config` leaves the original provider and its credential source unchanged.
+- Golem uses the current profile's rates for cost warnings and turn footers, even when profiles share a model name. `/context` keeps the rates each call used and excludes calls made without a price.
+
+### Fixed — Secret scanner reads command-line flags (#990)
+
+- The shared secret scanner now recognizes a credential given to a flag: `--token=VALUE`, `-token=VALUE` and `--token VALUE`. Before, the leading dashes counted as part of the name, so only `token=VALUE` was found. The names, the 20-byte minimum, the entropy threshold and the placeholder exemptions are unchanged. A flag followed by another flag, as in `mysql --password --default-character-set=utf8mb4`, has no value and is left alone.
+- This applies wherever the scanner runs. `@` mentions, the read-only Git tools and `/grants` labels redact the value. The opt-in `Secrets` interceptor blocks a tool call or result that carries one, but not a call that passes the flag and its value as separate `argv` items, because it checks each item alone. Retrieval indexing skips the file, or redacts the value where `secret_assignment` redaction is configured, as it does for `token=VALUE`; a file indexed earlier is cleared the next time it is indexed, even if it has not changed.
+
+### Security — Screen `@pr:<num>` mentions under `OriginForeign` and promote `LiveRetrieve` to a concrete library tool (#972)
+
+- **Host-side `OriginForeign` screening for `@pr:<num>` mentions (`cmd/golem`)**:
+  - When `-interceptors` is enabled, each `@pr:<num>` mention's final secret-screened, bounded payload (metadata, description, and diff) is inspected before fencing with the CLI's three injection detectors (`ZeroWidth`, `Encoding`, `Typoglycemia`) under `agent.OriginForeign`.
+  - Blocking, aborting, or unknown verdicts and detector errors fail closed with a bounded reason that never echoes PR content and never records `mention:pr` exposure. Weak phrases alone allow expansion. Only turn inspection counts findings, at most one per detector for the expanded message. A strong phrase in user text takes precedence over a weak PR phrase matched by the same detector. Typed or pasted text stays `OriginUser`, and `-interceptors=false` preserves prior behavior.
+  - Documented in `docs/golem.md` that legitimate detector-test fixtures in PR diffs block under `-interceptors` (no test-file exemptions) and that directly pasted text does not acquire `mention:pr` exposure.
+- **Concrete `*agent/tools.LiveRetrieve` built-in (`agent/tools`, `golem`, `cmd/golem`)**:
+  - Added additive `agent/tools.LiveRetrieve` and `agent/tools.NewLiveRetrieve(acquire)` mirroring `Retrieve`'s static `Spec`, `Effect`, and `Origin`, delegating strictly to `*agent/tools.Retrieve` with deferred release and returning library-owned non-error warming or unavailable observations when no active generation is available (keeping detailed indexing diagnostics in CLI notices).
+  - Registered `*agent/tools.LiveRetrieve` in `golem`'s concrete `libraryTool` and `isReadOnlyTurnExtra` checks so Trusted host sessions grant it `ProvenanceLibrary` and retain it on `ReadOnly` turns (and `ReadOnlyTurnTools()` trace hashes) while continuing to exclude it from `ProfileInspect`, Native Trusted (`CheckSandboxBindings`), `floorExempt`, and `strictExemptNames`, and rejecting opaque read-only `"retrieve"` impostors.
+  - Refactored `cmd/golem`'s `readyRetrieve` lifecycle controller to narrow `retrievalReader.tool` to `*agent/tools.Retrieve` and mount one shared `*agent/tools.LiveRetrieve` instance for both the parent agent and `dispatch`.
+
+### Added — Graceful step-cap soft landing and interactive REPL continuation (#947)
+
+- Added opt-in `SoftLandOnStepCap` and `OnStepCap` (`StepCapAction`, `StepCapDecision`, `StepCapEvent`) fields to `agent.Request` (and `golem.Turn`) so a run that hits `MaxSteps` without emitting a final answer can either extend its budget in place or execute one bounded, tool-free wrap-up synthesis call.
+- During a soft-landing wrap-up, tools are disabled on the wire request, any tool calls returned by the model are dropped undispatched, the transient wrap-up prompt is priced into the input budget without being kept in `State` or `Result.Messages`, and `StopReason` remains `step_cap_reached` even when a summary is produced or `finish_reason` is `length`.
+- Golem enables soft landing for both `-p` and REPL turns (recording `soft_land_on_step_cap: true` in `-trace` request metadata and a `step_cap_soft_land` event). In the interactive REPL, Golem prompts `Reached step limit (N/N). Continue for +10 steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit` before finalizing: Continue (`c`/Enter) grants `+10` steps seamlessly without losing tool history, Summarize (`s`) runs the tool-free wrap-up, and Quit (`q`/EOF) stops with no extra model call.
+
+### Added — Turn-aware auto-indexing, lazy interactive preflight, per-turn usage footer, and soft token/cost guardrails (#946)
+
+- **Turn-aware auto-index `turnGate`:** Detects same-host loopback contention (`localhost`, `127.0.0.1`, `[::1]` plus effective port, ignoring paths) across foreground chains (including `dispatch`, `delegate`, and recipe overrides) and background embedding/summary chains on both `llama-swap` and Ollama. Defers initial auto-indexing for a 10s startup quiet window (reset by line-editor input) before acquiring the writer lease or starting the 30s embed probe, sub-batches background embeds (max 1 in flight), pauses immediately on model-bearing turns with foreground drain priority and coordinated `/props` probe suppression, waits out a 15s post-turn cooldown, wakes immediately on `ctx.Done()`, and surfaces honest `/status` states (`warming (deferred until idle)`, `warming (paused during turn)`, `ready (refresh deferred)`, `ready (refreshing)`).
+- **Lazy interactive provider preflight:** Keeps config validation, project-context trust checks, destination admission, and safety/containment checks synchronous at startup while moving network-dependent provider prep (loopback discovery, inventory refresh, uncached registry lookups, Ollama `/api/show`, and unresolved capability preflight) off the interactive TTY pre-prompt path so prompts are ready in under 1s and required preflight completes before the first inference call. `/model set` can replace a startup model that fails its check, `/think` settings made before the first goal are kept, and problems the preflight finds are printed with the first turn. Headless `-p` and AgentFlow startup remain synchronous.
+- **Per-turn usage / cache / cost footer:** Standardizes the per-turn footer (`done · 8 steps · 42.3s · 324k tok · cache 78% · ~$0.42`) honoring `usage.go` clamping and honest degradation rules (`cost n/a`, `cache n/a`, `(X/Y reported)`, `(child coverage unknown)`, `usage unreliable (N)`, `partial`) alongside `#944` checkpoint summaries on mutations and cancellations, keeping cumulative totals in `/context`.
+- **Soft token/cost guardrails and `OnBeforeNextCall`:** Adds `-warn-tokens` (default `1000000`) and `-warn-cost` (default `2.00`), resolving `explicit CLI > effective Model Profile (golem.warn_tokens / golem.warn_cost_usd) > built-in` (`0` disables, re-evaluated on `/use`), backed by `OnBeforeNextCall` on `agent.Request` and `golem.Turn`. Interactive TTY sessions prompt `[y/N]` (`y` advances triggered thresholds by `+1×`; `N`/Enter/EOF stops cleanly with `usage_limit_reached`), headless `-p` and piped REPLs emit one advisory `stderr` warning per threshold and continue (also tightening `#947`'s terminal check for piped REPLs), and AgentFlow leaves the hook unset.
+
+### Changed — compact `<=3`-line interactive TTY startup header and `-v` / `/status` diagnostics (#946)
+
+- Default interactive TTY `golem` startup (without `-v`) now prints a compact header of at most 3 lines on stderr cleanly sized for 80 columns:
+  - Line 1: `golem · model profile: <id> · <model> on <provider> (<locality>)` (omitting `model profile:` when no Model Profile is active).
+  - Line 2: `<workspace> (<state>) · runtime: <profile> · mode: <mode> · <checkpoints>` (using the read-only checkpoint snapshot peek without acquiring an eager `.lock`).
+  - Line 3: mandatory `commands` disclosure driven by `Runtime.EffectivePermissions()` (preserving the unsandboxed host files+network warning or active Seatbelt/Bubblewrap policy even under `-mode plan`; omitted in `Inspect` for a 2-line header). It is never shortened; a policy wider than the terminal wraps at a word.
+- Moved the 6-line ASCII banner, routine already-covered destination manifest table, standalone `/status` hint, and full multi-row `golem` startup block behind `-v`, while keeping full multi-row diagnostics in both `-v` and REPL `/status`.
+- Preserved all critical disclosures without `-v`: full remote destination disclosure before any interactive consent prompt (`[y/a/N]` / `[y/N]`), interrupted-undo (D5) recovery warning, unapproved project-context review (`AGENTS.md` / `/trust`), and `needs attention` blocks beneath the compact header, as well as existing non-TTY, piped REPL, headless `-p`, and AgentFlow startup contracts.
+
+### Added — Recipe execution hints and inline REPL context mentions (#945)
+
+- **Optional recipe execution hints (`recipe`, `golem`, `cmd/golem`, `internal/configproj`)**:
+  - Added optional `read_only` (`bool`) and `max_steps` (`int`, `0..200`) fields to version 1 `.recipe.json` documents while preserving closed-schema validation (`DisallowUnknownFields()`, duplicate/case-variant/scalar-container checks) and full backward compatibility with existing v1 recipes.
+  - Added per-turn `ReadOnly`, `MaxSteps`, and `ForeignExposure` controls to `golem.Turn` so `read_only: true` recipes narrow the turn's toolset to read-only inspection tools even inside write-enabled or native scratch REPL sessions without mutating session mode, and `max_steps` applies a turn-level step ceiling (bounded by an explicit CLI `-max-steps` cap when set). `golem.Runtime.ReadOnlyTurnTools` reports the tools such a turn is offered, so a host can describe it (the CLI hashes them for its trace) without repeating the runtime's rule.
+  - Included the read-only recipe instructions in the recorded system prompt so traces reflect the restrictions sent to the model.
+  - Projected `read_only` and `max_steps` into Golem Workbench's metadata-only `configproj.RecipeView` without exposing recipe templates or input defaults.
+- **Inline REPL context mentions (`cmd/golem`)**:
+  - Added pre-turn expansion of `@file:<path>`, `@diff`, `@staged`, and `@pr:<num>` in interactive REPL prompts (leaving `-p` one-shot prompts literal).
+  - Bound mentions to the workspace opened at startup, screened removed lines in diffs for secrets, and preserved prior exposure history when adding a PR.
+  - Enforced workspace root confinement via `agent/tools.Workspace` (refusing escapes, symlinks, binary files, and credential paths), hardened host-git diff capture (`--no-ext-diff --no-textconv -- .` with credential-path hunk stripping, never entering a nested repository or rewriting the index), bounded argv-first `gh` PR fetching with foreign exposure tracking (`mention:pr`) under `-strict-approval`, configured-secret refusal, `secretscan` redaction applied before any content is cut (a diff cut at its bound says so and never ends in half a key), and fresh `promptfence` framing. A failed `git` or `gh` step is reported in Golem's own words, never with the tool's output.
+
+### Added — Unified Permission Modes, interactive Trusted + ask default, and lazy/eager checkpoint lease split (#944)
+
+- **Unified Runtime Profile and Permission Mode surface (`cmd/golem`, `internal/golemmeta`)**:
+  - Added `-runtime-profile inspect|preview|trusted` (retaining `-profile` as a soft-deprecated alias with value-free conflict rejection), `-mode plan|ask|edit|auto`, and REPL `/mode [plan|ask|edit|auto]` (registered in `internal/golemmeta.ReservedSlashCommands` and surfaced in startup status, `/status`, `/help`, and `/profile` disambiguation).
+  - Updated bare interactive TTY `golem` to default to **Runtime Profile `Trusted`** with **Permission Mode `ask`** so operators get approval-gated writes and commands out of the box without startup flags. Trusted also turns on the workspace RAG auto-index (file text goes to the configured embedding model's server, after destination admission when it is remote), `retrieve` and the model memory tools; `-no-rag`, `-no-memory` or `-runtime-profile inspect` turn them off. This change keeps `golem.Options{}` in the library, piped non-TTY REPL sessions, and headless `-p` fail-closed at `ProfileInspect` + `plan` (rejecting mutating `-mode edit|auto` in `-p` and under explicit `inspect`).
+  - Kept `-mode plan` on interactive TTY sessions under `Trusted` as a reversible read-only posture (`Turn.ReadOnly = true`, retaining workspace reads and Trusted-host read-only Git tools / `dispatch`), distinct from the irreversible `-runtime-profile inspect` ceiling.
+- **Permission Mode semantics, host `auto` confirmation, and dedicated provenance (`agent`, `golem`, `internal/agenttrace`, `internal/runview`, `cmd/golem`)**:
+  - Stored Permission Mode on the REPL session independently of `approvalGrants` and snapshotted it per turn: `edit` auto-approves keyed workspace `write_file`/`edit_file` (leaving `verify_command`, `run_command`, and `start_command` prompted), and `auto` adds keyed `run_command`/`start_command`/`verify_command` while requiring one explicit `[y/N]` confirmation whenever entering or starting `auto` on an unsandboxed host (non-TTY unsandboxed `-mode auto` fails closed).
+  - Preserved all hard boundaries (`VerdictBlock`/`VerdictAbort`, exposed `-strict-approval` via `ApproveFresh`, `harnessFileCall`, `stop_command`, `promote_artifact`, and `mcp__*`), rendered sanitized previews (`agent.SanitizePreview`) on mode auto-approvals, prevented grant minting, and reset `edit`/`auto` back to `ask` on `/new`, `/clear`, and successful `/resume`.
+  - Added dedicated mode-approval provenance (`agent.ApprovalDecision.ViaMode`, `ToolCallRecord.ApprovalMode`, `ToolResultEvent.ApprovalMode`, `golem` `tool.finished` `approvalMode`, `agenttrace` `approval_mode`, and `runview` `SpanView.ApprovalMode`) while keeping `ViaGrant = false` so mode auto-approvals are never conflated with session grants.
+- **Lazy vs eager checkpoint lease split and D5 interrupted-undo gate (`cmd/golem`)**:
+  - Deferred exclusive checkpoint lease acquisition for bare interactive TTY `golem`, `-mode ask`, and `-mode plan` until the first approved mutation inside `checkpointJournal.Prepare` (post-approval, pre-mutation), `/undo`, or `/rewind` confirmation, with non-latching retry on lease contention and lifetime retention until process exit once acquired.
+  - Preserved eager fail-closed checkpoint lease acquisition for explicit `-allow-write`, `-mode edit|auto`, headless write `-allow-tool`, and live transitions into `/mode edit|auto` or `/allow-write`.
+  - Allowed explicit `Turn.ReadOnly` (`plan`) turns while an interrupted `/undo` is pending under the D5 gate while continuing to block mutating turns until resolved.
+- **Documentation (`docs/least-privilege.md`, `docs/golem.md`)**:
+  - Documented the interactive TTY `Trusted` + `ask` default, `-runtime-profile`/`-profile`, `-mode`/`/mode`, unsandboxed host `auto` confirmation, lazy/eager checkpoint lease semantics, and unchanged library/piped/headless `Inspect` defaults.
+
+### Added — Surfaced `/undo` turn footer, `/rewind` picker, and side-effect-free startup checkpoint peek (#944)
+
+- **Side-effect-free startup checkpoint peek:** Interactive Golem sessions starting without `-allow-write` inspect existing workspace checkpoint counts through `sqlitedsn.Snapshot` under a short nonblocking shared flock on an existing `.lock` (never creating or chmodding files, reusing `audit_store` identity/regular-file/nonempty-WAL checks plus private mode/ownership validation, skipping `integrity_check`, and counting `completed`, `undoing`, and `open` states in one query). Missing stores report `0`; busy, unsafe, unsupported, or unrecovered stores report `checkpoints unavailable` without fabricating `0`, and `/status` renders the cached counts with zero database queries.
+- **Surfaced `/undo` turn footer:** Checkpoint sealing now returns `(checkpointID, appliedFileCount)` (counting distinct changed files). Turns that seal checkpointed mutations append `N file(s) changed · checkpoint #ID saved · /undo to revert` (never `/undo <ID>`), and canceled or partial-turn error exits that sealed mutations emit the same reminder.
+- **`/rewind` interactive picker and read-only `/checkpoints`:** Added `/rewind` (reserved in `internal/golemmeta`) to browse completed checkpoints read-only with sanitized file paths and authenticated evidence labels, acquire the exclusive checkpoint lease only on explicit confirmation (reused by a later `/allow-write`), resume any interrupted undo first, and revalidate selected checkpoint IDs and ordering before restoring files. `/checkpoints` stays read-only across profiles using the snapshot opener and `loadAuditWorkspaceVerifier` when no writer lease is held.
+
+### Added — Hardened shared internal Git runner and read-only VCS library tools (#944)
+
+- **Shared hardened internal Git runner (`internal/hostgit`)**:
+  - Unified host Git executable verification, workspace-filtered `PATH`, lexical + file-identity workspace containment checks, `CapWriter`, repository-layout (`core.worktree` relocation) validation, local/worktree config safety prechecks, and credential-diff / dangling-tail output screening in `internal/hostgit` so `agent/tools` and `cmd/golem` share one hardened implementation without circular imports.
+  - Enforced a Git 2.45+ version floor, config-isolated environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_NO_LAZY_FETCH=1`, `LC_ALL=C`), explicit bare-repo/fsmonitor/ext-diff/textconv/pager/index-refresh guards, and fail-closed refusal of restricted repository-local and worktree config directives (`include.path`, `includeIf.*`, `filter.*.clean/smudge/process`, `diff.external`, `diff.*.textconv/command/driver`, `core.sshCommand`, `core.askPass`, `core.pager`, `core.editor`, `credential.helper`, `gpg.*.program`, `pager.*`). `core.hooksPath` and `core.fsmonitor` are overridden on every call instead, so repositories that set them stay readable.
+  - Refactored `cmd/golem` (`hostgit.go`, `gitcontext.go`, `agentflow_parallel.go`, `mentions.go`) to delegate to `internal/hostgit` and added an AST process-launch guard for `internal/hostgit`.
+- **Concrete read-only VCS library tools (`agent/tools`)**:
+  - Added `*agent/tools.GitStatus` (`git_status`), `*agent/tools.GitDiff` (`git_diff`), `*agent/tools.GitLog` (`git_log`), `*agent/tools.GitShow` (`git_show`), and `agent/tools.NewGitReadTools(ws)` with `Effect: {Class: Read, Approval: ApprovalNever}` and `Origin: OriginWorkspace` (Part 2 of #944).
+  - Enforced strict flag-injection and pathspec-magic refusal, single commit/tag OID validation (rejecting raw blobs, trees, and ranges in `git_show`), workspace root identity verification, intrinsic `interceptor.IsCredentialPath` filtering across status/diff/stat outputs, `internal/secretscan` redaction, and a 64 KiB output cap with explicit truncation disclosure.
+- **Trusted-host-only runtime admission & CLI mounting (`golem`, `cmd/golem`)**:
+  - Registered the four concrete pointer types in `golem`'s `libraryTool` (`ProvenanceLibrary`, not `floorExempt` or `strictExemptNames`) and `isReadOnlyTurnExtra` (retained on `Turn.ReadOnly` turns and `ReadOnlyTurnTools()` while rejecting opaque and embedded impostors).
+  - Enforced exclusion from `ProfileInspect`, Native Trusted (`CheckSandboxBindings` / `-sandbox seatbelt|bwrap`), and sessions with `Options.ScopeGuard` (`ErrProfileIncompatible`).
+  - Mounted the four parent-only tools in `cmd/golem` on Trusted host sessions outside AgentFlow (`-plan`/`-goal`) modes, keeping `gh pr` outside the model tool tier and `dispatch` child tools unchanged.
+- **Diff screening fixes shared with `@diff` and `@staged`**:
+  - Secrets on lines removed by a merge or shown in an unresolved conflict are now redacted. Those diffs carry one marker column per parent, and only the first was recognized.
+  - Credential paths stay withheld when `diff.srcPrefix` and `diff.dstPrefix` rewrite the patch headers.
+
+### Added — Session-only bounded command-prefix approvals and `/grants` revocation (#944)
+
+- **Additive `agent` prefix-approval contract (`agent`)**:
+  - Extended `agent.ToolPlan` additively with `PrefixGrant *agent.ApprovalCandidate` carrying an opaque structural key and sanitized display label, plus optional `agent.PrefixApprover` (`ApproveWithPrefix`) preferred by dispatch while keeping `RiskApprover`, `KeyedApprover`, `Approver`, and `FreshApprover` backward-compatible.
+  - Implemented `PrefixApprover` on `strictApprover` so exposed `-strict-approval` runs suspend both exact and prefix grants via `ApproveFresh` and never return `ViaGrant = true`.
+- **Strict allowlisted `exec-prefix:v1:` `go test` grammar (`agent/tools`, `golem`)**:
+  - Emitted `PrefixGrant` from foreground `(*RunCommand).Plan` only after executable resolution, strict-mode network narrowing, and scratch stamping, and stripped `PrefixGrant` at `golem`'s approval floor for all non-`*agenttools.RunCommand` tools (never emitted for `start_command`, `stop_command`, `verify_command`, `promote_artifact`, or `mcp__*`).
+  - Restricted eligibility to validated workspace-local unit-test `go test` invocations against an external `go` toolchain binary on platforms with verified OS file identity (refusing workspace-local executables/symlinks, non-`go` targets, out-of-workspace or protected-directory patterns, `-tags`/`-mod`/`-bench*`, and code-execution or build-escape flags such as `-exec`, `-toolexec`, `-vettool`, `-o`, `-c`, `-overlay`, `-modfile`, `-work`, `-C`, `-coverprofile`, `-ldflags`, `-gcflags`, `-args`, and `--`).
+  - Bound canonical workspace root, cwd, resolved executable path/real-path/OS-file-identity, sanitized environment values, effective and requested timeouts, and sandbox/network/scratch policy into the opaque `exec-prefix:v1:` key, with `recheckExecPlan` re-verifying external `go` real-path identity before launch.
+- **Interactive `[y/s/p/N]` prompt and `/grants` listing + revocation (`cmd/golem`)**:
+  - Added strictly in-memory `exec-prefix` session grants (never persisted to disk; cross-session persistence remains deferred to `#420`) offered via `[y/s/p/N]` on interactive TTY `run_command` calls when `PrefixGrant != nil`, while preserving `a`/`always` as an exact-session compatibility alias and failing closed on `p` for non-TTY sessions, non-`run_command` tools, and calls without a candidate.
+  - Enhanced `/grants` to list active session grants with stable opaque IDs, scope (`exact`, `exec-prefix`, or `all-edits` for the grant that covers every edit), and control-sanitized labels with recognized secrets redacted, and added `/grants revoke <id>` to revoke a single grant without clearing other session grants or triggering `/grants clear`'s process-local TOFU destination suppression.
+  - Labeled an exact command grant with its full command, as in `run_command (timeout: 120s, dir: submod): go test .`, so two grants for one program can be told apart before `/grants revoke`. Added `agent/tools.ExecGrantLabel`, which builds that label. A secret the scanner does not recognize, such as a short password, still shows as it did in the approval prompt.
+  - Preserved full grant resets on `/new`, `/clear`, successful `/resume`, `/grants clear`, and process exit.
+- **Documentation (`docs/golem.md`, `docs/least-privilege.md`)**:
+  - Documented `[y/s/p/N]`, the `a`/`always` exact-session alias, the `exec-prefix:v1:` `go test` grammar and key bindings, `/grants` sanitized labels and `/grants revoke <id>`, and session-only command-grant lifetime.
+
+### Added — Persistent interactive TOFU remote destination trust and `/destinations` management (#943)
+
+- Added a hardened persistent Trust-On-First-Use (TOFU) destination trust store at `$XDG_DATA_HOME/golem/destination-trust.json` (fallback `~/.local/share/golem/destination-trust.json`) with `0700` directory and `0600` regular-file permissions, symlink/ownership/workspace-containment refusal, rooted fd-identity checks, cross-process flock-serialized atomic writes, and fail-closed zero-trust handling on corrupt or unsafe stores.
+- Bound each remembered destination record to provider key, canonical effective `base_url`, normalized `api_format`, structured credential source (keyless or pure `${ENV}` references; literal and mixed literal/`${ENV}` keys remain session-only via `config.Config.APIKeyHasLiteral`), qualified Model Profile ID or verified user-config origin (`OriginWorkingDir`, explicit `-config`, and `GO_LLM_CONFIG` are excluded), data-bearing purposes, and `provider.DestinationSchemeVersion`.
+- Scoped TOFU consent strictly to interactive TTY REPL sessions (`isREPLMode && stdinTerm`) with explicit `[y/a/N]` prompts for eligible remote destinations (`[y/N]` for ineligible origins or credentials), never auto-persisting on `y`, never promoting `-allow-destination` flags, and keeping headless `-p`, AgentFlow `-plan`/`-goal`, piped REPLs, and `golem index|source|models` completely excluded from TOFU.
+- Added REPL `/destinations [revoke <id> | clear]` (immediately invalidating live session authority while keeping `/trust` dedicated to project context), CLI `golem destinations list | revoke <id> | clear` (no network I/O), and process-local TOFU suppression on `/grants clear`.
+
+### Added — Tool-capable single-turn `/escalate` with bounded handoff and isolated security controls (#943)
+
+- Added the REPL `/escalate [profile-id] [prompt...]` command (registered in `internal/golemmeta` and `/help`) to run one tool-capable turn against an explicit Model Profile or the active profile's `golem.escalation_profile` default, always returning cleanly to the primary Model Profile on completion, error, or cancellation without modifying `.active.json` or primary session state.
+- Added turn-specific `golem.Turn.HistoryProjection` and `golem.Turn.RetainForeignExposure` so `/escalate` sends a bounded, sanitized handoff (durable summary, recent turns, current goal, recent failure evidence, and hardened `@diff` / `@staged`, excluding unauthorized staged `/consult` advice) while preserving full persisted session history, Runtime Profile, Permission Mode, sandbox, approver, and `/undo` checkpoint ownership. A bare `/escalate` continues the latest goal even when its turn failed, failed commands count as failure evidence, an automatic diff that cannot be read safely or does not fit the escalation model is left out with a notice, and an escalation never compresses the saved conversation.
+- Enforced an isolated temporary `DestinationGate` (honoring interactive TTY TOFU, literal-key boundaries, and `/grants clear` suppression without mutating primary destination authority), a mandatory union configured-secret matcher (`base || escalation`) across handoff, tool calls/outputs, and non-loopback `openai-compat` outbound request bodies even without `-interceptors`, and `ForeignExposure: "escalate"` persisted and retained across turn failure and cancellation.
+- Integrated `/escalate` with cross-profile `turnGate` loopback contention recomputation and soft usage guardrail precedence (`explicit CLI > escalation profile > built-in`), restoring both to the primary profile on return.
+
+### Added — Active Model Profile persistence, `-use` / `/use` / `golem use`, and `config.GolemDefaults` (#943)
+
+- **Active Model Profile persistence (`profiles`, `internal/profileid`, `internal/configproj`)**:
+  - Added `(*profiles.Store).Active`, `SetActive`, and `ClearActive` persisting `{"version":1,"active_profile":"<id>"}` at `<os.UserConfigDir>/go-llm/profiles/.active.json` inside the `0700` private profiles boundary (`0600` atomic temp-file writes, symlink/non-regular refusal, automatic exclusion from `Store.List()` via `ParseID`).
+  - Extracted shared Model Profile ID validation into `internal/profileid` so `config` and `profiles` enforce one canonical syntax without import cycles.
+  - Projected `active_profile_id` and bounded `active_profile_diagnostic` onto `configproj.ProfileCatalog` for Golem Workbench and Firn IDE while keeping `configview` I/O-free, `go-llm-mcp` on deterministic `models.json` discovery, and Stage 1 Workbench AST-guarded against `SetActive`/`ClearActive`.
+- **Advisory `"golem"` defaults block (`config`, `profiles/curated/local.json`)**:
+  - Added optional top-level `config.GolemDefaults` (`dispatch`, `dispatch_role`, `delegate`, `delegate_role`, `max_steps`, `escalation_profile`, `warn_tokens`, `warn_cost_usd`) with `max_steps` bounded to 1–200 like a recipe's, strict rejection of authority-bearing fields (`runtime_profile`, `permission_mode`, `sandbox`, `allow_*`, `grants`, `trust`), pure validation in `(*Config).validate()`, full `config.Document` cloning/UTF-8/round-trip preservation, and `CodeRoleInUse` checks in `(*Document).RemoveRole`.
+  - Added `"golem": {"dispatch": true, "delegate": false}` to `profiles/curated/local.json`.
+- **Golem CLI & REPL Model Profile surface (`cmd/golem`, `internal/golemmeta`, `internal/providerbootstrap`)**:
+  - Added `-use <id>` (mutually exclusive with `-config`), `golem use [<id> | --clear]`, REPL `/use [<id> | --default <id>]`, and `/profile` disambiguation pointer; registered `/use` and `/profile` in `internal/golemmeta` reserved slash commands.
+  - Updated interactive TTY startup precedence so saved active Model Profile beats `./models.json` and user `models.json` while staying behind `-use`/`-config` and `GO_LLM_CONFIG`, failing closed on broken/missing active pointers while allowing explicit `-use` to bypass them.
+  - Merged advisory `config.GolemDefaults` after resolving Runtime Profile and sandbox from explicit CLI flags and before route planning and destination admission, suppressing incompatible defaults with visible notices rather than widening authority.
+  - Built atomic mid-session `/use` switching with a fresh `DestinationGate`/`destinationAdmission` (reusing prior session remote consents only on exact destination, `api_format`, and structured credential-source match, revoking superseded gates on switch and clearing all session grants on `/grants clear`), moving retrieval, its background index job and `-grounding` to the new profile's models, union configured-secret matching across both agent interceptors and outbound `openai-compat` transport `ContentGuard` (`providerbootstrap.Options.AdditionalContentGuard`), retargeted history-compression summarizer, rebuilt `dispatch`/`delegate_code` tools, and preserved conversation history, Runtime Profile, and sandbox.
+
+### Fixed — Golem reports missing `context_window` honestly at startup and in `/model` instead of promising a safe 8192-token fallback (#890)
+
+Golem's input-ceiling status line (`/model`, `/model set`) and startup/`/status` needs-attention entry no longer label an 8192-token default ceiling as a `safe fallback` when models lack a known `context_window`.
+
+- `inputCeilingResolution.line()` and `inputCeilingResolution.problem()` now report `default` with the exact cause (missing `context_window`, failed model lookup, recommendation without known windows, or output reserve consuming every known window) and state clearly that the router refuses models without a known `context_window`, distinguishing routes where another eligible candidate has a usable window from routes where every goal will be refused.
+- Added regression tests in `provider` verifying that missing `context_window` and oversized-prompt rejections produce distinct per-model error messages on global, strict-chain, and non-strict-chain paths while preserving `errors.Is(err, provider.ErrBudgetExceeded)`.
+
+### Fixed — Golem reports refused model checks and quotes selectors (#829)
+
+`golem models -probe-all` and `-reprobe` leave a tools request that returns
+HTTP 404 unsaved, even if another model answers. Some gateways return 404
+when they cannot route a tools request. Golem no longer treats that response
+as a seven-day denial of access to the model. Version 2 of `chat-stream-tools`
+retires answers from the previous recipe. Plain chat and Ollama answers
+remain valid.
+
+Refusal messages suggest what to check next. If every provider refuses its
+plan, the command still prints the listing and exits with status 1. The text
+listing now quotes each selector and escapes embedded quotes and backslashes.
+The JSON format is unchanged.
+
+### Fixed — Golem startup capability checks (#828)
+
+Golem now checks chat, streaming and tool calling together before starting.
+Interrupting a startup check prints one cancellation line and stops further
+checks. A failed capability-store read reuses provider metadata for up to
+five seconds while retrying the store.
+
+After an automatic tools check gets HTTP 401, 403, 404 or 429, the next
+startup can check a fallback. The five-minute cooldown applies only to that
+credential, endpoint and model. Explicit checks remain available. A short
+server-error cooldown can no longer shorten a longer inconclusive result.
+
+### Fixed — Scope pending tool plans per call so concurrent runs do not evict each other (#822)
+
+- Added `agent.ToolCallScope(ctx)` backed by a fresh per-dispatch random scope token attached across each tool call's `Plan` and `Invoke` in `agent/dispatch.go` and `agent/dispatch_parallel.go`.
+- Replaced the one-slot pending plan caches in `agent/tools` (`execPlanCache` for `run_command`/`start_command`, `mutatingBase` for `write_file`/`edit_file`, and `PromoteArtifact`) with a shared bounded, TTL-expiring `pendingPlanCache` keyed by `(ToolCallScope(ctx), argsHash)`.
+- Dispatch releases unused plans immediately on denial, cancellation, or other early exits so they cannot crowd out a call awaiting approval. Cross-run consumption, mismatched arguments, expired plans, and `#584` approval-state flips continue to fail closed.
+
+### Security — Suspend reusable approvals on strong workspace detector hits (#820)
+
+With both `-strict-approval` and `-interceptors`, Golem now asks for fresh
+approval after a workspace result contains a recognized instruction phrase,
+including scrambled, base64 or hex forms. Headless runs deny subsequent
+actions that need approval. The first exposure cause names the detector and
+file or tool in `/grants` and survives resume. Weak phrases and zero-width
+characters stay advisory. Both flags remain off by default.
+
+### Security — Strict approval after network-allowed sandbox commands (#819)
+
+Golem now records a `run_command` result (including scratch runs) as foreign
+when Seatbelt or Bubblewrap allowed network access at launch. The same holds
+for `command_status`, `command_tail` and `stop_command` results for a job
+launched that way. The policy counts even when the command made no
+connection, timed out, was canceled or failed to run. With
+`-strict-approval`, subsequent actions that need approval ask again and newly
+approved commands run with network denied. In one-shot mode those actions are
+denied even with `-allow-tool`. Host and network-denied results keep their
+previous behavior.
+
+With `-interceptors`, an injection detector hit in such a result now blocks
+it before the model reads it. Before, the result was tagged and delivered.
+This applies with or without `-strict-approval`.
+
+Library hosts see the same change: `agent/tools` command results under a
+native policy that allows network carry `agent.OriginForeign`, so they set
+`agent.Result.Exposure` and take the foreign detector verdicts.
+
+### Added — Expose API key form in `configview` and warn on plain-text `api_key` (#816)
+
+- Added optional v1 wire fields `key_source` (`configview.KeySource`: `"literal"`, `"env_ref"`, or omitted `""` when no key is configured) and `key_ref_names` (`[]string`, referenced `${NAME}` environment variable names in reference order) to `configview.ProviderSummary`. Both fields are populated purely from `config.Config.APIKeyRefNames` with no I/O and never emit key values; keyless providers remain byte-identical to the frozen v1 wire contract.
+- `golem models -json`, the MCP `go-llm://configview/v1` resource, and `internal/configproj` now project provider key form from `configview` as the single source of truth.
+- Golem prints one stderr warning line at startup naming each provider whose `models.json` `api_key` is stored as plain text and pointing to `${NAME}` environment variable references, while staying silent for `${NAME}` references and keyless providers. Plain-text keys continue to work.
+
+### Fixed — Streamed tool-call arguments match non-streaming scalar normalization (#810)
+
+`provider/openaicompat`'s streaming tool-call accumulator now re-applies the JSON-string envelope before calling `normalizeToolCallArguments` in `Snapshot` when fragments arrived inside OpenAI's string envelope (`fragModeEncoded`).
+
+- Streamed and non-streaming `Chat` now return identical `ToolCall.Function.Arguments` for every enveloped value: objects and arrays unwrap as before, while scalar literals (`"42"`, `"true"`, `"null"`), whitespace strings, and JSON-encoded strings containing objects stay wrapped as JSON strings instead of narrowing to bare scalars, collapsing `"null"` to `nil`, or double-unwrapping.
+- Empty string envelopes (`""`), JSON `null`, and raw-mode fragments are unchanged.
+
+### Fixed — Enforce bounded tool-call and event limits on OpenAI-compat streams (#809)
+
+`provider/openaicompat` now enforces configurable per-stream safety bounds on `ChatStream` and `GenerateStream`, eliminating unbounded accumulation from runaway or hostile SSE servers.
+
+- Added `StreamLimits`, `DefaultStreamLimits`, `WithStreamLimits`, `ErrStreamLimitExceeded`, and `*StreamLimitError` (with defaults: 1 MiB per tool call's arguments, 4 MiB total tool-call argument bytes per stream, 128 distinct tool calls, 100,000 SSE data events, plus a 4 KiB per-call metadata cap on `ID`/`Type`/`Function.Name` and a 10,000-line consecutive non-data SSE cap).
+- Limits are checked before appending or allocating; hitting any bound stops reading immediately, emits no `Done` or `Done+Partial` chunk, and returns an error wrapping `ErrStreamLimitExceeded` (classified as non-infrastructure by `provider.IsInfrastructureError`) without echoing server payload text.
+- Replaced `bufio.Scanner` in `provider/openaicompat`'s SSE reader with a bounded `bufio.Reader` loop to eliminate quadratic rescanning on trickle (1-byte-per-read) streams while preserving the 1 MiB line limit and CRLF/EOF semantics.
+- Added byte bounds to `provider.Collect` (16 MiB default, configurable via `provider.CollectWithLimit`, returning `provider.ErrCollectLimitExceeded`) and `mcp`'s streaming FIM aggregator (4 MiB).
+
+### Added — Propagate `finish_reason` across Ollama and Generate responses and stop the agent on truncated replies (#793)
+
+- Added `DoneReason` (`json:"done_reason,omitempty"`) to `ollama.ChatResponse` and `ollama.GenerateResponse`, and `FinishReason` (`json:"finish_reason,omitempty"`) to `provider.GenerateResponse`.
+- Both adapters populate `FinishReason` on chat and generation replies, including final stream chunks. The string stays empty when omitted or on a cancelled partial. The new `Finish()` method returns a normalized reason and a `Reported` flag. An unfamiliar reason maps to `unknown` with `Reported` true.
+- `compat` `/v1/completions` (streaming and non-streaming) now forwards a reported upstream `GenerateResponse.FinishReason` before falling back to its token-count heuristic.
+- A final reply cut off at the token limit now returns `agent.Truncated`, including when a thinking-only retry cannot fit. Complete tool calls still run in order. Unfinished calls remain in the step record only. The Ollama adapter now delivers streamed tool calls once on the final chunk to prevent duplicate execution.
+- Golem reports `truncated` in its footer, `run.finished`, and machine result. Full traces record `result.StopReason` as `5` and the step's `finish_reason` as `length`. Golem identifies incomplete source summary JSON as truncated when the provider reports the limit.
+
+### Added — Observed real-run capability evidence and refusal flags (#741)
+
+- Added `fingerprint.MethodObservedRun` (`"real-run"`, v1) so `fingerprint.ReadCapabilities`, `NextReadingTransition`, and `Prune` recognize real-run observed answers and `run_refused` flags across both `ollama` and `openai-compat` adapters without conflating them with active probe recipes (`RecipeFor` continues to return `false`).
+- Exported `provider.RecordObservedRun` and `provider.ObservedProviderConfig` (implemented directly by `config.ProviderConfig`), letting Golem and direct embedding hosts (such as Firn's runtime) record passive capability observations, `run_refused` flags on HTTP `400`/`422`, and per-account `model_access` `answered` rows without exposing account HMACs or storing prompt/reply content:
+  - Positive observations follow the `#735` reply contract (`chat`, `stream`, complete streamed `tool_call` with `DetailToolCalled`, enabled `thinking` when thinking text or reasoning tokens are returned, and `sampling` for explicit wire decoding overrides), throttled to at most one row per 24 hours per capability unless clearing an active flag or superseding a newer probe answer.
+  - Plain replies to requests offering tools record `chat`/`stream` and nothing for `tool_call`; incomplete, partial, or errored streams record nothing.
+  - HTTP `400`/`422` refusals immediately append unthrottled `run_refused` flags on the capabilities the request used (never recording `no`); `401`/`403`/`404`/`429`/`5xx` flag nothing and `403`/`404` write no `model_access` row.
+  - `model_access` repeats are throttled to once per 24 hours only while the newest row is already `answered`; a completed run immediately supersedes `refused` or absent access for that credential's account while leaving other keys isolated.
+  - Rows are filed under the model's content digest: `provider.WithObservedDigest` when the host passes one (native Ollama hosts should, since a registry reads evidence at the runtime's digest), else the stored listing snapshot's digest, else name-only.
+  - Both throttles hold across concurrent calls in one process, so runs that finish together append one row, not one each.
+- Added `RoutePlan.Outcome()` and `RoutePlan.ExecutedChatRequest()` so callers attribute both successes and non-`Done` refusals in fallback chains to the exact provider, model, and effective wire options that ran.
+- Wired passive real-run observation into Golem's real model-call loops (startup, lazy preflight, `/model set`, `/use`, `/escalate`, `dispatch`, and `delegate_code`) using each bundle's materialized effective `config.ProviderConfig`, keeping observation active under `-no-cap-probe` while sending zero extra requests and treating store errors as best-effort. Golem files a native Ollama model's rows under the live digest of the routed model, so routing reads them without a published listing.
+
+### Added — Export Golem's per-use-case capability requirements (`agent.UseCaseRequirements`) (#738)
+
+Exported `agent.UseCaseRequirements() map[string]provider.Capability` so hosts that embed Golem (such as Firn IDE) can pass the exact same `configview.BuildInput.Requirements` table as `golem models -json` without maintaining a duplicate copy.
+
+- Declares Golem's consumer call shapes (`agent`, `planning`, `chat`, `analysis`, `embedding`, `completion`) and returns a fresh map on each call.
+- `cmd/golem`'s `golemViewRequirements` now delegates directly to `agent.UseCaseRequirements()`; `golem models` output is unchanged.
+
+### Added — Classify provider HTTP 401/403 as `provider_auth` naming the configured provider (#709)
+
+- Golem reports `provider_auth` on `run.failed` when the final model provider rejects credentials with HTTP 401 or 403. The event includes the configured provider name, capped at 8 KiB for display.
+- Router callers and `FailureMessage` presenters can match `provider.ErrCredentialsRejected` with `errors.Is` or use `errors.As` to read the full name and numeric status from `*provider.CredentialsRejectedError`. The underlying HTTP error remains available through `Unwrap` and is excluded from JSON.
+- The final `golem.result.v1` record retains the `internal` code for these failures. Its message now omits server-supplied text and matches the sanitized event message.
+
+### Added — OS credential store for provider API keys (#690)
+
+- Added `golem credentials set` for hidden or piped input and `golem credentials account` for the Firn account name. Linux lookups leave locked keyrings locked. `GO_LLM_NO_CREDENTIAL_STORE=1` disables store access in Golem and `go-llm-mcp`.
+- Show stored-key provenance in `golem models -json`, the MCP config view and the active Workbench profile without exposing the key.
+- Added Firn v1 compatible OS credential store support in `config` (`CredentialServiceV1 = "io.github.kstruzzieri.go-llm.provider-api-key.v1"`, `CredentialAccount`, `CredentialStore`, `NewOSCredentialStore` backed by `github.com/zalando/go-keyring v0.2.6` behind `darwin || linux || windows` build tags with a pure-Go unsupported fallback, `NewMemoryCredentialStore`, `StoreProviderCredential`, `LookupProviderCredential`, `DeleteProviderCredential`, and `Document.StoreProviderCredential`), ensuring keys stored by Firn IDE and Golem interoperate with zero migration and zero secret bytes in `models.json`.
+- Added typed credential store sentinels and diagnostics (`ErrCredentialNotFound`/`CodeCredentialNotFound`, `ErrCredentialStoreUnavailable`/`CodeCredentialStoreUnavailable`, `ErrCredentialAccessDenied`/`CodeCredentialAccessDenied`), guaranteed never to carry secret bytes.
+- Added post-URL-override, endpoint-bound credential lookup (`Config.ResolveCredentialStore`, `Config.APIKeyFromStore`, and `internal/providerbootstrap` `Effective.ResolveCredentials` / `Options.CredentialStore` / `Options.ConfigOrigin`) enforcing the three-step rule: `OriginWorkingDir` (`./models.json`) never consults the store; any non-empty authored `api_key` wins without consulting the store; empty/absent `api_key` resolves against the canonical endpoint after `-base-url`/`-ollama-url` overrides.
+- Integrated OS credential store provenance across Golem CLI (`run`, `/use`, `/escalate`, `models`, `index`, `source`, `preflight_lazy`), `golem.Options.CredentialStore`, `mcp.WithCredentialStore` / `cmd/go-llm-mcp`, `Bundle.SecretMatcher` (and outbound `ContentGuard`), destination consent prompts (`sends api_key from OS credential store`), TOFU destination trust (`credential_store` identity distinct from `none` and `env_ref`), auth-failure repair text, and `configview.KeySourceCredentialStore` (keeping `configview.Build` strictly I/O-free), while suppressing plain-text `literalAPIKeyWarnings` for store-backed keys.
+- Added a build-tagged macOS Keychain integration test (`//go:build darwin && keyring_integration`) exercising real Keychain `Set` -> `Get` -> `Delete` with synthetic cleanup.
+
 ## [0.9.0] - 2026-12-11
 
 ### Added — Golem Workbench Runs and Profiles & Recipes tabs (#937)

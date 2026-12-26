@@ -26,7 +26,7 @@ func TestProbeRecipes_FixedVersionsAndBudgets(t *testing.T) {
 			Message: "Call get_time.",
 		},
 		{
-			Method: "chat-stream-tools", Adapter: "openai-compat", Version: 1,
+			Method: "chat-stream-tools", Adapter: "openai-compat", Version: 2,
 			Capabilities:  []string{"chat", "stream", "tool_call"},
 			UsualRequests: 1, MaxRequests: 2, MaxOutputTokensPerRequest: 2048,
 			RequestTimeout: 3 * time.Minute, MaxResponseBytes: mib,
@@ -73,6 +73,20 @@ func TestProbeRecipes_UnknownMethods(t *testing.T) {
 		}
 		if v := MethodVersion(method); v != 0 {
 			t.Errorf("MethodVersion(%q) = %d, want 0", method, v)
+		}
+	}
+}
+
+func TestMethodObservedRun_NotAProbeRecipe(t *testing.T) {
+	if r, ok := RecipeFor(MethodObservedRun); ok || !reflect.DeepEqual(r, ProbeRecipe{}) {
+		t.Fatalf("RecipeFor(%q) = %+v, %v, want zero recipe and false", MethodObservedRun, r, ok)
+	}
+	if v := MethodVersion(MethodObservedRun); v != 1 {
+		t.Fatalf("MethodVersion(%q) = %d, want 1", MethodObservedRun, v)
+	}
+	for _, adapter := range []string{AdapterOllama, AdapterOpenAICompat} {
+		if _, err := RecipeForRequest(CapabilityProbeRequest{Method: MethodObservedRun, Capabilities: []string{"chat"}}, adapter); err == nil {
+			t.Errorf("RecipeForRequest(%q, %q) succeeded; want error", MethodObservedRun, adapter)
 		}
 	}
 }

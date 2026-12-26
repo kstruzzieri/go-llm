@@ -1,6 +1,6 @@
 # Local CI
 
-This repository uses a Docker-backed local CI runner so lint, race tests, and compile-smoke checks run before pushes without relying on GitHub Actions minutes.
+This repository uses a Docker-backed local CI runner so hardening contracts, tests, and (outside eligible fast-forward docs-only updates) lint, race tests, and compile-smoke checks run before pushes without relying on GitHub Actions minutes.
 
 ## Quickstart
 
@@ -10,17 +10,18 @@ Enable the pre-push hook once per clone:
 scripts/setup-local-ci
 ```
 
-Run the same suite the hook runs. `--build` builds the image from this checkout
+Run the full Docker suite manually. `--build` builds the image from this checkout
 before the gate, reusing cached layers when the Dockerfile has not changed:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode full
 ```
 
-Run the faster pre-push subset manually when you do not need the compile-smoke pass:
+Run the faster pre-push or docs subsets manually when you do not need the full pass:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode pre-push
+docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode docs
 ```
 
 The Docker runner builds from `Dockerfile.ci`, mounts the repository at `/workspace`, and keeps named cache volumes for Go modules, Go build output, and golangci-lint data. The compose file pins the project name to `go-llm`, so linked worktrees share the same image and cache volumes as the main checkout.
@@ -59,8 +60,8 @@ cross-platform builds and vets shared by `--mode full` and the `CI` workflow. Th
 
 1. Make code changes normally.
 2. Run `scripts/ci-local --mode pre-push` for a faster host-side check while iterating, or use the Docker command above when you want the pinned CI toolchain.
-3. Push the branch. The `.githooks/pre-push` hook exports each pushed tree, builds the trusted CI image and runs the Docker-backed `full` suite on that export, and blocks the push on failure.
-4. GitHub runs the required `Lint & Test`, `Test (oldest supported Go)`, `Linux Sandbox (bwrap)`, and `macOS Compile Smoke` checks on PRs to satisfy branch protection. Ordinary push-triggered Actions remain disabled.
+3. Push the branch. The `.githooks/pre-push` hook exports each pushed tree, builds the trusted CI image, runs Docker-backed `--mode full` (or `--mode docs` for verified fast-forward docs-only updates to existing non-protected feature branches), and blocks the push on failure.
+4. GitHub runs the required `Lint & Test`, `Linux Sandbox (bwrap)`, and `macOS Compile Smoke` checks on PRs to satisfy branch protection. Ordinary push-triggered Actions remain disabled.
 
 ## Command Contract
 
@@ -76,27 +77,51 @@ Run the full suite directly on the host. This includes all `pre-push` checks plu
 scripts/ci-local --mode full
 ```
 
-Run only the security-contract phase (about two seconds warm). The GitHub
-`Lint & Test` job runs this same mode, so the gate is enforced server-side even
+Run the security phase plus non-race repository-wide tests directly on the host (no `golangci-lint` required; still refuses to run as root and requires `python3`):
+
+```bash
+scripts/ci-local --mode docs
+```
+
+Run only the security phase (the hardening-contract aggregate plus the
+containment inventory check; about 30 seconds warm on an M3 Max). The GitHub
+`Lint & Checks` job, which the required `Lint & Test` check depends on, runs this
+same mode, so the gate is enforced server-side even
 when the local hook is bypassed:
 
 ```bash
 scripts/ci-local --mode security
 ```
 
-Run the faster pre-push subset inside Docker:
+Run only the cross-platform compile-smoke matrix (the 7 `(GOOS, GOARCH, CGO_ENABLED=0)` lanes shared with the GitHub `Lint & Checks` job, without the host `go test -run '^$' ./...` prerequisite):
 
 ```bash
+scripts/ci-local --mode compile-smoke
+```
+
+Set `CI_LOCAL_SMOKE_JOBS` (positive decimal integer `1..64`, default `2`, clamped to the 7 lanes) to tune cross-platform lane concurrency. `docker-compose.ci.yml` forwards `CI_LOCAL_SMOKE_JOBS` into the container when set on the host.
+
+Run the docs or pre-push subsets inside Docker:
+
+```bash
+docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode docs
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode pre-push
 ```
 
-Run the full suite inside Docker. This is what the pre-push hook runs automatically:
+Run the full suite inside Docker. The pre-push hook runs `--mode full` by default and routes eligible fast-forward docs-only updates to `--mode docs`:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode full
 ```
 
 ## Check Sets
+
+`docs` runs:
+
+- compiled discovery of `TestHardeningContracts`, followed by a fresh,
+  verbose, non-race run of that aggregate with its 500 ms budget enforced
+- the containment inventory check, profile `darwin-host` on macOS and `linux-host` on Linux or in Docker (below)
+- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, and compile smoke)
 
 `pre-push` runs:
 
@@ -107,19 +132,22 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 - `golangci-lint run`
 - `go test -race -timeout 30m ./...`
 
-Local CI and both Linux race jobs use a 30-minute timeout per test binary.
+Local CI and all three Linux race shards use a 30-minute timeout per test binary.
 `cmd/golem` can take about 14 minutes under the race detector on macOS, and
 `cmd/llm-bench` can exceed ten minutes on GitHub's Linux runners.
 
 `full` runs the pre-push suite plus:
 
-- `go test -run '^$' ./...`
+- `go test -run '^$' ./...` (serial host prerequisite; stops before any cross-platform lane on failure)
+- the 7 cross-platform `(GOOS, GOARCH, CGO_ENABLED=0)` lanes (`windows/amd64`, `darwin/amd64`, and `darwin/arm64` running `go build` strictly before `go vet`, plus `freebsd/amd64` `go vet` and `windows/arm64`, `linux/amd64`, and `linux/arm64` `go build`) scheduled heaviest-first under `CI_LOCAL_SMOKE_JOBS` bounded workers (default `2`). When running more than one lane at once and `GOMAXPROCS` is unset, each worker budgets `GOMAXPROCS` to `floor(effective_cpus / workers)` (respecting Linux cgroup v2 CPU quotas) so concurrent Go builds do not oversubscribe small runners. `--mode compile-smoke` runs only these 7 cross-platform lanes. Lane output is replayed in lane order after earlier lanes finish, so each lane also prints one `ci-local: compile smoke lane <os>/<arch>: ok in <n>s` (or `failed (exit <code>) in <n>s`) line to stderr as soon as it ends.
 
-The repository-wide race pass owns discovery of platform-eligible unit tests.
-The additional security-contract phase discovers and runs only
+The repository-wide test pass (`go test -race ./...` in `pre-push`/`full`, or
+`go test -count=1 ./...` in `docs`) owns discovery of platform-eligible unit
+tests. The additional security-contract phase discovers and runs only
 `TestHardeningContracts`; it does not replace or duplicate that broad pass.
-Both host and Docker runs require `python3` so the existing audit regression
-cannot silently skip for a missing interpreter.
+Host and Docker test modes (`security`, `docs`, `pre-push`, `full`) require
+`python3` so the existing audit regression cannot silently skip for a missing
+interpreter.
 
 The gate clears inherited `GOROOT` for both Go and lint and overrides `GOFLAGS`,
 including values saved with `go env -w`, so local defaults cannot silently filter
@@ -163,8 +191,9 @@ inverting only the assertion remains a review responsibility.
 
 ### Containment inventory check (#452)
 
-After the aggregate passes, every mode (`security` included) runs the
-execution checker for `docs/security/containment-inventory.json`.
+After the aggregate passes, every non-`compile-smoke` mode (`security`, `docs`,
+`pre-push`, and `full`) runs the execution checker for
+`docs/security/containment-inventory.json`.
 `ci-local` selects `darwin-host` on macOS; Linux and Docker retain
 `linux-host`, whose no-skip rule is unchanged:
 
@@ -175,6 +204,10 @@ go run ./internal/containmentinv/check -inventory docs/security/containment-inve
 `$evidence_out` is a fresh `mktemp` file under `$TMPDIR`, or the path
 `--evidence-out` names (the CI job passes `$RUNNER_TEMP/containment-linux-host.json`);
 `ci-local` prints it as `containment evidence: <path>` after the check passes.
+`-jobs` sets how many package runs execute at once (`0`, the default, runs 2
+packages at once for `linux-host` and `darwin-host` and 1 for every other
+profile; negative values fail before any package starts). `-jobs` does not
+enter the evidence `flags`, and results are still reported in plan order.
 
 The inventory lint checks non-scenario refs for a structural path from the named top-level test
 to the marked function, including helper calls, registered function values,
@@ -218,9 +251,10 @@ recorded event streams; no ordinary package test launches `go test`.
 
 Each profile's `-timeout` lives in the inventory: 120 s for every profile. It
 is a hang bound, not a performance budget. The slowest package measured
-locally (`./cmd/golem`) took 3.6 s wall on an M3 Max, but GitHub runners and
-Docker on macOS are several times slower and the bwrap and Windows runs were
-never measured; tighten the bound from the `Elapsed` that CI runs report.
+locally (`./agent/tools`) takes about 30 s wall on an M3 Max, and GitHub
+runners and Docker on macOS can be several times slower; tighten the bound
+from wall time rather than the `Elapsed` of a test with parallel subtests,
+which leaves out the time spent waiting for them.
 
 Each run writes evidence JSON, on failure too (with `failures`). It is CI
 output, never committed. Evidence is identity-stamped and, in a git checkout,
@@ -276,12 +310,69 @@ symlinks are preserved. The source objects must be available locally; a partial
 clone with missing objects fails the gate until those objects are fetched.
 
 The hook snapshots `docker-compose.ci.yml` and `Dockerfile.ci` from its own
-installation's repository into a separate, minimal build directory. From there
-it runs the equivalent of:
+installation's repository into a separate, minimal build directory, and
+snapshots the installation's `scripts/ci-scope` and `scripts/ci-local` outside
+that build context. From the minimal build directory it runs the equivalent of:
 
 ```bash
-GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T ci ./scripts/ci-local --mode full
+GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T ci ./scripts/ci-local --mode <docs|full>
 ```
+
+#### Fail-closed incremental tier routing
+
+Before deduplicating trees, the hook classifies every non-delete ref update and
+aggregates the maximum gate mode per tree (`full` wins over `docs` regardless
+of stdin order; a feature branch and a tag naming one tree always run `--mode
+full`). It prints one `pre-push: ref <remote_ref>: tier=<tier> mode=<docs|full>
+(<reason>)` line per ref and one `pre-push: gating tree <tree> (mode <mode>) in
+<dir>` line per gated tree.
+
+Only an incremental fast-forward update to an existing ordinary destination
+branch can route to Docker `--mode docs`:
+
+- **Destination ref:** must start with the exact `refs/heads/` namespace and
+  its branch name must not be `main` or `develop` (case-insensitively).
+  Protected branches, mixed-case namespace spellings, `refs/tags/*`, and other
+  ref namespaces always run `--mode full`.
+- **Existing baseline only:** brand-new refs (all-zero `remote_oid` on first
+  push) always run `--mode full`; local `refs/remotes/*/develop` caches are
+  never trusted as a baseline.
+- **Local-only graph verification:** object peeling and archive export run
+  through an isolated, non-promisor object view with `GIT_NO_LAZY_FETCH=1`
+  exported up front; shallow repositories, partial clones
+  (`extensions.partialclone`, any `remote.*.promisor=true`, or any
+  `remote.*.partialclonefilter`), bare trees without a commit, missing local
+  `remote_oid` objects, non-fast-forward updates, and ancestry errors all fall
+  back to `--mode full` without lazy fetches. Missing pushed tree objects still
+  abort the push.
+- **Reviewed installation compatibility:** the pushed commit's
+  `scripts/ci-local` must be a regular executable blob (`100755`) matching the
+  hook installation's `scripts/ci-local` byte-for-byte, so older branches
+  lacking `--mode docs` and modified foreign runners fall back to `--mode
+  full`.
+- **Protected control files & trusted classifier:** any diff touching
+  `scripts/ci-scope`, `scripts/ci-local`, `.githooks/`, `.github/`, any
+  `.gitattributes`, `Dockerfile.ci`, or `docker-compose.ci.yml`
+  (case-insensitively), or any missing, failing, or malformed output from the
+  installation's snapshotted `scripts/ci-scope --range <remote_oid> <commit>`
+  falls back to `--mode full`. The classifier always comes from the reviewed
+  hook installation (worktree-relative by default under `core.hooksPath=.githooks`,
+  or a pinned checkout via an absolute `core.hooksPath`), never from the pushed
+  Git object tree.
+- **Tier mapping:** `docs` and `skip` route to Docker `--mode docs`; `portable`
+  and `full` route to Docker `--mode full`. A failed `--mode docs` gate blocks
+  the push immediately with its exit status and is never retried.
+
+This is an **incremental** local optimization over Git's advertised
+`remote_oid..commit` update only: it makes no claim about whether `remote_oid`
+previously passed a local gate, does not establish that the whole feature
+branch contains only documents, and does not determine the eventual GitHub PR
+tier (GitHub always classifies the PR's full `HEAD^1..HEAD` merge diff and
+retains the `skip`-tier CI/changelog guards). Git's hook protocol supplies
+destination refs and OIDs rather than push flags (`--all`, `--mirror`,
+`--tags`, `--force-with-lease`): a `--force-with-lease` push that is actually a
+fast-forward follows the same fast-forward rules, and a same-tree commit with
+an empty diff runs `--mode full`.
 
 `-T` disables pseudo-terminal allocation because Git supplies ref updates on
 standard input even when the hook writes its output to a terminal.
@@ -328,14 +419,22 @@ bind-mount. Docker Desktop shares it by default; on another runtime, point
 `TMPDIR` at a shared directory for the push.
 
 The manual commands above gate the working tree, uncommitted edits included.
-To gate a commit exactly as a push does:
+To simulate a new-branch push (`--mode full`) on a clean export of `HEAD`:
 
 ```bash
 printf 'manual %s refs/heads/manual 0000000000000000000000000000000000000000\n' "$(git rev-parse HEAD)" | .githooks/pre-push
 ```
 
-Pushes fail locally if the image build, security contracts, lint, race tests,
-or compile-smoke checks fail for a pushed tree.
+To simulate an incremental fast-forward push against a known prior commit (for
+example `HEAD~1`, routing to `--mode docs` when only eligible documents changed):
+
+```bash
+printf 'manual %s refs/heads/manual %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD~1)" | .githooks/pre-push
+```
+
+Pushes fail locally if the image build or the selected Docker gate (`--mode
+full`, or `--mode docs` for verified fast-forward docs-only updates) fails for
+a pushed tree.
 
 The setup script only updates this clone's local Git config:
 
@@ -345,35 +444,39 @@ git config core.hooksPath .githooks
 
 ## GitHub Actions
 
-The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
+The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`. Its `Cross-platform compile smoke` step likewise delegates to `scripts/ci-local --mode compile-smoke` so CI and local `--mode full` share one matrix and bounded worker runner.
 
-On a `full` run (see [Changed-path tiers](#changed-path-tiers)), the workflow
-runs the full race-test suite on two toolchains, logging `go version`
-immediately before each run:
+CI and release builds use the toolchain declared in `go.mod`. On a non-draft
+[`portable` or `full` run](#changed-path-tiers), `CI` fans out `preflight`
+(`Lint & Checks`) alongside three parallel race-test shards (`race-golem` for
+`./cmd/golem`, `race-bench` for `./cmd/llm-bench`, and `race-other` for every
+remaining package from `go list ./...`), each logging `go version` and running
+`go test -race -timeout 30m`. The `ci` (`Lint & Test`) gate job runs with
+`if: always()` and fails unless `preflight` and all three race shards succeed,
+preserving the required branch-protection status check name.
+
+Both `CI` and `macOS Compile Smoke` subscribe to `pull_request` activity types
+`[opened, synchronize, reopened, ready_for_review]`. While a pull request
+targeting `develop` is marked **Draft** (`draft=true`), `Classify changed
+paths` lets fast checks (`preflight` lint, format, security contracts,
+cross-platform compile smoke, GoReleaser validation) run while skipping the
+three `-race` shards and the `macOS Compile Smoke` Go/test steps. Marking the
+PR ready for review triggers `ready_for_review` and runs the full applicable
+suite. Pull requests targeting `main` and `workflow_dispatch` runs always set
+`draft=false`.
+
+A draft run reports its two reduced checks as `Lint & Test (draft, race tests
+skipped)` and `macOS Compile Smoke (draft, skipped)`, so the required
+`Lint & Test` and `macOS Compile Smoke` checks stay unreported until a full run
+posts them. Marking a pull request ready adds no commit, and GitHub creates the
+gate job's check only once its upstream jobs finish, so a draft's green
+`Lint & Test` could otherwise satisfy branch protection while the race shards
+were still running.
 
 | Check | Toolchain | Checks |
 | --- | --- | --- |
 | `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
-| `Test (oldest supported Go)` | `actions/setup-go` resolves the `go-version: '1.N.x'` query in `ci.yml` | `go test -race -timeout 30m ./...` only |
 | `Windows SQLite URIs` | `go-version-file: go.mod` on `windows-latest` | With `CGO_ENABLED=0`: `go test -count=1 -p 1 -v` (one package at a time, so the lock-budget timing tests are not starved) on `./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag`, covering native Windows path resolution, SQLite URI parsing, the Windows VFS and each store opener's own tests (concurrent first opens, fail-closed WAL, sidecars), which the Linux compile smoke cannot exercise; then the workspace identity and undo tests in `./agent/tools` and `./cmd/golem` (#658). `-v` keeps the lock-holder tests' logged timings visible |
-
-The compatibility job sets `GOTOOLCHAIN=local` for both its version log and tests,
-so the newer `toolchain` directive cannot silently replace the compiler selected
-by setup-go. `1.N.x` is a setup-go version query, not a concrete toolchain name.
-The current job retains the exact required status name `Lint & Test`; sandbox
-jobs and release tooling continue to use the toolchain declared in `go.mod`.
-
-The compatibility lane tests the oldest Go the module accepts: the minor of the
-`go` directive in `go.mod`. While that matches the `toolchain` line it only adds
-the latest patch release; once `toolchain` moves to a newer minor it is the only
-lane that builds with the floor. `scripts/test-ci-local` fails when the lane and
-the `go` directive drift apart or when `GOTOOLCHAIN: local` is removed, so move
-the lane in the same change that moves the floor. Keep the floor on a release
-inside the [Go support window](https://go.dev/doc/devel/release#policy) (each
-major release is supported until two newer major releases exist). The check name
-carries no version, so branch protection keeps requiring it across bumps.
-A cross-version contract or golden-vector failure is a toolchain dependency to
-investigate before release; do not hide it by upgrading the compatibility run.
 
 The macOS compile-smoke workflow also runs on pull requests to `develop` and `main`, providing the required native-Darwin status and real Seatbelt confinement coverage. It remains available as a manual fallback through `workflow_dispatch`. Local Docker CI is the blocking path before pushes during normal development.
 
@@ -382,37 +485,61 @@ regressions (`TestProcessExitObserverAlreadyExitedChildRecovers` and
 `TestProcessExitObserverRegistrationFailsClosed`); `scripts/test-ci-local` pins
 that selector alongside the Seatbelt ones.
 
+To verify real macOS Keychain round-trips (`Set` -> `Get` -> `Delete` with a
+unique synthetic item cleaned up on exit) on a local macOS workstation, run the
+opt-in `keyring_integration` test:
+
+```bash
+go test -tags keyring_integration -count=1 -v -run '^TestOSCredentialStoreMacOSKeychainRoundTrip$' ./config
+```
+
+On Linux, the following test creates a disposable home and private D-Bus
+session. It round-trips a synthetic key, locks the temporary login collection
+and checks that an implicit lookup never calls `Unlock`. It skips if
+`dbus-run-session`, `dbus-monitor`, `gnome-keyring-daemon` or `gdbus` is absent.
+
+```sh
+go test -tags keyring_integration -count=1 -v -run '^TestLinuxSecretServiceRead$' ./config
+```
+
 ### Changed-path tiers
 
 A pull request that changes only documents does not need every check a code
 change does. Each job's first step after checkout, `Classify changed paths`,
 runs `scripts/ci-scope` on what GitHub's test merge commit adds over its base
 (`git diff HEAD^1 HEAD`) and publishes one tier; the job's later steps are
-gated on it. Every required check still runs and reports.
+gated on it. Every required check still runs and, outside a draft run, reports.
 
 | Tier | Paths (every changed path must qualify) | What runs |
 | --- | --- | --- |
 | `skip` | `docs/releases/*.md`, `changelog.d/*.md` except `changelog.d/README.md` | the CI and changelog self-tests and guards; every other step is skipped |
-| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual; `Test (oldest supported Go)` skips its test |
-| `full` | anything else | everything |
+| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/` or `docs/security/containment-inventory.json`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Checks`: the guards, security contracts and `go test -count=1 ./...` without `-race`; `macOS Compile Smoke` skips Go setup and tests; the other native jobs run as usual |
+| `portable` | listed portable packages, benchmark/eval fixtures (`docs/llm/`), and non-Darwin tooling/scripts outside the macOS Seatbelt/APFS/PTY/containment surface | full `Lint & Test` (including all three `-race` shards on non-draft PRs), `Linux Sandbox (bwrap)`, `Agentflow compatibility`, `Windows SQLite URIs`, and `macOS Compile Smoke`'s `Compile smoke` (`go test -run '^$' ./...`) without the 18 native Darwin/Seatbelt/APFS steps |
+| `full` | anything else (including `agent/`, `golem/`, `cmd/golem/`, `mcp/`, `mcpclient/`, `fingerprint/`, `internal/containmentinv/`, `internal/pathguard/`, `internal/secretscan/`, `docs/security/containment-inventory.json`, `go.mod`, `go.sum`, `scripts/ci-local`, `scripts/ci-scope`, `.github/`, and any unlisted path) | everything |
 
 A path is `full` whatever its folder when the classifier cannot judge it
-safely: a mode other than a regular file, a byte outside `[A-Za-z0-9._/-]`, a
-`.`, `..`, trailing-dot, over-255-byte or Windows-reserved component, or a
-`.go` file in any folder above it (a Go package can embed files below it).
-Every path is `full` while the tree has names that collide under case
-folding, any entry with a byte outside that set, or any symlink other than
-the known external `DEVELOPMENT_PRINCIPLES.md` link. The classify step runs
-the base commit's `scripts/ci-scope`, never the checkout's copy, and a pull
-request that changes `scripts/ci-scope`, any `.gitattributes` or `.github/`
-(in any letter case) runs `full` without asking it, as does a pull request
-into `main` or a manual run. A classifier error, or output other than
-exactly one tier, fails the job; it never skips work.
+safely: a mode other than a regular file (or an executable bit in `skip`/`docs`),
+a byte outside `[A-Za-z0-9._/-]`, a `.`, `..`, trailing-dot, over-255-byte or
+Windows-reserved component, or (for `skip`/`docs`) a `.go` file in any folder
+above it (a Go package can embed files below it). Every path is `full` while
+the tree has names that collide under case folding, any entry with a byte
+outside that set, or any symlink other than the known external
+`DEVELOPMENT_PRINCIPLES.md` link. The classify step runs the base commit's
+`scripts/ci-scope`, never the checkout's copy, and a pull request that changes
+`scripts/ci-scope`, any `.gitattributes` or `.github/` (in any letter case)
+runs `full` without asking it, as does a pull request into `main` or a manual
+run. A classifier error, or output other than exactly one tier, fails the job;
+it never skips work.
 
 Anything that reads or cites a `skip`-tier path (a test, a script, a workflow
 step, or a data file such as the containment inventory) must move that path
-out of the tier in `scripts/ci-scope`, and anything that reads a `docs`-tier
-path in a lane the docs tier skips must make that path `full`.
+out of the tier in `scripts/ci-scope`; anything that reads a `docs`-tier path
+in a lane the docs tier skips (including `macOS Compile Smoke`) must move that
+path out of `docs`; and any path that gains Darwin-specific, Seatbelt, APFS,
+PTY, or containment behavior must move from `portable` to `full`. Only
+a `_darwin` file name (`x_darwin.go`, `x_darwin_arm64.go`, `x_darwin_test.go`) is
+`full` on its own, in every folder; a build tag or a runtime check inside a file
+is not read.
 `scripts/test-ci-scope` pins the classifier and the shipped classify step;
 `scripts/test-ci-local` pins each job's gates.
 
@@ -427,10 +554,10 @@ platform and capabilities:
 
 | Profile | Runs in | Notes |
 | --- | --- | --- |
-| `linux-host` | `Lint & Test`, `Security contracts` step (through `ci-local`); the Docker pre-push hook; manual `ci-local` on Linux | no skips |
+| `linux-host` | `Lint & Checks`, `Security contracts` step (through `ci-local`); the Docker pre-push hook; manual `ci-local` on Linux | no skips |
 | `bwrap` | `Linux Sandbox (bwrap)`, `Containment inventory (bwrap)` | `GO_LLM_REQUIRE_BWRAP=1` |
 | `agentflow-integration` | `Agentflow compatibility`, inside both the installed and source steps | `-tags agentflow_integration`; a separate step would lack the venv or `AGENTFLOW_SRC`, and its required tests would skip |
-| `windows` | `Windows SQLite URIs`, `Containment inventory (windows)` | no mandatory rows yet: every listed leaf is skip-allowed (`caps: bash`, Git Bash on the runner's PATH; the exec and unix scenarios skip for `capability:exec` or `capability:unix`) |
+| `windows` | `Windows SQLite URIs`, `Containment inventory (windows)` | `GITMETA-BUILDERS` and `GITMETA-PREVIEW` make 13 `./agent/tools` leaves mandatory (`windows 13 leaves passed`); the exec and unix scenarios are skip-allowed for `capability:exec` or `capability:unix` (`caps: bash`, Git Bash on the runner's PATH) |
 | `darwin-host` | `macOS Compile Smoke`, `Containment inventory (darwin-host)`; manual `ci-local` on macOS | only the pinned `TestHarnessPlanUnverifiedSpelling=capability:linux` skip |
 | `seatbelt` | `macOS Compile Smoke`, `Containment inventory (seatbelt)` | `GO_LLM_REQUIRE_SEATBELT=1`, no race |
 
@@ -480,6 +607,25 @@ example), and `scripts/ci-local` refuses to run the suite as root so a stale
 root image cannot report a hollow green. Tests that skip on a case-sensitive
 filesystem still skip in the container; the native Darwin job covers those.
 
-## Notes
+## Updating Go and golangci-lint
 
-The CI image is based on `golang:1.27.1-alpine`, pinned to the patch release on the `toolchain` line in `go.mod`, which the GitHub lint job also uses. A floating minor tag can move to a newer patch whose export data the pinned golangci-lint cannot read, which fails the gate's lint stage on every branch. Bump the image tag, the `toolchain` line and `GOLANGCI_LINT_VERSION` in `Dockerfile.ci` together, and replace the base image digest with the new tag's multi-platform index digest (`docker buildx imagetools inspect golang:<version>-alpine` prints it as `Digest:`). The digest pin and the absence of a `# syntax=` line keep a cached build off the network: with either a frontend image or a bare tag, BuildKit asks Docker Hub, through the host's credential helper, for the current digest on every build, so every push paid a registry lookup that could hang for as long as the helper did. With neither, the hook's `--build` finishes from cache with no registry request; only a changed `Dockerfile.ci` or an empty build cache pulls. It installs `build-base` and sets `CGO_ENABLED=1` because Go's race detector requires cgo support even though the module itself avoids cgo-only dependencies.
+The Docker runner uses `golang:1.27.5-alpine` and golangci-lint `v2.16.0`.
+CI and release workflows read the `toolchain` directive in `go.mod`. Keep
+the separate `go 1.27.0` minimum unless library consumers need to upgrade.
+A floating image tag once picked up a Go patch whose export data the pinned
+linter could not read (#669).
+
+1. Update `toolchain` in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
+   together. Run `docker buildx imagetools inspect golang:<version>-alpine`
+   and copy the top-level `Digest:` for the multi-platform index. Individual
+   platform manifests have different digests.
+2. Pin the same stable linter in `GOLANGCI_LINT_VERSION` and the `Lint` step
+   in `.github/workflows/ci.yml`. Run `./scripts/test-ci-local` to check the
+   pins offline. It checks digest format only.
+3. Rebuild and check the installed versions with
+   `docker compose -f docker-compose.ci.yml run --build --rm ci sh -c 'go version && golangci-lint version'`.
+   Run the full gate and confirm the GitHub lint job can load the packages too.
+
+Keep the digest pin and omit the `# syntax=` line so BuildKit can reuse a
+cached build without a registry lookup for the base tag or frontend image.
+The runner installs `build-base` and sets `CGO_ENABLED=1` for the race detector.

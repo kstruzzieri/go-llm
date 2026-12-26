@@ -36,7 +36,7 @@ func evRow(id int64, at time.Time, mutators ...func(*EvidenceRow)) EvidenceRow {
 		ID: id, KeyVersion: EvidenceKeyVersion,
 		Endpoint: evEndpoint, Adapter: AdapterOpenAICompat, Model: evModel, Digest: evDigest,
 		Capability: "tool_call", Source: EvidenceSourceProbe, Kind: EvidenceKindAnswer, State: CapProbeYes,
-		Method: MethodChatStreamTools, MethodVersion: 1, ObservedAt: at,
+		Method: MethodChatStreamTools, MethodVersion: MethodVersion(MethodChatStreamTools), ObservedAt: at,
 	}
 	for _, mutate := range mutators {
 		mutate(&r)
@@ -56,12 +56,15 @@ func asFlag(r *EvidenceRow) {
 
 func asOllamaShow(r *EvidenceRow) {
 	r.Adapter, r.Method, r.Source = AdapterOllama, MethodOllamaShow, EvidenceSourceProvider
+	r.MethodVersion = MethodVersion(r.Method)
 }
 
 func withDigest(d string) func(*EvidenceRow) { return func(r *EvidenceRow) { r.Digest = d } }
 func withVersion(v int) func(*EvidenceRow)   { return func(r *EvidenceRow) { r.MethodVersion = v } }
 func withCap(c string) func(*EvidenceRow)    { return func(r *EvidenceRow) { r.Capability = c } }
-func withMethod(m string) func(*EvidenceRow) { return func(r *EvidenceRow) { r.Method = m } }
+func withMethod(m string) func(*EvidenceRow) {
+	return func(r *EvidenceRow) { r.Method, r.MethodVersion = m, MethodVersion(m) }
+}
 func withDetail(d string) func(*EvidenceRow) { return func(r *EvidenceRow) { r.Detail = d } }
 func expiring(at time.Time) func(*EvidenceRow) {
 	return func(r *EvidenceRow) { r.ExpiresAt = at }
@@ -108,8 +111,8 @@ var evInvalid = []struct {
 	{"unknown source", func(r *EvidenceRow) { r.Source = "x" }},
 	{"unknown method", withMethod("nope")},
 	{"chat-tools method", withMethod("chat-tools")},
-	{"older method version", withVersion(0)},
-	{"newer method version", withVersion(2)},
+	{"retired tools recipe", withVersion(1)},
+	{"newer method version", withVersion(3)},
 	{"newer key version", func(r *EvidenceRow) { r.KeyVersion = EvidenceKeyVersion + 1 }},
 	{"inconclusive answer", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAnswer, CapProbeInconclusive }},
 	{"flagged answer", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAnswer, CapProbeFlagged }},
@@ -151,7 +154,7 @@ func TestReadCapabilities_ExpiredAttemptIsStillNewest(t *testing.T) {
 }
 
 func TestReadCapabilities_NewerMethodNotShadowed(t *testing.T) {
-	for _, other := range []int{0, 2} {
+	for _, other := range []int{0, 1, 3} {
 		rows := []EvidenceRow{evRow(1, evDay(-2)), evRow(2, evDay(-1), asNo, withVersion(other))}
 		if got := toolIDs(rows, AdapterOpenAICompat, evDigest, evNow); got != (readingIDs{probe: 1}) {
 			t.Errorf("method version %d row shadowed the current one: %+v", other, got)
@@ -484,7 +487,7 @@ func TestPrune_KeepsNewestPerMethodVersion(t *testing.T) {
 	appendEv(t, s,
 		evRow(1, evDay(-400)), // behind 2 in its partition: the one row that may go
 		evRow(2, evDay(-300)),
-		evRow(3, evDay(-200), withVersion(2)),                                 // a newer version evicts nothing
+		evRow(3, evDay(-200), withVersion(3)),                                 // a newer version evicts nothing
 		evRow(4, evDay(-500), withVersion(0)),                                 // an older version is not compacted into the current one
 		evRow(5, evDay(-500), withDigest(evDigest2)),                          // another digest
 		evRow(6, evDay(-500), asObserved),                                     // another source
@@ -493,7 +496,7 @@ func TestPrune_KeepsNewestPerMethodVersion(t *testing.T) {
 		evRow(9, evDay(-500), withCap("chat")),                                // another capability, older than 10
 		evRow(10, evDay(-400), withCap("chat"), withMethod(MethodChatStream)), // another method than 9
 		evRow(11, evDay(-500), withDigest(digest3)),                           // only a newer version above it
-		evRow(12, evDay(-200), withDigest(digest3), withVersion(2)),
+		evRow(12, evDay(-200), withDigest(digest3), withVersion(3)),
 		evRow(13, evDay(-500), func(r *EvidenceRow) { r.Model = "other" }),                // another model
 		evRow(14, evDay(-500), func(r *EvidenceRow) { r.Endpoint = "http://other:8080" }), // another endpoint
 	)
@@ -519,17 +522,17 @@ func TestPrune_ExpiredAttemptsBeforeWeeklyCheck(t *testing.T) {
 	wantStoredIDs(t, s, 52) // The newest attempt survives even after all history ages out.
 }
 
-func TestPrune_AttemptDominanceIgnoresExpiry(t *testing.T) {
+func TestPrune_AttemptDominanceRespectsLiveExpiry(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		newerAt     time.Time
 		olderExpiry time.Time
 		want        []int64
 	}{
-		{"older has no expiry", evDay(-100), time.Time{}, []int64{2}},
-		{"older expires later", evDay(-100), evDay(1), []int64{2}},
+		{"older has no expiry", evDay(-100), time.Time{}, []int64{1, 2}},
+		{"older expires later", evDay(-100), evDay(1), []int64{1, 2}},
 		{"future attempt cannot evict", evNow.Add(time.Millisecond), time.Time{}, []int64{1, 2}},
-		{"attempt dated now can evict", evNow, time.Time{}, []int64{2}},
+		{"attempt dated now can evict expired", evNow, evDay(-1), []int64{2}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -765,6 +768,7 @@ func genEvidenceIdentity(rng *rand.Rand) EvidenceRow {
 	case 1:
 		r.Adapter, r.Method = AdapterOllama, MethodOllamaShow
 	}
+	r.MethodVersion = MethodVersion(r.Method)
 	r.Digest = genPick(rng, "", evDigest)
 	r.Capability = genPick(rng, "chat", "chat", "tool_call")
 	r.Source = genPick(rng, EvidenceSourceProbe, EvidenceSourceProbe, EvidenceSourceObserved, EvidenceSourceProvider)
@@ -793,7 +797,7 @@ func genEvidenceClaim(rng *rand.Rand, r *EvidenceRow) {
 	// Rows another binary wrote.
 	switch rng.IntN(14) {
 	case 0:
-		r.MethodVersion = 2
+		r.MethodVersion++
 	case 1:
 		r.State = "maybe"
 	case 2:
@@ -860,7 +864,7 @@ func asReaderVersion(rows []EvidenceRow, v int) []EvidenceRow {
 // and digest at every clock. Equal IDs mean equal rows, freshness included.
 func wantSameDecisions(t *testing.T, label string, full, pruned []EvidenceRow, clocks []time.Time) {
 	t.Helper()
-	for _, version := range []int{1, 2} {
+	for _, version := range []int{1, 2, 3} {
 		f, p := asReaderVersion(full, version), asReaderVersion(pruned, version)
 		for _, adapter := range []string{AdapterOpenAICompat, AdapterOllama} {
 			for _, digest := range []string{"", evDigest, evDigest2} {
@@ -926,7 +930,7 @@ func TestEvidenceInvariants_PrunePreservesFutureDecisions(t *testing.T) {
 			if gone && !r.ObservedAt.Before(cutoff) {
 				t.Fatalf("seed %d: deleted row %d inside the 90-day window: %s", seed, r.ID, describeLog(full))
 			}
-			foreign := r.MethodVersion != 1 || r.State == "maybe" || r.Method == "nope" || r.KeyVersion != EvidenceKeyVersion ||
+			foreign := r.MethodVersion != MethodVersion(r.Method) || r.State == "maybe" || r.Method == "nope" || r.KeyVersion != EvidenceKeyVersion ||
 				(r.Method == MethodChatStream && r.Capability == "tool_call")
 			if gone && foreign {
 				t.Fatalf("seed %d: deleted row %d this binary does not understand: %s", seed, r.ID, describeLog(full))
@@ -1391,5 +1395,94 @@ func TestAnswerRows(t *testing.T) {
 	}
 	if rows := AnswerRows(evEndpoint, AdapterOllama, evModel, "", recipe, nil, completed); rows == nil || len(rows) != 0 {
 		t.Fatalf("no answers = %#v; want an empty, non-nil slice", rows)
+	}
+}
+
+func TestAttemptLongestLiveCooldown(t *testing.T) {
+	long := evRow(1, evNow.Add(-time.Minute), asAttempt, byTheRules(0))
+	short := evRow(2, evNow, asAttempt, withDetail(DetailCheckFailed), byTheRules(0))
+	for _, tt := range []struct {
+		name string
+		at   time.Time
+		want int64
+	}{
+		{"concurrent failure", evNow, 1},
+		{"short expired", short.ExpiresAt.Add(time.Nanosecond), 1},
+		{"inclusive", long.ExpiresAt, 1},
+		{"history", long.ExpiresAt.Add(time.Nanosecond), 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, rows := range [][]EvidenceRow{{long, short}, {short, long}} {
+				if got := toolIDs(rows, AdapterOpenAICompat, evDigest, tt.at).attempt; got != tt.want {
+					t.Errorf("attempt id %d, want %d", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestReadCapabilities_MethodObservedRun(t *testing.T) {
+	obsRow := func(id int64, adapter, cap string, kind EvidenceKind, state CapProbeState, at time.Time) EvidenceRow {
+		r := EvidenceRow{
+			ID: id, KeyVersion: EvidenceKeyVersion,
+			Endpoint: evEndpoint, Adapter: adapter, Model: evModel, Digest: "",
+			Capability: cap, Source: EvidenceSourceObserved, Kind: kind, State: state,
+			Method: MethodObservedRun, MethodVersion: MethodVersion(MethodObservedRun), ObservedAt: at,
+		}
+		if kind == EvidenceKindFlag {
+			r.Detail, r.HTTPStatus = DetailRunRefused, 400
+		}
+		return r
+	}
+
+	// Accepted for both adapters across all observed capabilities (including sampling).
+	for _, adapter := range []string{AdapterOllama, AdapterOpenAICompat} {
+		for _, cap := range []string{"chat", "stream", "tool_call", "thinking", "sampling"} {
+			ans := obsRow(1, adapter, cap, EvidenceKindAnswer, CapProbeYes, evDay(-2))
+			flag := obsRow(2, adapter, cap, EvidenceKindFlag, CapProbeFlagged, evDay(-1))
+			got := ReadCapabilities([]EvidenceRow{ans, flag}, adapter, "", evNow)[cap]
+			if ids := idsOfReading(got); ids != (readingIDs{observed: 1, flag: 2}) {
+				t.Errorf("%s/%s = %+v, want observed=1 flag=2", adapter, cap, ids)
+			}
+			// A newer observed answer clears the flag.
+			clear := obsRow(3, adapter, cap, EvidenceKindAnswer, CapProbeYes, evNow.Add(-time.Minute))
+			got = ReadCapabilities([]EvidenceRow{ans, flag, clear}, adapter, "", evNow)[cap]
+			if ids := idsOfReading(got); ids != (readingIDs{observed: 3}) {
+				t.Errorf("%s/%s after clear = %+v, want observed=3 flag=0", adapter, cap, ids)
+			}
+		}
+	}
+
+	// Rejected shapes for MethodObservedRun.
+	rejected := []struct {
+		name   string
+		mutate func(*EvidenceRow)
+	}{
+		{"probe source", func(r *EvidenceRow) { r.Source = EvidenceSourceProbe }},
+		{"provider source", func(r *EvidenceRow) { r.Source = EvidenceSourceProvider }},
+		{"attempt kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAttempt, CapProbeInconclusive }},
+		{"wrong version", func(r *EvidenceRow) { r.MethodVersion = 2 }},
+		{"unknown adapter", func(r *EvidenceRow) { r.Adapter = "custom" }},
+		{"unsupported capability", func(r *EvidenceRow) { r.Capability = "embed" }},
+		{"flagged state with answer kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAnswer, CapProbeFlagged }},
+		{"yes state with flag kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindFlag, CapProbeYes }},
+	}
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			r := obsRow(10, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-1))
+			tc.mutate(&r)
+			if got := ReadCapabilities([]EvidenceRow{r}, AdapterOpenAICompat, "", evNow); len(got) != 0 {
+				t.Fatalf("unexpected reading for %s: %+v", tc.name, idsOfReadings(got))
+			}
+		})
+	}
+
+	// Prune compacts old observed answers and flags while keeping newest.
+	oldAns := obsRow(1, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-120))
+	newAns := obsRow(2, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-1))
+	oldFlag := obsRow(3, AdapterOpenAICompat, "tool_call", EvidenceKindFlag, CapProbeFlagged, evDay(-120))
+	newFlag := obsRow(4, AdapterOpenAICompat, "tool_call", EvidenceKindFlag, CapProbeFlagged, evDay(-1))
+	if ids := prunableEvidenceIDs([]EvidenceRow{oldAns, newAns, oldFlag, newFlag}, evNow); !slices.Equal(ids, []int64{1, 3}) {
+		t.Fatalf("prunableEvidenceIDs = %v, want [1 3]", ids)
 	}
 }

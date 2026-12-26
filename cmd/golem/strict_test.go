@@ -39,8 +39,8 @@ const (
 	writeQuestion   = "Apply this change? [y/N] "
 	mcpQuestion     = "Run this MCP tool? [y/N] "
 	grantedApproval = "auto-approved (session grant)"
-	cleanExposure   = "exposure: clean (files and command output are not tracked)"
-	strictToken     = " strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)"
+	cleanExposure   = "exposure: clean (command output counts only when Seatbelt or bwrap allows network)"
+	strictToken     = " strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, unrecorded history, or strong workspace hits with -interceptors)"
 	noteQuestion    = "Save this agent memory note? [y/N] "
 	promoteQuestion = "Promote this agent memory record? [y/N] "
 )
@@ -470,7 +470,7 @@ func TestGrantsPrintsExposureOnlyUnderStrict(t *testing.T) {
 		}
 		sess.allowWrite = true
 		sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
-		if got := slashOutput(t, sess, "/grants"); got != "session grants: 1\nauto-edits: on\n" {
+		if got := slashOutput(t, sess, "/grants"); got != "session grants: 1\nauto-edits: on\n  g1  all-edits    workspace edits\n" {
 			t.Fatalf("/grants = %q", got)
 		}
 	})
@@ -609,7 +609,7 @@ func TestStrictApprovalFlagAcceptedInAllModes(t *testing.T) {
 			sessStrict, runtimeStrict = s.strictApproval, s.runtime.EffectivePermissions().StrictApproval
 			return nil
 		}, startAutoIndex: func() func() { return func() {} },
-			afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop }})
+			afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error { return errStop }})
 		var perm string
 		for _, line := range stderrLines(t, stderr) {
 			if strings.HasPrefix(line, "permissions:") {

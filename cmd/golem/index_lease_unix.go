@@ -52,6 +52,47 @@ func acquireFlockLease(path string) (*flockLease, error) {
 	return &flockLease{file: f}, nil
 }
 
+// acquireSharedFlockIfExists takes a non-blocking shared lock on an existing
+// lock file without creating or chmodding it. A missing file returns (nil, nil);
+// active exclusive contention returns errIndexWriterLeaseHeld; symlinks,
+// non-regular files, and insecure permissions or ownership are refused.
+func acquireSharedFlockIfExists(path string) (*flockLease, error) {
+	linfo, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("golem: stat lease %s: %w", path, err)
+	}
+	if !linfo.Mode().IsRegular() || !checkpointOwnerAndModeOK(linfo) {
+		return nil, fmt.Errorf("golem: unsafe lease %s", path)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("golem: open lease %s: %w", path, err)
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		closeErr := wrapLeaseCloseError(f.Close())
+		return nil, errors.Join(fmt.Errorf("golem: stat open lease %s: %w", path, err), closeErr)
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() || !checkpointOwnerAndModeOK(finfo) {
+		closeErr := wrapLeaseCloseError(f.Close())
+		return nil, errors.Join(fmt.Errorf("golem: unsafe lease %s", path), closeErr)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		closeErr := wrapLeaseCloseError(f.Close())
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errors.Join(errIndexWriterLeaseHeld, closeErr)
+		}
+		return nil, errors.Join(fmt.Errorf("golem: lock lease %s: %w", path, err), closeErr)
+	}
+	return &flockLease{file: f}, nil
+}
+
 func wrapLeaseCloseError(err error) error {
 	if err == nil {
 		return nil

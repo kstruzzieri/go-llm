@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
@@ -34,6 +35,8 @@ const (
 	BudgetReached
 	ToolErrorCapReached
 	RepeatLimitReached
+	Truncated
+	UsageLimitReached
 )
 
 func (s StopReason) String() string {
@@ -48,6 +51,10 @@ func (s StopReason) String() string {
 		return "tool_error_cap_reached"
 	case RepeatLimitReached:
 		return "repeat_limit_reached"
+	case Truncated:
+		return "truncated"
+	case UsageLimitReached:
+		return "usage_limit_reached"
 	default:
 		return "unknown"
 	}
@@ -123,6 +130,10 @@ type Request struct {
 	// Nil with no History and no HistorySummary is a clean start; nil with
 	// either, or a record that is not Recorded, reads as Unknown ("history").
 	PriorExposure *Exposure
+	// ForeignExposure names outside content already included in this goal.
+	// It is a short, content-free label, recorded after prior history and
+	// before the first approval decision. Empty adds no exposure.
+	ForeignExposure string
 	// StrictApproval suspends reusable approvals while the conversation is
 	// exposed (#584): every call that needs approval goes to a fresh, one-time
 	// approval through FreshApprover, and calls that would skip approval are
@@ -147,6 +158,97 @@ type Request struct {
 	// different model in a preferred chain than the one that produced the
 	// reasoning, as can already happen between any two steps.
 	RecoverThinkingOnlyAnswer bool
+	// SoftLandOnStepCap gives a run that reaches MaxSteps without a final
+	// answer one bounded tool-free wrap-up call to summarize progress,
+	// verification, and remaining blockers or next steps (#947). That call
+	// offers no tools, drops any tool calls the model emits, and appends a
+	// transient wire-only wrap-up user prompt (never kept in State or
+	// Result.Messages, priced into the wrap-up step's input). StopReason stays
+	// StepCapReached even when the wrap-up produces a summary or ends on
+	// finish_reason "length". If the wrap-up does not fit the input budget or
+	// token budget, the run ends cleanly at StepCapReached with an empty
+	// Answer. A nested Run does not inherit it.
+	//
+	// When OnStepCap is also set, OnStepCap decides at each step cap whether
+	// to continue (+N steps), summarize (soft land), or stop without an extra
+	// model call.
+	SoftLandOnStepCap bool
+	// OnStepCap, when non-nil, is called whenever the run reaches its step cap
+	// without emitting a final answer (#947). Returning StepCapContinue with a
+	// positive ExtraSteps extends the run's step budget in place without losing
+	// state or tool history; StepCapSummarize runs the tool-free soft-landing
+	// wrap-up call; StepCapStop ends immediately with StepCapReached and no
+	// extra model call. Returning an error aborts the run with that error. A
+	// nested Run does not inherit it.
+	OnStepCap func(context.Context, StepCapEvent) (StepCapDecision, error)
+	// OnBeforeNextCall, when non-nil, is invoked after tool execution finishes
+	// and before the next model call is issued (#946). Returning
+	// BeforeNextCallStop ends the run cleanly with StopReason
+	// UsageLimitReached and no further model call. Returning an error aborts
+	// the run with that error. A nested Run does not inherit it.
+	OnBeforeNextCall func(context.Context, BeforeNextCallEvent) (BeforeNextCallDecision, error)
+}
+
+// StepCapAction is the decision returned by Request.OnStepCap when a run
+// reaches its step limit without producing a final answer (#947).
+type StepCapAction int
+
+const (
+	// StepCapStop ends the run immediately with StopReason StepCapReached and
+	// no wrap-up model call.
+	StepCapStop StepCapAction = iota
+	// StepCapSummarize runs one bounded tool-free wrap-up synthesis call and
+	// still finishes with StopReason StepCapReached.
+	StepCapSummarize
+	// StepCapContinue extends the current run's step cap by ExtraSteps (> 0)
+	// and resumes the loop without losing state or tool history.
+	StepCapContinue
+)
+
+// StepCapDecision is returned by Request.OnStepCap (#947).
+type StepCapDecision struct {
+	Action StepCapAction
+	// ExtraSteps is the positive number of additional steps to grant when
+	// Action == StepCapContinue. Non-positive values are treated as StepCapStop.
+	ExtraSteps int
+}
+
+// StepCapEvent describes the step cap reached before finalizing or extending
+// a run (#947).
+type StepCapEvent struct {
+	StepsUsed int
+	MaxSteps  int
+}
+
+// BeforeNextCallAction chooses how the orchestrator proceeds when
+// Request.OnBeforeNextCall fires after tool execution and before the next
+// model call (#946).
+type BeforeNextCallAction int
+
+const (
+	// BeforeNextCallContinue proceeds with the next model call.
+	BeforeNextCallContinue BeforeNextCallAction = iota
+	// BeforeNextCallStop ends the run immediately with StopReason
+	// UsageLimitReached and no further model call.
+	BeforeNextCallStop
+)
+
+// BeforeNextCallEvent carries a live, read-only usage snapshot gathered after
+// tool execution and before the next model call (#946).
+type BeforeNextCallEvent struct {
+	// StepsUsed is the number of completed model steps so far in this run.
+	StepsUsed int
+	// Steps is a read-only copy of completed parent step records so callers
+	// can compute per-model usage and reliable priced cost.
+	Steps []StepRecord
+	// DescendantUsage is a mutex-protected live snapshot of descendant token
+	// usage (for example dispatch children), or nil when none was recorded.
+	DescendantUsage *provider.Usage
+}
+
+// BeforeNextCallDecision is returned by Request.OnBeforeNextCall (#946).
+type BeforeNextCallDecision struct {
+	Action BeforeNextCallAction
 }
 
 // Segment tags a message as always-present (Pinned) or compactable (Elastic).
@@ -276,7 +378,7 @@ type StepRecord struct {
 // EventRecord is a lightweight ordered log entry for replay/eval.
 type EventRecord struct {
 	Step int
-	Kind string // "token" | "step" | "tool_call" | "tool_result" | "compaction" | "fence_rotation" | "fence_scan_limit" | "final_answer_retry" | "blocked" | "stop"
+	Kind string // "token" | "step" | "tool_call" | "tool_result" | "compaction" | "fence_rotation" | "fence_scan_limit" | "final_answer_retry" | "step_cap_soft_land" | "blocked" | "stop"
 }
 
 // ToolCallRecord captures one dispatched tool call and its outcome.
@@ -296,6 +398,11 @@ type ToolCallRecord struct {
 	// invocation budget blocks a grant-approved call. omitempty keeps
 	// pre-#341 run traces byte-identical.
 	AutoApproved bool `json:"AutoApproved,omitempty"`
+	// ApprovalMode names the Permission Mode (e.g. "edit", "auto") that
+	// auto-approved this call without a prompt or session grant (ADR 0003).
+	// Distinct from AutoApproved (which tracks session grants via ViaGrant).
+	// omitempty keeps run traces without mode approvals byte-identical.
+	ApprovalMode string `json:"ApprovalMode,omitempty"`
 	// Blocked is true when an interceptor refused this call (#436): with
 	// Invoked=false the call was blocked before Plan and approval and never
 	// ran; with Invoked=true the tool ran and its observation was replaced

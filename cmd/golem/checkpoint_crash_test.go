@@ -191,6 +191,7 @@ func spawnCrashHelper(t *testing.T, mode, root, dataDir string) {
 }
 
 func TestCheckpointForwardCrashWindows(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		mode           string
 		wantContent    string
@@ -204,6 +205,7 @@ func TestCheckpointForwardCrashWindows(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.mode, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			dataDir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A0\n"), 0o600); err != nil {
@@ -291,6 +293,7 @@ func TestCheckpointForwardCrashWindows(t *testing.T) {
 }
 
 func TestCheckpointUndoCrashResume(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dataDir := t.TempDir()
 	ctx := context.Background()
@@ -334,7 +337,7 @@ func TestCheckpointUndoCrashResume(t *testing.T) {
 	}
 	apply("a.txt", []byte("A0\n"), true, "A1\n")
 	apply("b.txt", nil, false, "B1\n")
-	if err := j.sealTurn(ctx); err != nil {
+	if _, err := j.sealTurn(ctx); err != nil {
 		t.Fatalf("sealTurn: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -413,8 +416,10 @@ func mustDecodeCrashReceipt(t *testing.T, raw []byte) agenttools.MutationReceipt
 }
 
 func TestCheckpointCrashRecoveryConservativeStates(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prior", "expected", "divergent", "unreadable"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			root, data := t.TempDir(), t.TempDir()
 			target := filepath.Join(root, "a.txt")
 			if err := os.WriteFile(target, []byte("A0\n"), 0600); err != nil {
@@ -488,8 +493,10 @@ func TestCheckpointCrashRecoveryConservativeStates(t *testing.T) {
 }
 
 func TestCheckpointUndoCrashBeforeMutationAndAfterCommit(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"undo-prepared", "undo-committed"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			root, data := t.TempDir(), t.TempDir()
 			ctx := context.Background()
 			s, err := openCheckpointStore(ctx, testGetenv(data), root)

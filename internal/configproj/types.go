@@ -32,6 +32,7 @@ const (
 	AuthKindNone            = "none"
 	AuthKindEnvRef          = "env_ref"
 	AuthKindLiteralRedacted = "literal_redacted"
+	AuthKindCredentialStore = "credential_store"
 )
 
 // RoleRouteView.Health values computed offline against live Ops reachability.
@@ -64,6 +65,7 @@ const (
 // ConsultPath, LookupEnv, and Now empty/nil to use standard host defaults.
 type Input struct {
 	Doc              *config.Document
+	ActiveStoredKeys map[string]bool // presence only, bound to this active document generation
 	ReloadDiagnostic *ReloadDiagnostic
 	Ops              opsview.Snapshot
 	StoreRoot        string
@@ -111,9 +113,11 @@ type ActiveConfig struct {
 
 // ProfileCatalog holds Active + Curated + User profiles and store health.
 type ProfileCatalog struct {
-	StoreDiagnostic   *DiagnosticView `json:"store_diagnostic,omitempty"`
-	ProfilesTruncated bool            `json:"profiles_truncated"`
-	Profiles          []ProfileView   `json:"profiles"`
+	ActiveProfileID         string          `json:"active_profile_id,omitempty"`
+	ActiveProfileDiagnostic *DiagnosticView `json:"active_profile_diagnostic,omitempty"`
+	StoreDiagnostic         *DiagnosticView `json:"store_diagnostic,omitempty"`
+	ProfilesTruncated       bool            `json:"profiles_truncated"`
+	Profiles                []ProfileView   `json:"profiles"`
 }
 
 // ProfileView is one selectable profile card with providers, roles, and models.
@@ -193,6 +197,8 @@ type RecipeView struct {
 	Usage       string               `json:"usage"`
 	Description string               `json:"description"`
 	ModelHint   *RecipeModelHintView `json:"model_hint,omitempty"`
+	ReadOnly    bool                 `json:"read_only,omitempty"`
+	MaxSteps    int                  `json:"max_steps,omitempty"`
 	Inputs      []RecipeInputView    `json:"inputs"`
 }
 

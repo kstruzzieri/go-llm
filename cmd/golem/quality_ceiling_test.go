@@ -106,7 +106,7 @@ func TestResolveInputCeiling_ConfigCeilingWithUnknownWindow(t *testing.T) {
 		source  inputCeilingSource
 	}{
 		{"planning", 4096, inputCeilingChainMinimum},
-		{"agent", 8192, inputCeilingSafeFallback},
+		{"agent", 8192, inputCeilingDefault},
 	} {
 		got := testInputCeiling(t, models, chain, tt.useCase, 0, 0, false)
 		if got.ceiling != tt.ceiling || got.source != tt.source {

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -22,10 +23,12 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"modernc.org/sqlite"
@@ -34,17 +37,32 @@ import (
 
 // replSession holds the per-process state the REPL needs.
 type replSession struct {
-	// profile is the resolved permission profile the runtime was built with (#387).
-	profile         golemruntime.Profile
-	commandsDir     string
-	recipes         map[string]recipe.Recipe
-	recipeHint      *recipeInvocationHint
-	canary          *canaryBinding
-	orch            *agent.Orchestrator
-	runtime         *golemruntime.Runtime
-	newOrchestrator func() *agent.Orchestrator
-	tools           []agent.Tool
-	baseSystem      string
+	// profile is the resolved Runtime Profile the runtime was built with (#387).
+	profile golemruntime.Profile
+	// mode is the active session Permission Mode (ADR 0003), stored
+	// independently of approvalGrants and snapshotted per turn.
+	mode                permissionMode
+	cliFlags            flags                                                       // startup normalized CLI flags prior to GolemDefaults merge
+	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
+	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
+	capEvidenceLog      func(func(string) (string, bool)) fingerprint.EvidenceStore // shared capability evidence log binder for /use
+	credentialStore     config.CredentialStore                                      // OS credential store (or test fake) for /use and /escalate
+	observedLog         fingerprint.EvidenceStore                                   // shared passive real-run evidence store (active even under -no-cap-probe)
+	summarizer          *swappableSummarizer                                        // atomic runtime summarizer handle retargeted on /use
+	sessionRemoteGrants map[remoteGrantKey]bool                                     // structured remote consent reused across /use; cleared on /grants clear
+	switchedBundles     []*providerbootstrap.Bundle                                 // bundles built by /use; closed on process exit
+	commandsDir         string
+	recipes             map[string]recipe.Recipe
+	recipeHint          *recipeInvocationHint
+	recipeExec          *recipeExecutionHint
+	secretMatcher       func(string) bool
+	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
+	canary              *canaryBinding
+	orch                *agent.Orchestrator
+	runtime             *golemruntime.Runtime
+	newOrchestrator     func() *agent.Orchestrator
+	tools               []agent.Tool
+	baseSystem          string
 	// Mid-session mounting (#372). root is the canonical workspace root the
 	// gated tools are built over; sysInputs are the composition inputs behind
 	// baseSystem (invariant: baseSystem == composeSystem(sysInputs); the
@@ -55,17 +73,21 @@ type replSession struct {
 	// -scratch so /allow-write can say promotion stays startup-bound;
 	// lateStore is the checkpoint store /allow-write opened (nil when
 	// -allow-write owned it at startup, whose store main.go closes itself).
-	root          string
-	stdinTerminal bool // real stdin is a TTY; required for live privilege expansion
-	sysInputs     systemInputs
+	root             string
+	mentionWorkspace *tools.Workspace
+	stdinTerminal    bool // real stdin is a TTY; required for live privilege expansion
+	sysInputs        systemInputs
 
 	// Live sources of the startup view's notes (#857), set at startup:
 	// undoPending is the interrupted-undo checkpoint count (negative when it
-	// may exist but is unknown); summarizeModel and summarizePriced are
-	// summarizeNoticeInputs' summarize head and price. routes are the
-	// session's planned routes: the startup network plan's, with the active
-	// and dispatch slots replaced at each published /model set.
+	// may exist but is unknown); checkpoints holds the latest known checkpoint
+	// summary (populated at startup and updated after turn seal, /undo, /rewind,
+	// and /allow-write so /status never queries SQLite); summarizeModel and
+	// summarizePriced are summarizeNoticeInputs' summarize head and price.
+	// routes are the session's planned routes: the startup network plan's, with
+	// the active and dispatch slots replaced at each published /model set.
 	undoPending     int
+	checkpoints     checkpointSummary
 	summarizeModel  string
 	summarizePriced bool
 	routes          []providerbootstrap.PlannedRoute
@@ -78,9 +100,14 @@ type replSession struct {
 	// parent-following dispatch route (-1 when absent), which /model set
 	// replaces at publication. collisions are the recipes named like built-in
 	// commands, replaced by a /recipes reload whose discovery succeeds.
-	startup                    *startupView
-	retrieval                  *readyRetrieve
-	retrievalExplicit          bool
+	startup           *startupView
+	retrieval         *readyRetrieve
+	retrievalExplicit bool
+	// retrievalOpts and indexer are what /use rebuilds the mounted retrieval
+	// from: the options every reader of this session is opened with, and the
+	// background index job (nil when this session runs none).
+	retrievalOpts              retrieveOpts
+	indexer                    *autoIndexRunner
 	activeRoute, dispatchRoute int
 	collisions                 []recipeCollision
 	recipeIssues               []recipeIssue // the other recipe problems; reload replaces both
@@ -122,8 +149,18 @@ type replSession struct {
 	// screenBudget is -credential-screen-budget, frozen at startup: every
 	// workspace that runs commands (the /allow-exec mount, the /allow-write
 	// verifier) is built with it.
-	screenBudget time.Duration
-	maxSteps     int
+	screenBudget            time.Duration
+	maxSteps                int
+	maxStepsExplicit        bool
+	stderr                  io.Writer
+	warnTokens              int
+	warnCostUSD             float64
+	turnGate                *turnGate
+	lazyPreflight           *lazyStartupPreflight
+	dispatchChain           []string
+	delegateChain           []string
+	autoIndexEmbChain       []string
+	autoIndexSummarizeChain []string
 	// startupBudget is the budget resolved at startup. It is IMMUTABLE and
 	// exists only for the AgentFlow planner/driver, which freeze their own
 	// request metadata; every REPL reader (status, /context, trace metadata)
@@ -154,16 +191,18 @@ type replSession struct {
 	//
 	// interceptorsOn is a DENORMALIZED security gate and must stay honest:
 	// InspectAdvisory runs whatever chain sess.orch was built with, and only
-	// the FULL chain (-interceptors) scans advisory text; the always-on
-	// guards (#575) do not. A true gate over a guards-only orchestrator would
-	// admit unscanned consultant bytes under a flag the operator never set.
+	// the FULL chain (-interceptors) scans advisory text and gates @pr:<num>
+	// foreign mention screening; the always-on guards (#575) do not. A true
+	// gate over a guards-only orchestrator would admit unscanned consultant
+	// bytes under a flag the operator never set.
 	// main.go sets it from f.interceptors, the same flags value interceptorsFor
 	// branches on when newOrchestratorFactory builds sess.orch's chain; any
 	// future writer must keep the two on one source.
-	consultants    map[string]consult.Consultant
-	interceptorsOn bool
-	advisory       *agent.Advisory
-	journal        *checkpointJournal // nil unless -allow-write enabled writes
+	consultants       map[string]consult.Consultant
+	interceptorsOn    bool
+	advisory          *agent.Advisory
+	journal           *checkpointJournal // nil unless writes or /rewind opened the store
+	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -179,9 +218,12 @@ type replSession struct {
 	// destAdmission is the destination-consent surface (#477). Its lifetime
 	// is deliberately different from grants: conversation resets (/new,
 	// /clear, /resume) leave destination authority standing, while
-	// /grants clear revokes it and the next GOAL re-runs the batch gate.
+	// /grants clear revokes it and suppresses remembered TOFU destinations for
+	// the rest of the process, and the next GOAL re-runs the batch gate.
 	// nil in ungated contexts.
-	destAdmission *destinationAdmission
+	destAdmission  *destinationAdmission
+	tofuStore      *destinationTrustStore // interactive TTY REPL persistent TOFU store
+	tofuSuppressed *atomic.Bool           // set by /grants clear for the rest of this process
 	// headlessApprover is the non-interactive -allow-tool approver (#352). It
 	// is non-nil only for one-shot runs that named at least one gated tool;
 	// the REPL never has one, and a nil value keeps the pre-#352 fail-safe.
@@ -197,12 +239,9 @@ type replSession struct {
 	feedback     *feedbackService
 	pressureWarn bool             // enable the one-per-run context-pressure warning line
 	pressure     *pressureCapture // latest attempted Runtime turn; owned by the REPL loop
-	// usage is the process-local usage ledger /context prints, recorded on
-	// every turn whether or not observability is on; prices is its lookup
-	// keyed "provider/model". /model, /new, /clear and /resume never reset
-	// it. nil usage (narrow tests) records and prints nothing.
-	usage  *usageLedger
-	prices map[string]*config.ModelPrice
+	// usage binds the active profile's prices to the process totals. A nil
+	// ledger in narrow tests records and prints nothing.
+	usage *usageLedger
 	// mixed mirrors what newOrchestratorFactory puts in ContextManager.Mixed, so
 	// the renderer can tell whether a tool result's flat Content is what the
 	// model actually read. Same -progressive flag, one source.
@@ -228,11 +267,23 @@ type replSession struct {
 	// and the caller's interrupt wiring.
 	control    *replControl
 	interrupts <-chan struct{}
+	input      lineSource
 
 	// consentNotShown is set by a slash command whose consent section or
 	// question could not be shown (errConsentNotShown); runREPL then ends the
 	// session with it before reading another goal.
 	consentNotShown error
+	// restoreFailed is set if a temporary single-turn runtime override (such
+	// as /escalate) fails to restore the primary runtime configuration.
+	restoreFailed error
+	// recentFailures retains bounded, sanitized failure evidence from recent
+	// turns for /escalate handoffs; cleared on /new, /clear, and /resume.
+	recentFailures []turnFailureEvidence
+	// lastGoal is the newest goal given to a turn, saved or not, for a bare
+	// /escalate: a failed goal never reaches the stored history. It is held
+	// whole and in memory only, and the handoff screens it before bounding it.
+	// Cleared with recentFailures.
+	lastGoal string
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -245,6 +296,18 @@ type replSession struct {
 	// goalEditor backs /edit. nil outside the default REPL and in narrow
 	// tests that never dispatch it; nil renders the unavailable message.
 	goalEditor goalEditor
+
+	// getenv resolves environment variables for session-scoped paths; nil
+	// selects os.Getenv via env().
+	getenv func(string) string
+}
+
+// env returns the session's environment lookup, defaulting to os.Getenv.
+func (s *replSession) env() func(string) string {
+	if s != nil && s.getenv != nil {
+		return s.getenv
+	}
+	return os.Getenv
 }
 
 // repairFacts is what a command response's repair lines may name: the
@@ -295,6 +358,7 @@ func replReadFailure(err error) error {
 // without reading another goal.
 func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-chan struct{}, sess *replSession) error {
 	sess.interrupts = interrupts
+	sess.input = src
 	for {
 		if sess.control != nil {
 			sess.control.enterPrompt()
@@ -320,10 +384,16 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			continue
 		}
 		var hint *recipeInvocationHint
+		var execHint *recipeExecutionHint
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
+			execHint, sess.recipeExec = sess.recipeExec, nil
 			if err := sess.consentNotShown; err != nil {
+				return err
+			}
+			if err := sess.restoreFailed; err != nil {
+				_, _ = fmt.Fprintln(out, "escalate: model restoration failed; REPL stopped")
 				return err
 			}
 			if exit {
@@ -363,10 +433,28 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 				continue
 			}
 		}
+		// Expand inline REPL context mentions (@file:<path>, @diff, @staged,
+		// @pr:<num>) before sending the turn (#945). Recall stores the user's
+		// unexpanded line so arrow-up history stays concise.
+		mentionCtx, cancelMentions := interruptContext(ctx, interrupts)
+		expanded, mentionErr := expandMentions(mentionCtx, out, sess, line)
+		cancelMentions()
+		if mentionErr != nil {
+			if errors.Is(mentionErr, context.Canceled) {
+				_, _ = fmt.Fprintln(out, "canceled")
+			} else {
+				_, _ = fmt.Fprintln(out, "mentions: "+describeFailure(mentionErr).line("inline mention could not be expanded"))
+			}
+			continue
+		}
 		// Record accepted goals after inspection has had a chance to block
 		// sensitive content or abort on a canary. Unrelated failures retain
 		// existing history.
-		_, runErr := runOnceWithRecipeHint(ctx, out, interrupts, sess, line, src, hint)
+		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, expanded.Prompt, src, turnRunOptions{
+			recipeHint:      hint,
+			recipeExec:      execHint,
+			foreignExposure: expanded.ForeignExposure,
+		})
 		if !interceptor.SensitiveBlocked(runErr) && !canaryAborted(runErr) && !errors.Is(runErr, errRecipeHintRefused) {
 			src.RecordGoal(line)
 			if sessionSaveRefused(runErr) {
@@ -627,22 +715,67 @@ var (
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
 
+// turnRunOptions carries optional per-turn hints, escalation overrides, and
+// exposure metadata for one agent turn (#945, #943).
+type turnRunOptions struct {
+	recipeHint            *recipeInvocationHint
+	recipeExec            *recipeExecutionHint
+	foreignExposure       string
+	retainForeignExposure bool
+	historyProjection     *golemruntime.HistoryProjection
+	turnContext           []golemruntime.ContextItem
+	escalation            *escalationTurnOptions
+}
+
 // runOnce runs a single agent turn, rendering all progress and errors to out.
 // It returns the run result so runOneShot can extract the final answer; the
 // REPL ignores it.
 func runOnce(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource) (agent.Result, error) {
-	return runOnceWithRecipeHint(ctx, out, interrupts, sess, line, src, nil)
+	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{})
 }
 
-func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, hint *recipeInvocationHint) (_ agent.Result, retErr error) {
-	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
-	defer cancel()
-	if err := refreshProjectContext(runCtx, out, sess); err != nil {
-		_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
-		return agent.Result{}, err
+func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, hint *recipeInvocationHint) (agent.Result, error) {
+	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{recipeHint: hint})
+}
+
+// effectiveTurnMaxSteps is the step limit a turn shows and the one it runs
+// under. They are always the same number: the runtime holds only a typed
+// -max-steps, so a limit from a profile default, a /use switch or a recipe
+// reaches the turn here or not at all.
+func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (displayMaxSteps int, turnMaxSteps int) {
+	displayMaxSteps = sess.maxSteps
+	if execHint == nil || execHint.maxSteps <= 0 {
+		return displayMaxSteps, sess.maxSteps
+	}
+	capped := min(execHint.maxSteps, recipe.MaxStepsLimit)
+	if sess.maxStepsExplicit && sess.maxSteps > 0 && capped > sess.maxSteps {
+		capped = sess.maxSteps
+	}
+	return capped, capped
+}
+
+func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
+	hint := opts.recipeHint
+	execHint := opts.recipeExec
+	esc := opts.escalation
+	turnMode := sess.effectiveMode()
+	turnReadOnly := (execHint != nil && execHint.readOnly) || turnMode == modePlan
+	displayMaxSteps, turnMaxSteps := effectiveTurnMaxSteps(sess, execHint)
+	if esc != nil {
+		displayMaxSteps, turnMaxSteps = esc.maxSteps, esc.maxSteps
 	}
 
-	rend := newRenderer(out, sess.color, sess.maxSteps, sess.clock, sess.mixed)
+	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
+	defer cancel()
+	if esc == nil {
+		sess.lastGoal = line
+		if err := refreshProjectContext(runCtx, out, sess); err != nil {
+			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
+			return agent.Result{}, err
+		}
+	}
+
+	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
 	rend.warnPressure = sess.pressureWarn
 	renderOut := rend.rawWriter()
 	writeRunLine := func(format string, args ...any) {
@@ -659,6 +792,8 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// so the interactive branch could never be reached for it.
 	var approver agent.Approver
 	switch {
+	case turnReadOnly:
+		// Read-only recipe turns cannot approve writes or commands.
 	case sess.headlessApprover != nil:
 		approver = sess.headlessApprover
 	case src != nil && needsApprover(sess.allowWrite, sess.allowExec, sess.mcpAttached):
@@ -666,17 +801,39 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		ap.beforeWrite = rend.breakLine
 		ap.grants = sess.grants
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
+		ap.mode = turnMode
+		ap.allowPrefixGrants = sess.stdinTerminal
 		approver = ap
 	}
 
-	if sess.canary.needsRenewal() {
+	if esc == nil && sess.canary.needsRenewal() {
 		if err := sess.renewCanary(); err != nil {
 			writeRunLine("%s", errCanaryUnavailable)
 			return agent.Result{}, errCanaryUnavailable
 		}
 	}
 
-	if hint != nil {
+	// #946: pause contended background auto-index work and drain any single
+	// admitted background request before preflight or foreground inference.
+	endTurn, gateErr := sess.turnGate.BeginTurn(runCtx)
+	if gateErr != nil {
+		if runCtx.Err() != nil {
+			writeRunLine("canceled")
+		} else {
+			writeRunLine("%s", turnErrorLine.failureText(gateErr))
+		}
+		return agent.Result{}, gateErr
+	}
+	defer endTurn()
+
+	if esc == nil {
+		if err := sess.ensurePreflight(runCtx, renderOut); err != nil {
+			reportLazyPreflightError(runCtx, renderOut, sess, err)
+			return agent.Result{}, err
+		}
+	}
+
+	if esc == nil && hint != nil {
 		restore, err := applyRecipeModelHint(runCtx, renderOut, sess, *hint)
 		if err != nil {
 			_ = rend.breakLine()
@@ -699,9 +856,10 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// (interrupted undo pending, or the journal latched by an earlier
 	// failure) blocks the model turn before the provider is called and
 	// before any telemetry sink opens for a run that will never happen;
-	// slash commands remain usable.
-	if sess.journal != nil {
-		if jerr := sess.journal.beginTurn(runCtx, line, cancel); jerr != nil {
+	// slash commands remain usable. Read-only recipe turns cannot mutate files,
+	// so they skip arming the write journal.
+	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
+		if jerr := tj.beginTurn(runCtx, line, cancel); jerr != nil {
 			if canaryAborted(jerr) {
 				sess.canary.burn()
 			}
@@ -752,16 +910,28 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// Approver, and Options are deliberately absent — the runtime supplies its
 	// own tools and model options (both from golem.Options), and the approver
 	// travels on the Turn below.
+	traceSys := traceSystem(sess.sysInputs)
+	if esc != nil && esc.system != "" {
+		traceSys = esc.system
+	}
+	reqHistorySummary := sess.session.historySummary() // nil-safe: nil session => empty
+	reqHistory := sess.session.history()               // nil-safe: nil session => nil
+	if opts.historyProjection != nil {
+		reqHistorySummary = opts.historyProjection.Summary
+		reqHistory = opts.historyProjection.History
+	}
 	req := agent.Request{
 		Goal:           line,
-		System:         traceSystem(sess.sysInputs),
-		HistorySummary: sess.session.historySummary(), // nil-safe: nil session => empty
-		History:        sess.session.history(),        // nil-safe: nil session => nil
-		MaxSteps:       sess.maxSteps,
+		System:         traceSys,
+		HistorySummary: reqHistorySummary,
+		History:        reqHistory,
+		MaxSteps:       displayMaxSteps,
 		Budget:         sess.runtime.Budget(),
 		// Mirrors golem.Runtime.Run's turn request; TestFinalAnswerRecoveryWire_TraceAndTelemetry
 		// pins both (two requests sent, and the trace says true) (#767).
 		RecoverThinkingOnlyAnswer: true,
+		// Mirrors the turn request below (#947).
+		SoftLandOnStepCap: true,
 	}
 	// A session's id is its provider session id (#533). Without one (-p,
 	// -no-session) the turn gets a fresh random id that only keys provider
@@ -773,31 +943,106 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	} else {
 		sessionID = rand.Text()
 	}
+	// #947 / #946: interactive TTY REPL turns prompt before summarizing so the
+	// user can continue seamlessly (+10 steps). Piped REPLs (!stdinTerminal)
+	// and one-shot (-p, src == nil) never prompt interactively and soft-land
+	// automatically.
+	interactiveTTY := src != nil && sess.stdinTerminal
+	var onStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
+	if interactiveTTY {
+		onStepCap = func(pctx context.Context, ev agent.StepCapEvent) (agent.StepCapDecision, error) {
+			return promptStepCap(pctx, src, renderOut, rend.breakLine, ev, func(extra int) {
+				rend.maxSteps = ev.MaxSteps + extra
+			}, func() {
+				if rend.maxSteps == 0 {
+					rend.maxSteps = ev.MaxSteps
+				}
+			})
+		}
+	}
+	warnOut := sess.stderr
+	if warnOut == nil {
+		warnOut = renderOut
+	}
+	turnWarnTokens, turnWarnCostUSD := sess.warnTokens, sess.warnCostUSD
+	turnUsage := sess.usage
+	if esc != nil {
+		turnWarnTokens, turnWarnCostUSD = esc.warnTokens, esc.warnCostUSD
+		turnUsage = esc.usage
+	}
+	turnPrices := turnUsage.rates()
+	guardrail := newTurnUsageGuardrail(
+		turnWarnTokens, turnWarnCostUSD, turnPrices,
+		interactiveTTY, src, renderOut, warnOut, rend.breakLine,
+	)
+	var onBeforeNextCall func(context.Context, agent.BeforeNextCallEvent) (agent.BeforeNextCallDecision, error)
+	if guardrail != nil {
+		onBeforeNextCall = guardrail.Check
+	}
 	// The capture is composed FIRST, ahead of the renderer/sink/feedback/
 	// grounding fanout above: that fanout stops at the first observer error,
 	// and the /context sample must already be recorded when the renderer's
 	// pressure warning fails to write. Nesting keeps the existing
 	// renderer-then-sink order intact.
-	sess.pressure = &pressureCapture{runID: runID}
-	observer = composeObserver(sess.pressure, nil, observer)
-	res, runErr := sess.runtime.Run(runCtx, golemruntime.Turn{
-		ThreadID:  threadID,
-		SessionID: sessionID,
-		RunID:     runID,
-		Message:   line,
-		Approver:  approver, // nil when read-only => runtime fail-safe denies Write/Exec
-		Observer:  observer,
-		Advisory:  sess.advisory, // staged by /consult; consumed by this turn only (#382)
+	turnPressure := &pressureCapture{runID: runID}
+	if esc == nil {
+		sess.pressure = turnPressure
+	}
+	observer = composeObserver(turnPressure, nil, observer)
+	var turnInstructions string
+	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached || sess.sysInputs.delegate) {
+		if execHint != nil && execHint.readOnly {
+			turnInstructions = "This turn is running in read-only mode (recipe read_only: true). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+		} else {
+			turnInstructions = "This turn is running in read-only mode (permission mode: plan). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+		}
+	}
+	turnAdvisory := sess.advisory // staged by /consult; consumed by this turn only (#382)
+	if esc != nil {
+		// Unauthorized staged /consult advice is strictly excluded from /escalate (#943).
+		turnAdvisory = nil
+	}
+	turn := golemruntime.Turn{
+		ThreadID:     threadID,
+		SessionID:    sessionID,
+		RunID:        runID,
+		Message:      line,
+		Instructions: turnInstructions,
+		Context:      opts.turnContext,
+		Approver:     approver, // nil when read-only => runtime fail-safe denies Write/Exec
+		Observer:     observer,
+		Advisory:     turnAdvisory,
 		// The Run rotates the snapshot key if its text exposes it (#430).
-		SystemKeys: sess.sysInputs.systemKeys(),
-	}, sess.machine.sink())
+		SystemKeys:            sess.sysInputs.systemKeys(),
+		SoftLandOnStepCap:     true,
+		OnStepCap:             onStepCap,
+		OnBeforeNextCall:      onBeforeNextCall,
+		ReadOnly:              turnReadOnly,
+		MaxSteps:              turnMaxSteps,
+		ForeignExposure:       opts.foreignExposure,
+		HistoryProjection:     opts.historyProjection,
+		RetainForeignExposure: opts.retainForeignExposure,
+	}
+	wasAcquired := false
+	if tj := sess.turnJournal(); tj != nil {
+		wasAcquired = tj.acquired()
+	}
+	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
 	// with the run error below, after the session-persistence demotion, so
 	// that demotion can never swallow a durability failure.
-	var sealErr error
-	if sess.journal != nil {
-		sealErr = sess.journal.sealTurn(ctx)
+	var (
+		savedCP footerCheckpoint
+		sealErr error
+	)
+	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
+		var sealed sealedCheckpoint
+		sealed, sealErr = tj.sealTurn(ctx)
+		savedCP = footerCheckpoint{ID: sealed.id, Files: sealed.files}
+		if savedCP.ID > 0 || (!wasAcquired && tj.acquired()) {
+			sess.refreshCheckpoints(ctx)
+		}
 	}
 	sess.feedback.finishRun(runID)
 	// On every path: a rotated snapshot key already reached the wire, and the
@@ -847,21 +1092,23 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// res.Answer != "" is the plan's D6 carve-out, not an accident: a turn that
 	// finishes cleanly with no content never put the advice to work, so the
 	// slot survives for the retry exactly as a failed turn's does.
-	if runErr == nil && res.Answer != "" {
-		sess.advisory = nil
-	}
-	// A policy refusal or context exhaustion can fail every subsequent goal
-	// with the same advice. Drop the optional input and let the user retry.
-	dropReason := ""
-	switch {
-	case errors.Is(runErr, agent.ErrAdvisoryBlocked):
-		dropReason = "interceptor refusal"
-	case errors.Is(runErr, agent.ErrContextExhausted):
-		dropReason = "context exhaustion"
-	}
-	if dropReason != "" && sess.advisory != nil {
-		writeRunLine("dropped staged advice from %s after %s", sess.advisory.Source, dropReason)
-		sess.advisory = nil
+	if esc == nil {
+		if runErr == nil && res.Answer != "" {
+			sess.advisory = nil
+		}
+		// A policy refusal or context exhaustion can fail every subsequent goal
+		// with the same advice. Drop the optional input and let the user retry.
+		dropReason := ""
+		switch {
+		case errors.Is(runErr, agent.ErrAdvisoryBlocked):
+			dropReason = "interceptor refusal"
+		case errors.Is(runErr, agent.ErrContextExhausted):
+			dropReason = "context exhaustion"
+		}
+		if dropReason != "" && sess.advisory != nil {
+			writeRunLine("dropped staged advice from %s after %s", sess.advisory.Source, dropReason)
+			sess.advisory = nil
+		}
 	}
 	// A failed tail flush loses only buffered display bytes on the progress
 	// stream; the run itself completed. Demoting it to a warning keeps a good
@@ -899,15 +1146,20 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	}
 	// Outside the obs block on purpose: ordinary sessions run with
 	// observability off. Every path after Run reaches here exactly once.
-	sess.usage.addRun(res)
+	turnUsage.addRun(res)
 	runDuration := rend.now().Sub(rend.runStart)
+
+	if !sensitiveBlock && !canaryBlock {
+		sess.recordTurnFailureEvidence(res, runErr)
+	}
 
 	// Grounding verification (#348). Only a completed run has a final answer
 	// worth judging, and only runCtx makes Ctrl-C during the judge prompt. It
 	// never assigns to res, res.Usage, or runErr: a verifier outcome is not an
-	// agent outcome.
+	// agent outcome. Skipped for /escalate so the isolated turn never dials the
+	// primary profile's grounding router.
 	var groundingRaw json.RawMessage
-	if sess.grounding != nil && status == "completed" {
+	if esc == nil && sess.grounding != nil && status == "completed" {
 		rep, diag, show := sess.grounding.verify(runCtx, res.Answer, groundCollector, func() {
 			// Only fires when a model call is actually being made. Two sequential
 			// verifier calls on a local backend can take tens of seconds, and the
@@ -937,15 +1189,25 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		writeRunLine("warning: trace not written: sensitive content detected")
 	}
 	if sess.obs != nil && sess.obs.trace && !sensitiveBlock && !canaryBlock {
+		traceTools := sess.tools
+		if esc != nil && len(esc.tools) > 0 {
+			traceTools = esc.tools
+		}
+		if turnReadOnly {
+			// The runtime decides which extras a read-only turn keeps
+			// (memory search and dispatch stay mounted), so ask it.
+			traceTools = sess.runtime.ReadOnlyTurnTools()
+		}
 		meta := agenttrace.TraceMeta{
 			Goal:                      req.Goal,
-			System:                    req.System,
+			System:                    turn.SystemPrompt(req.System),
 			HistorySummary:            req.HistorySummary,
 			History:                   req.History,
 			MaxSteps:                  req.MaxSteps,
 			Budget:                    req.Budget,
-			ToolSchemaHash:            toolSchemaHash(sess.tools),
+			ToolSchemaHash:            toolSchemaHash(traceTools),
 			RecoverThinkingOnlyAnswer: req.RecoverThinkingOnlyAnswer,
+			SoftLandOnStepCap:         req.SoftLandOnStepCap,
 			ModelHint:                 lastRoutedModel(res),
 		}
 		startedStr := startedAt.UTC().Format(time.RFC3339Nano)
@@ -954,26 +1216,92 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		}
 	}
 
+	// The runtime saved the retained exposure although the turn itself was not
+	// saved. A session with nothing stored has nothing to reload.
+	reloadRetained := func() {
+		if !opts.retainForeignExposure || sess.session == nil {
+			return
+		}
+		if _, err := sess.session.switchTo(context.WithoutCancel(ctx), sess.session.id); err != nil && !errors.Is(err, conversation.ErrNotFound) {
+			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
+		}
+	}
 	if runErr != nil {
+		reloadRetained()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
+			rend.checkpointHint(savedCP)
 			return res, runErr
 		}
 		writeRunLine("%s", turnErrorLine.failureText(runErr))
+		if !sensitiveBlock && !canaryBlock {
+			rend.checkpointHint(savedCP)
+		}
 		return res, runErr
 	}
-	if m := lastRoutedModel(res); m != "" {
-		sess.lastModel = m
+	if esc == nil {
+		if m := lastRoutedModel(res); m != "" {
+			sess.lastModel = m
+		}
 	}
 	if sessionSaveErr != nil {
+		reloadRetained()
 		writeRunLine("%s", turnSessionNotSavedLine.failureText(sessionSaveErr))
-	} else if sess.session != nil && res.Answer != "" {
+	} else if sess.session != nil && (res.Answer != "" || opts.retainForeignExposure) {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
-	rend.finalFooter(res, runDuration)
+	rend.finalFooter(res, runDuration, turnPrices, savedCP)
 	return res, nil
+}
+
+// stepCapContinueSteps is the per-continuation step increment offered by the
+// interactive REPL prompt when a turn reaches its step cap (#947).
+const stepCapContinueSteps = 10
+
+// promptStepCap asks the user in an interactive REPL how to handle a turn that
+// reached its step limit (#947): continue for +10 steps (default on Enter),
+// synthesize a tool-free wrap-up summary, or stop immediately without an extra
+// model call. EOF stops cleanly; Ctrl-C normalizes to context.Canceled; a
+// prompt write failure wraps errConsentNotShown so runREPL ends cleanly.
+func promptStepCap(ctx context.Context, src lineSource, out io.Writer, beforeWrite func() error, ev agent.StepCapEvent, onContinue func(extra int), onSummarize func()) (agent.StepCapDecision, error) {
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return agent.StepCapDecision{}, questionNotShown(err)
+		}
+	}
+	prompt := fmt.Sprintf("Reached step limit (%d/%d). Continue for +%d steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit ",
+		ev.StepsUsed, ev.MaxSteps, stepCapContinueSteps)
+	line, ok, err := src.ReadAnswer(ctx, prompt)
+	if errors.Is(err, errInterrupted) {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{}, context.Canceled
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{}, err
+	}
+	if !ok {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "", "c", "continue":
+		if onContinue != nil {
+			onContinue(stepCapContinueSteps)
+		}
+		return agent.StepCapDecision{Action: agent.StepCapContinue, ExtraSteps: stepCapContinueSteps}, nil
+	case "s", "summarize":
+		if onSummarize != nil {
+			onSummarize()
+		}
+		return agent.StepCapDecision{Action: agent.StepCapSummarize}, nil
+	case "q", "quit":
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	default:
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	}
 }
 
 // sessionSaveRefused reports a session-persistence failure that refused the
@@ -1007,6 +1335,7 @@ func lastRoutedModel(res agent.Result) string {
 // slash dispatch exactly once even when it begins with "/".
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
+	sess.recipeExec = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
 	switch cmd {
@@ -1014,6 +1343,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		return "", true
 	case "/trust":
 		handleTrust(ctx, out, sess, fields)
+	case "/destinations":
+		handleDestinations(ctx, out, sess, fields)
 	case "/help":
 		_, _ = fmt.Fprint(out, golemHelp)
 		if len(sess.recipes) != 0 {
@@ -1025,11 +1356,16 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	case "/context":
 		handleContext(out, sess, fields)
 	case "/clear":
-		// Reset semantics (#341 D8): approval grants drop unconditionally,
+		// Reset semantics (#341 D8, ADR 0003): approval grants drop and
+		// mutating Permission Modes (edit/auto) reset to ask unconditionally,
 		// before the session branch — under --no-session a live approver can
-		// still hold grants.
+		// still hold grants or an active mutating mode.
 		sess.grants.clear()
+		if sess.resetMutatingMode() {
+			_, _ = fmt.Fprintln(out, "mode reset to ask")
+		}
 		sess.advisory = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
@@ -1044,10 +1380,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 		}
 	case "/new":
-		// Session switch (#341 D8): grants never outlive the session they
-		// were given in, with or without conversation persistence.
+		// Session switch (#341 D8, ADR 0003): grants never outlive the session
+		// they were given in, and mutating Permission Modes reset to ask.
 		sess.grants.clear()
+		if sess.resetMutatingMode() {
+			_, _ = fmt.Fprintln(out, "mode reset to ask")
+		}
 		sess.advisory = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
@@ -1096,17 +1436,29 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
-			// Success only (#341 D8): a failed /resume leaves the active
-			// session — and therefore its grants — untouched.
+			// Success only (#341 D8, ADR 0003): a failed /resume leaves the
+			// active session — and therefore its grants and mode — untouched.
 			sess.grants.clear()
+			if sess.resetMutatingMode() {
+				_, _ = fmt.Fprintln(out, "mode reset to ask")
+			}
 			sess.pressure = nil
 			sess.advisory = nil
+			sess.recentFailures, sess.lastGoal = nil, ""
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/mode":
+		handleMode(ctx, out, sess, fields)
+	case "/use":
+		handleUse(ctx, out, sess, fields)
+	case "/escalate":
+		handleEscalate(ctx, out, sess, line)
+	case "/profile":
+		handleProfileDisambiguation(out)
 	case "/status":
 		handleStatus(out, sess)
 	case "/undo":
@@ -1128,22 +1480,29 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "usage: /undo [n]")
 			return "", false
 		}
-		sess.journal.undo(ctx, out, n)
-		// The interrupted-undo note reads this count; -1 says one may exist.
-		// Counted even when the undo was interrupted, since that is when an
-		// undoing group is most likely.
-		if c, err := sess.journal.store.countState(context.WithoutCancel(ctx), checkpointUndoing); err != nil {
-			sess.undoPending = -1
-		} else {
-			sess.undoPending = c
+		if !sess.journal.acquired() {
+			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
+				_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+				return "", false
+			}
 		}
+		sess.journal.undo(ctx, out, n)
+		// The interrupted-undo and checkpoint-count notes read these counts;
+		// recount even when the undo was interrupted, since that is when an
+		// undoing group is most likely.
+		sess.refreshCheckpoints(ctx)
+	case "/rewind":
+		handleRewind(ctx, out, sess, fields)
 	case "/checkpoints":
-		if sess.journal == nil {
-			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
-		} else if len(fields) == 1 || (len(fields) == 2 && fields[1] == "list") {
-			sess.journal.listCheckpoints(ctx, out)
-		} else {
+		if len(fields) != 1 && (len(fields) != 2 || fields[1] != "list") {
 			_, _ = fmt.Fprintln(out, "usage: /checkpoints [list]")
+		} else if sess.journal != nil && sess.journal.acquired() {
+			sess.journal.listCheckpoints(ctx, out)
+		} else if sess.root != "" {
+			listCheckpointsReadOnly(ctx, out, sess.env(), sess.root)
+		} else {
+			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 		}
 	case "/jobs":
 		handleJobs(ctx, out, sess, fields)
@@ -1184,7 +1543,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "off":
 			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
-			_, _ = fmt.Fprintln(out, "auto-edits: off")
+			_, suspended := strictExposure(ctx, sess)
+			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
@@ -1194,7 +1554,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		switch {
 		case len(fields) == 1:
-			_, _ = fmt.Fprintf(out, "session grants: %d\n", sess.grants.count())
+			entries := sess.grants.list()
+			_, _ = fmt.Fprintf(out, "session grants: %d\n", len(entries))
 			exposure, suspended := strictExposure(ctx, sess)
 			if exposure != "" {
 				_, _ = fmt.Fprintln(out, exposure)
@@ -1202,19 +1563,41 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			if sess.allowWrite {
 				_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 			}
+			for _, e := range entries {
+				_, _ = fmt.Fprintf(out, "  %s  %-11s  %s\n", e.id, grantDisplayScope(e.scope), e.label)
+			}
 			if sess.destAdmission != nil {
 				sess.destAdmission.render(out, styleFor(out, sess.noColor))
 			}
+		case len(fields) == 3 && fields[1] == "revoke":
+			removed, ok := sess.grants.revokeByID(fields[2])
+			if !ok {
+				_, _ = fmt.Fprintln(out, "session grant not found")
+				return "", false
+			}
+			_, _ = fmt.Fprintf(out, "revoked session grant %s (%s: %s)\n", removed.id, grantDisplayScope(removed.scope), removed.label)
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
+			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
+			revokedDest := len(sess.sessionRemoteGrants) > 0
+			sess.sessionRemoteGrants = nil
+			sess.suppressTOFU()
 			if sess.destAdmission != nil {
 				sess.destAdmission.revoke()
+				revokedDest = true
+			}
+			if revokedDest {
 				_, _ = fmt.Fprintln(out, "session grants cleared (destination grants revoked)")
 			} else {
 				_, _ = fmt.Fprintln(out, "session grants cleared")
 			}
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
+			}
 		default:
-			_, _ = fmt.Fprintln(out, "usage: /grants [clear]")
+			_, _ = fmt.Fprintln(out, "usage: /grants [revoke <id> | clear]")
 		}
 	case "/edit":
 		// Capability is independent of the line editor: -no-editor selects
@@ -1259,6 +1642,275 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		printUnknownCommand(out, sess, cmd)
 	}
 	return "", false
+}
+
+// refreshCheckpoints updates the in-memory checkpoint counts used by startup
+// notes and /status so /status never queries SQLite.
+func (s *replSession) refreshCheckpoints(ctx context.Context) {
+	if s == nil || s.journal == nil || !s.journal.acquired() {
+		return
+	}
+	sum, err := s.journal.store.countSummary(context.WithoutCancel(ctx))
+	if err != nil {
+		s.undoPending = -1
+		s.checkpoints = checkpointSummary{state: checkpointSummaryUnavailable}
+		return
+	}
+	s.undoPending = sum.undoing
+	s.checkpoints = sum
+}
+
+// turnJournal returns the checkpoint journal that should wrap model turns, or
+// nil when /rewind opened the store without mounting write tools so read-only
+// chat turns are not armed or blocked by the write journal.
+func (s *replSession) turnJournal() *checkpointJournal {
+	if s == nil || s.journal == nil || s.rewindOnlyJournal {
+		return nil
+	}
+	return s.journal
+}
+
+// ensureCheckpointJournal lazily acquires the workspace's exclusive checkpoint
+// store and journal when a Trusted session confirms /rewind without having
+// opened writes at startup. Any failure closes the store so the lease never
+// leaks and retries remain possible; a successful open stores lateStore so
+// closeLateMounts releases it on exit and /allow-write reuses it.
+func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer) error {
+	if s.journal != nil {
+		if s.journal.acquired() {
+			return nil
+		}
+		receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+		if err := s.journal.ensureAcquired(ctx, receipt); err != nil {
+			return err
+		}
+		s.refreshCheckpoints(ctx)
+		return nil
+	}
+	store, err := openCheckpointStoreFn(ctx, s.env(), s.root)
+	if err != nil {
+		return err
+	}
+	fail := func(stepErr error) error {
+		if cerr := store.Close(); cerr != nil {
+			_, _ = fmt.Fprintln(out, "close checkpoint store: "+describeFailure(cerr).line("the store did not close cleanly"))
+		}
+		return stepErr
+	}
+	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+	journal, err := buildCheckpointJournal(ctx, s.root, store, s.env(), receipt)
+	if err != nil {
+		return fail(err)
+	}
+	if err := journal.recoverStartup(ctx, receipt); err != nil {
+		return fail(err)
+	}
+	s.journal = journal
+	s.lateStore = store
+	s.rewindOnlyJournal = !s.allowWrite && s.writeToolCount == 0
+	s.refreshCheckpoints(ctx)
+	return nil
+}
+
+// readRewindAnswer reads one interactive answer for /rewind. A consent-surface
+// display failure records sess.consentNotShown and suppresses follow-up text;
+// Ctrl-C, EOF, or read errors cancel without acquiring a writer lease.
+func readRewindAnswer(ctx context.Context, sess *replSession, out io.Writer, prompt string) (answer string, answered bool, aborted bool) {
+	qCtx, cancel := interruptContext(ctx, sess.interrupts)
+	defer cancel()
+	line, ok, err := sess.input.ReadAnswer(qCtx, prompt)
+	if errors.Is(err, errConsentNotShown) {
+		sess.consentNotShown = err
+		return "", false, true
+	}
+	if err != nil || !ok {
+		if errors.Is(err, errInterrupted) || errors.Is(err, context.Canceled) || !ok {
+			_, _ = fmt.Fprintln(out)
+		}
+		return "", false, false
+	}
+	return strings.TrimSpace(line), true, false
+}
+
+func confirmYes(answer string) bool {
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// handleRewind implements /rewind (#944): browse completed checkpoints
+// read-only, acquire the exclusive checkpoint lease only on explicit
+// confirmation, resume any interrupted undo first, revalidate the selected
+// checkpoint IDs and ordering against the leased store, and restore them.
+func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields []string) {
+	if sess.journal == nil && sess.profile != golemruntime.ProfileTrusted {
+		_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
+		return
+	}
+	if len(fields) != 1 {
+		_, _ = fmt.Fprintln(out, "usage: /rewind")
+		return
+	}
+	if sess.journal == nil && sess.root == "" {
+		_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
+		return
+	}
+	if sess.journal == nil && !sess.stdinTerminal {
+		_, _ = fmt.Fprintln(out, "/rewind requires an interactive terminal; for scripted input, start with -allow-write")
+		return
+	}
+	if sess.input == nil {
+		_, _ = fmt.Fprintln(out, "/rewind requires an interactive terminal")
+		return
+	}
+
+	var browse rewindBrowseResult
+	if sess.journal != nil && sess.journal.acquired() {
+		var err error
+		browse, err = browseRewindFromStore(ctx, sess.journal.store, sess.journal.verifier)
+		if err != nil {
+			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be listed"))
+			return
+		}
+	} else {
+		var (
+			status checkpointSnapshotStatus
+			err    error
+		)
+		browse, status, err = browseRewindReadOnly(ctx, sess.env(), sess.root)
+		switch status {
+		case checkpointSnapshotMissing:
+			_, _ = fmt.Fprintln(out, "no checkpoints")
+			return
+		case checkpointSnapshotOK:
+			if err != nil {
+				_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+				return
+			}
+		default:
+			_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+			return
+		}
+	}
+
+	if browse.openCount > 0 {
+		_, _ = fmt.Fprintln(out, "an unrecovered checkpoint exists from an interrupted turn")
+		answer, answered, aborted := readRewindAnswer(ctx, sess, out, "Recover interrupted turn now? [y/N] ")
+		if aborted {
+			return
+		}
+		if !answered || !confirmYes(answer) {
+			_, _ = fmt.Fprintln(out, "rewind canceled")
+			return
+		}
+		if sess.journal == nil || !sess.journal.acquired() {
+			if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+				return
+			}
+		} else {
+			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+			err := sess.journal.recoverStartup(ctx, receipt)
+			// Recount on failure too: a seal can land and still report one.
+			sess.refreshCheckpoints(ctx)
+			if err != nil {
+				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("checkpoint recovery could not finish"))
+				return
+			}
+		}
+		_, _ = fmt.Fprintln(out, "recovery finished; run /rewind again to select a checkpoint")
+		return
+	}
+
+	if len(browse.undoingIDs) > 0 {
+		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /rewind must resume it first\n", len(browse.undoingIDs))
+		answer, answered, aborted := readRewindAnswer(ctx, sess, out, "Resume interrupted undo now? [y/N] ")
+		if aborted {
+			return
+		}
+		if !answered || !confirmYes(answer) {
+			_, _ = fmt.Fprintln(out, "rewind canceled")
+			return
+		}
+		if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+			return
+		}
+		sess.journal.rewindGroups(ctx, out, browse.undoingIDs, true)
+		sess.refreshCheckpoints(ctx)
+		return
+	}
+
+	if browse.unverifiable {
+		_, _ = fmt.Fprintln(out, "receipt history unverifiable; cannot rewind")
+		return
+	}
+	if len(browse.completed) == 0 {
+		_, _ = fmt.Fprintln(out, "no checkpoints")
+		return
+	}
+
+	for i, c := range browse.completed {
+		fileCount := len(c.files)
+		if fileCount == 0 {
+			fileCount = c.fileRows
+		}
+		_, _ = fmt.Fprintf(out, "%3d  #%d  %s  %s  %s  %s %s\n",
+			i+1, c.id, c.createdAt.Local().Format("2006-01-02 15:04:05"),
+			plural(fileCount, "file", "files"), formatCheckpointBytes(c.bytes), c.goal, c.label)
+		if len(c.files) > 0 {
+			_, _ = fmt.Fprintf(out, "     files: %s\n", formatRewindPaths(c.files))
+		}
+	}
+
+	pickPrompt := fmt.Sprintf("Rewind to before which checkpoint? [1-%d, or Enter to cancel] ", len(browse.completed))
+	pickAnswer, answered, aborted := readRewindAnswer(ctx, sess, out, pickPrompt)
+	if aborted {
+		return
+	}
+	if !answered || pickAnswer == "" || strings.EqualFold(pickAnswer, "q") || strings.EqualFold(pickAnswer, "quit") {
+		_, _ = fmt.Fprintln(out, "rewind canceled")
+		return
+	}
+	pick, err := strconv.Atoi(pickAnswer)
+	if err != nil || pick < 1 || pick > len(browse.completed) {
+		_, _ = fmt.Fprintln(out, "invalid selection; rewind canceled")
+		return
+	}
+
+	chosen := browse.completed[:pick]
+	distinctFiles := make(map[string]struct{})
+	for _, c := range chosen {
+		for _, p := range c.files {
+			distinctFiles[p] = struct{}{}
+		}
+	}
+	confirmPrompt := fmt.Sprintf("Revert %s (%s, back through checkpoint #%d)? [y/N] ",
+		plural(pick, "checkpoint", "checkpoints"),
+		plural(len(distinctFiles), "file", "files"),
+		chosen[pick-1].id)
+	confirmAnswer, answered, aborted := readRewindAnswer(ctx, sess, out, confirmPrompt)
+	if aborted {
+		return
+	}
+	if !answered || !confirmYes(confirmAnswer) {
+		_, _ = fmt.Fprintln(out, "rewind canceled")
+		return
+	}
+
+	if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+		return
+	}
+	wantIDs := make([]int64, pick)
+	for i, c := range chosen {
+		wantIDs[i] = c.id
+	}
+	sess.journal.rewindGroups(ctx, out, wantIDs, false)
+	sess.refreshCheckpoints(ctx)
 }
 
 // handleJobs implements /jobs (#346): pull-based visibility over the session's
@@ -1377,7 +2029,7 @@ func disabledHint(sess *replSession, what, command, flag string) string {
 	if sess.profile == golemruntime.ProfileTrusted {
 		return fmt.Sprintf("%s disabled; run %s or start with %s", what, command, flag)
 	}
-	return fmt.Sprintf("%s disabled in profile %s: restart with -profile trusted %s", what, sess.profile, flag)
+	return fmt.Sprintf("%s disabled in profile %s: restart with -runtime-profile trusted %s", what, sess.profile, flag)
 }
 
 // autoEditState reports the write-class grant as a toggle state. The "a"
@@ -1393,12 +2045,34 @@ func autoEditState(sess *replSession) string {
 // autoEditLine renders autoEditState for output. Under -strict-approval an
 // "on" grant that the conversation's exposure suspends says so (#584): the
 // toggle must never lie.
+//
+// The toggle covers the session grant only. While mode edit or auto approves
+// edits without one, an "off" line says so and names the way to stop it.
 func autoEditLine(sess *replSession, suspended bool) string {
 	state := autoEditState(sess)
-	if state == "on" && suspended {
-		state += " (suspended: this conversation is exposed)"
+	var notes []string
+	if state == "off" {
+		if note := modeApprovalNote(sess); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if suspended && (state == "on" || len(notes) > 0) {
+		notes = append(notes, "suspended: this conversation is exposed")
+	}
+	if len(notes) > 0 {
+		state += " (" + strings.Join(notes, "; ") + ")"
 	}
 	return "auto-edits: " + state
+}
+
+// modeApprovalNote says that the Permission Mode is approving calls without a
+// session grant, or "" when it is not. /auto-edits and /grants clear end only
+// grants, so both print it: neither may read as "you will be asked again".
+func modeApprovalNote(sess *replSession) string {
+	if m := sess.effectiveMode(); m.isMutating() {
+		return "mode " + string(m) + " still auto-approves; /mode ask stops it"
+	}
+	return ""
 }
 
 // strictExposure is the -strict-approval view of the active conversation
@@ -1419,13 +2093,13 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 	case err != nil:
 		return "exposure: unknown (could not read the record)", true
 	case !exp.Exposed():
-		return "exposure: clean (files and command output are not tracked)", false
+		if sess.interceptorsOn {
+			return "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)", false
+		}
+		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false
 	}
-	foreign, label := exposureSource(exp)
-	line = "exposure: unknown"
-	if foreign {
-		line = "exposure: foreign"
-	}
+	kind, label := exposureSource(exp)
+	line = "exposure: " + kind
 	if label != "" {
 		line += " (" + label + ")"
 	}
@@ -1440,6 +2114,12 @@ const golemHelp = `commands:
   /tools         list registered tools and their effect class
   /model [set <role|name>]
                  show the selected model chain, ceiling, thinking, and last routed model; set switches the model for the rest of this process
+  /mode [plan|ask|edit|auto]
+                 show or switch the session Permission Mode (plan=read-only, ask=prompt per action, edit=auto-approve workspace edits, auto=auto-approve edits and commands)
+  /use [<profile-id> | --default <profile-id>]
+                 list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
+  /escalate [profile-id] [prompt...]
+                 run one tool-capable turn against an escalation Model Profile (or golem.escalation_profile) with a bounded handoff and return to the primary profile
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants
@@ -1453,7 +2133,8 @@ const golemHelp = `commands:
   /resume <id>   switch to a saved session
   /edit [seed]   compose a goal in $VISUAL/$EDITOR (quoting unsupported)
   /undo [n]      revert the last n completed turns' writes (when writes are enabled)
-  /checkpoints   list turn checkpoints, newest first (when writes are enabled)
+  /rewind        interactively pick a checkpoint to revert to (Trusted profile)
+  /checkpoints   list turn checkpoints, newest first (read-only)
                  receipts verified: authentic receipts, not live files; unconfirmed: missing applied evidence;
                  unsigned: undo unavailable; invalid receipts: invalid evidence or metadata
   /jobs [stop <handle>]
@@ -1462,8 +2143,10 @@ const golemHelp = `commands:
                  show or set session auto-approval for write/edit tools
   /trust [sha256:<digest>]
                  inspect project documents or approve their exact snapshot
-  /grants [clear]
-                 count active session approval grants, or revoke them all
+  /destinations [revoke <id> | clear]
+                 list, revoke, or clear remembered remote model destinations
+  /grants [revoke <id> | clear]
+                 list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
@@ -1479,10 +2162,12 @@ const golemHelp = `commands:
                  list agent-memory records, forget one, or promote one (with -agent-memory)
   /exit, /quit   leave golem
 any other line is sent to the agent as a goal.
-approval prompts offering "a" grant for the rest of this session; the
-prompt names the scope: a=always this command covers one exact command
-(not the contents of scripts it runs), a=all edits this session enables
-auto-approval for every write/edit (same as /auto-edits on).
+inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
+approval prompts offering "a" or "s" grant for the rest of this session;
+the prompt names the scope: s/a=exact command (not the contents of scripts
+it runs), p=bounded session prefix (interactive TTY run_command only, e.g.
+workspace-local go test), and a=all edits this session enables auto-approval
+for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {

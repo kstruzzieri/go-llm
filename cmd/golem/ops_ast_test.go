@@ -107,13 +107,13 @@ var opsPermittedRefs = map[string]int{
 // that also reach backends or execute mutations, plus golem's own main helpers.
 // Every entry must be in use.
 var opsClosedNames = map[string][]string{
-	goLLM + "provider": {"Capability", "CapEmbed", "CapGenerate", "CapInsert",
+	goLLM + "provider": {"Capability",
 		"Destination", "DestinationEdge", "DestinationGate", "DestinationPolicy",
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
-	goLLM + "agent": {"ModelCallCapabilities", "SanitizePreview"},
+	goLLM + "agent": {"SanitizePreview", "UseCaseRequirements"},
 	"main": {"cappedField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
-		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
+		"sanitizeApprovalPreview", "termOps", "warnLiteralAPIKeys", "withErrno", "withLead"},
 }
 
 // scopedClosedNames closes security-sensitive packages per scope. Every entry
@@ -123,7 +123,7 @@ var scopedClosedNames = map[astScope]map[string][]string{
 		"os":      {"File", "Getenv", "Interrupt", "Signal"},
 		"syscall": {"Getpgrp", "Getsid", "SIGCONT", "SIGSTOP", "SIGTERM", "SIGTSTP", "SYS_GETSID"},
 		goLLM + "config": {
-			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "DefaultDocument",
+			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "Config", "DefaultDocument",
 			"Diagnostic", "DiagnosticOf", "Document", "ErrConfigNotFound", "InvalidUTF8Error", "LoadDocument",
 			"Origin", "OriginProgrammatic",
 		},
@@ -163,7 +163,8 @@ var scopedClosedNames = map[astScope]map[string][]string{
 	scopeConfigproj: {
 		goLLM + "config": {"Config", "DiagnosticOf", "Document", "DocumentOptions"},
 		goLLM + "configview": {
-			"Build", "BuildInput", "Diagnostic", "DocSnapshot", "Inventory", "ModelSummary",
+			"Build", "BuildInput", "Diagnostic", "DocSnapshot", "Inventory",
+			"KeySourceCredentialStore", "KeySourceEnvRef", "KeySourceLiteral", "ModelSummary",
 			"ProviderSummary", "RoleBinding", "Snapshot",
 		},
 		goLLM + "recipe": {"MaxBytes", "Parse", "Recipe", "ValidateTemplates"},
@@ -268,7 +269,7 @@ var opsForbiddenIdent = []string{
 	"SetRoleModel", "AddRoleModel", "ForkRoleModel", "RemoveRole",
 	"BindUseCase", "UnbindUseCase", "SetRoleOverrides",
 	// profiles writers
-	"SaveAs", "Export",
+	"SaveAs", "Export", "SetActive", "ClearActive",
 	// signing creation / signing / HMAC
 	"LoadOrCreateEd25519", "LoadOrCreateHMAC", "SignMutationReceipt",
 	"GenerateEd25519", "NewEd25519Signer", "LoadHMAC", "NewHMAC",

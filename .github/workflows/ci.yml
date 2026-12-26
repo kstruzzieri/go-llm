@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [develop, main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Cancel stale PR runs on new pushes; let push builds on develop/main complete
@@ -14,8 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: Lint & Test
+  preflight:
+    name: Lint & Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -27,6 +28,7 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -40,7 +42,7 @@ jobs:
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -49,10 +51,19 @@ jobs:
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - name: CI script self-test
+        # It drives ci-local's worker pool and signal handling; a regression
+        # there shows up as a hang, so the step is bounded.
+        timeout-minutes: 5
         run: ./scripts/test-ci-local
 
       - name: Changelog script self-test
@@ -108,7 +119,7 @@ jobs:
         if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: v2.13.2
+          version: v2.16.0
 
       - name: Format all Go files
         if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
@@ -118,7 +129,7 @@ jobs:
       # runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the
       # required check by bypassing the local hook. It is also the only CI run
       # that enforces the aggregate's 500 ms budget (-hardening-budget); the
-      # Test step's race pass runs the same contracts without it. Its
+      # race shards run the same contracts without it. Its
       # containment inventory check (profile linux-host) binds its evidence to
       # the tested tree and commit (#452).
       - name: Security contracts
@@ -138,23 +149,17 @@ jobs:
           path: ${{ runner.temp }}/containment-linux-host.json
           if-no-files-found: error
 
-      # Two recall end-to-end cases only run without race instrumentation.
-      # Exercise the report and its shared capture path in that build as well.
+      # The two-split fixture rebuild and two recall end-to-end cases only
+      # run without race instrumentation. Exercise the shared capture path too.
       - name: Benchmark report and capture tests (non-race)
         if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
         run: |
-          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallDecision|DecideRecall' -count=1
+          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallFixtureRegeneration|RecallDecision|DecideRecall' -count=1
           go test ./cmd/llm-bench -run 'Injection|ReplayAttempt|CalibrateCapture' -count=1
 
       - name: Test (non-race, docs tier)
         if: steps.scope.outputs.tier == 'docs'
         run: go test -count=1 -timeout 30m ./...
-
-      - name: Test
-        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
-        run: |
-          go version
-          go test -race -timeout 30m ./...
 
       # vet type-checks every package with its test files, so a test naming a
       # symbol declared only in a build-tagged file fails here. windows checks
@@ -167,24 +172,12 @@ jobs:
       # the runner's arm64 with cgo on and runs only go test's vet subset, and
       # release does not vet. Build output is discarded, so -buildvcs=false
       # skips VCS stamping (it fails when git refuses a checkout owned by
-      # another uid). scripts/ci-local --mode full runs the same builds and
-      # vets.
+      # another uid). Delegated to scripts/ci-local --mode compile-smoke so CI
+      # and local --mode full share one cross-platform matrix and bounded
+      # worker runner.
       - name: Cross-platform compile smoke
         if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
-        env:
-          GOARCH: amd64
-          CGO_ENABLED: "0"
-        run: |
-          GOOS=windows go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=windows go vet ./...
-          GOOS=windows GOARCH=arm64 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=freebsd go vet ./...
-          GOOS=linux GOARCH=amd64 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=linux GOARCH=arm64 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=darwin GOARCH=amd64 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=darwin GOARCH=amd64 go vet ./...
-          GOOS=darwin GOARCH=arm64 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-          GOOS=darwin GOARCH=arm64 go vet ./...
+        run: ./scripts/ci-local --mode compile-smoke
 
       # Validate .goreleaser.yaml on every PR so a schema error surfaces here,
       # not at tag-push time when it would fail the actual release.
@@ -197,16 +190,15 @@ jobs:
           version: 2.17.0
           args: check
 
-  # Oldest Go this module accepts: the go.mod `go` directive's minor, pinned by
-  # scripts/test-ci-local so raising the floor cannot leave this lane behind.
-  # A separate job preserves the required "Lint & Test" status and runs only
-  # tests; the versionless name lets branch protection require it across bumps.
-  compatibility:
-    name: Test (oldest supported Go)
+  # Parallel -race shards run alongside Lint & Checks so the full race suite
+  # completes in max(shard) time instead of serially. The three shards partition
+  # `go list ./...` completely (cmd/golem, cmd/llm-bench, and all remaining
+  # packages), and the required `Lint & Test` gate job below requires all four
+  # upstream jobs to succeed. Draft PRs targeting develop skip these heavy race
+  # shards; marking a PR ready for review fires ready_for_review and runs them.
+  race-golem:
+    name: Race tests (cmd/golem)
     runs-on: ubuntu-latest
-    env:
-      # Use setup-go's compiler even though go.mod suggests a newer toolchain.
-      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -217,6 +209,7 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -230,7 +223,7 @@ jobs:
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -239,19 +232,181 @@ jobs:
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
         with:
-          go-version: '1.27.x'
+          go-version-file: go.mod
 
-      - name: Test
-        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
+      - name: Test (race, cmd/golem)
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
         run: |
           go version
-          go test -race -timeout 30m ./...
+          go test -race -timeout 30m ./cmd/golem
+
+  race-bench:
+    name: Race tests (cmd/llm-bench)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = main ]; then
+            tier=full
+          else
+            rc=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
+            case "$rc" in
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs portable full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
+              1) tier=full ;;
+              *) echo "::error::git diff failed with status $rc"; exit 1 ;;
+            esac
+          fi
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
+          printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Test (race, cmd/llm-bench)
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
+        run: |
+          go version
+          go test -race -timeout 30m ./cmd/llm-bench
+
+  race-other:
+    name: Race tests (other packages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = main ]; then
+            tier=full
+          else
+            rc=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
+            case "$rc" in
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs portable full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
+              1) tier=full ;;
+              *) echo "::error::git diff failed with status $rc"; exit 1 ;;
+            esac
+          fi
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
+          printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Test (race, other packages)
+        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs' && steps.scope.outputs.draft != 'true'
+        shell: bash
+        run: |
+          go version
+          # Its own statement, so bash -e fails the step if go list fails: a
+          # failure inside the process substitution would go unseen.
+          all="$(go list ./...)"
+          mapfile -t pkgs < <(grep -vxE '^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$' <<<"$all")
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "::error::no packages matched race-other shard"
+            exit 1
+          fi
+          go test -race -timeout 30m "${pkgs[@]}"
+
+  # Required status check aggregator: preserves the branch-protection context
+  # `Lint & Test` and fails explicitly unless preflight and all three race
+  # shards succeed. A draft run skipped the race shards, so it reports under
+  # another name: GitHub creates this job's check only once its needs finish,
+  # and marking a PR ready adds no commit, so a draft's green `Lint & Test`
+  # could keep satisfying branch protection while the real race run is going.
+  ci:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && github.base_ref != 'main' && 'Lint & Test (draft, race tests skipped)' || 'Lint & Test' }}
+    runs-on: ubuntu-latest
+    needs: [preflight, race-golem, race-bench, race-other]
+    if: always()
+    steps:
+      - name: Require all Lint & Test jobs to succeed
+        shell: bash
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          RACE_GOLEM_RESULT: ${{ needs.race-golem.result }}
+          RACE_BENCH_RESULT: ${{ needs.race-bench.result }}
+          RACE_OTHER_RESULT: ${{ needs.race-other.result }}
+        run: |
+          bad=0
+          for pair in \
+            "preflight:$PREFLIGHT_RESULT" \
+            "race-golem:$RACE_GOLEM_RESULT" \
+            "race-bench:$RACE_BENCH_RESULT" \
+            "race-other:$RACE_OTHER_RESULT"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            if [ "$result" != success ]; then
+              echo "::error::required job $name ended with status $result"
+              bad=1
+            fi
+          done
+          exit "$bad"
 
   # Real bwrap confinement (#441) on a full VM: Docker-based local CI cannot
   # create user namespaces, so this pinned runner is the behavioral gate.
@@ -270,6 +425,7 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -283,7 +439,7 @@ jobs:
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -292,8 +448,14 @@ jobs:
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         if: steps.scope.outputs.tier != 'skip'
@@ -422,6 +584,7 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -435,7 +598,7 @@ jobs:
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -444,8 +607,14 @@ jobs:
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         if: steps.scope.outputs.tier != 'skip'
@@ -520,6 +689,7 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -533,7 +703,7 @@ jobs:
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -542,8 +712,14 @@ jobs:
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         if: steps.scope.outputs.tier != 'skip'

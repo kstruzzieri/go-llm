@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -204,12 +203,11 @@ func TestEnableRetrieve_ProgressiveRenderingIsOptIn(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			tool, ok := got.reader.tool.(*agenttools.Retrieve)
-			if !ok {
-				t.Fatalf("retrieve tool = %T, want *tools.Retrieve", got.reader.tool)
+			if got.reader.tool == nil {
+				t.Fatal("retrieve tool is nil")
 			}
-			if tool.Progressive != enabled {
-				t.Fatalf("Progressive = %v, want %v", tool.Progressive, enabled)
+			if got.reader.tool.Progressive != enabled {
+				t.Fatalf("Progressive = %v, want %v", got.reader.tool.Progressive, enabled)
 			}
 			assertMixedAssembly(t, enabled)
 		})

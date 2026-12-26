@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -43,6 +45,7 @@ const (
 	maxContextValueBytes       = 64 * 1024
 	maxContextBytes            = 256 * 1024
 	maxCorrelationIDBytes      = 256
+	maxForeignExposureBytes    = conversation.MaxExposureFirstBytes
 )
 
 // SessionStore loads and saves complete stateful-thread snapshots. Load must
@@ -229,12 +232,27 @@ type Options struct {
 	// also validates that copy and refuses a host that cannot run it. Off by
 	// default.
 	StrictApproval bool
+	// CredentialStore, when non-nil, resolves empty provider api_key fields
+	// from an OS credential store (or test fake) using the Firn v1
+	// endpoint-bound scheme after URL overrides (#690). OriginWorkingDir
+	// configs never consult CredentialStore. nil disables store lookups.
+	CredentialStore config.CredentialStore
 }
 
 // ContextItem is trusted context supplied with one turn.
 type ContextItem struct {
 	Description string `json:"description"`
 	Value       string `json:"value"`
+}
+
+// HistoryProjection supplies a turn-specific view of prior conversation state
+// for one Runtime.Run call without altering the stored thread's persisted
+// messages or durable summary (#943). A successful turn is still appended to the
+// thread, but its save never compresses the thread: the turn may run under
+// another model's budget. The next turn without a projection compresses it.
+type HistoryProjection struct {
+	Summary string
+	History []provider.ChatMessage
 }
 
 // Turn is one request to the runtime.
@@ -262,6 +280,43 @@ type Turn struct {
 	// holds them after any rotation; a host that recomposes System should
 	// carry those forward.
 	SystemKeys []string
+	// SoftLandOnStepCap enables one bounded tool-free wrap-up synthesis call if
+	// the turn reaches MaxSteps without emitting a final answer (#947). Off by
+	// default so existing embedded callers keep exact step-cap behavior.
+	SoftLandOnStepCap bool
+	// OnStepCap, when non-nil, is invoked when the turn reaches its step cap
+	// without emitting a final answer (#947). It can extend the turn (+N
+	// steps), request a tool-free wrap-up summary, or stop immediately.
+	OnStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
+	// OnBeforeNextCall, when non-nil, is invoked after tool execution finishes
+	// and before the next model call is issued (#946). Returning
+	// agent.BeforeNextCallStop ends the turn cleanly with StopReason
+	// agent.UsageLimitReached.
+	OnBeforeNextCall func(context.Context, agent.BeforeNextCallEvent) (agent.BeforeNextCallDecision, error)
+	// ReadOnly narrows this turn's toolset to read-only inspection tools
+	// without mutating Runtime state (#945). Approver and post-write verifier
+	// are cleared for this turn only.
+	ReadOnly bool
+	// MaxSteps optionally overrides the turn's step ceiling (#945). Negative
+	// values fail with ErrInvalidRequest. When Runtime Options.MaxSteps > 0,
+	// this value is capped to Options.MaxSteps so a turn cannot exceed the
+	// runtime's configured ceiling.
+	MaxSteps int
+	// ForeignExposure, when non-empty, marks that this turn introduces
+	// untrusted external content labelled by this value (for example
+	// "mention:pr" or "escalate"), activating exposure tracking and
+	// strict-approval protections for this turn and the persisted thread (#945, #943).
+	ForeignExposure string
+	// HistoryProjection, when non-nil, overrides the History and HistorySummary
+	// projected into this turn's agent.Request without altering the stored
+	// thread's persisted messages or durable summary (#943). Exposure tracking
+	// still loads and preserves PriorExposure from the thread.
+	HistoryProjection *HistoryProjection
+	// RetainForeignExposure, when true alongside a non-empty ForeignExposure,
+	// persists the merged exposure record onto the thread even if the turn
+	// fails, is canceled, or produces an empty answer (without appending the
+	// failed turn's messages) (#943).
+	RetainForeignExposure bool
 }
 
 // CompactionReport estimates the persisted history a later turn replays (user
@@ -433,7 +488,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	summarizer := opts.Summarizer
 	if orchestrator == nil {
 		var defaultSummarizer conversation.Summarizer
-		orchestrator, bundle, defaultSummarizer, err = bootstrapOrchestrator(ctx, opts.ConfigPath, opts.DestinationPolicy, opts.Progressive, !opts.DisableCompression && summarizer == nil, opts.OnWarning)
+		orchestrator, bundle, defaultSummarizer, err = bootstrapOrchestrator(ctx, opts.ConfigPath, opts.DestinationPolicy, opts.Progressive, !opts.DisableCompression && summarizer == nil, opts.CredentialStore, opts.OnWarning)
 		if err != nil {
 			return nil, err
 		}
@@ -631,54 +686,103 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 	if err != nil {
 		return agent.Result{}, finish("run.failed", r.runFailedPayload(err, nil), err)
 	}
+	turnTools := snap.tools
+	turnApprover := turn.Approver
+	turnVerifier := verifier
+	if turn.ReadOnly {
+		turnTools = readOnlyTurnTools(r.fileTools, snap.tools)
+		turnApprover = nil
+		turnVerifier = nil
+	}
+	turnMaxSteps := r.maxSteps
+	if turn.MaxSteps > 0 {
+		if r.maxSteps > 0 && turn.MaxSteps > r.maxSteps {
+			turnMaxSteps = r.maxSteps
+		} else {
+			turnMaxSteps = turn.MaxSteps
+		}
+	}
 	request := agent.Request{
 		Goal:     goal,
-		System:   turnSystem(snap.system, turn.Instructions),
-		Tools:    snap.tools,
-		MaxSteps: r.maxSteps,
+		System:   turn.SystemPrompt(snap.system),
+		Tools:    turnTools,
+		MaxSteps: turnMaxSteps,
 		Budget:   snap.budget,
-		Approver: turn.Approver,
+		Approver: turnApprover,
 		Options:  snap.modelOptions.Clone(),
 		// The thread id is the conversation's stable identity, so every turn
 		// of one thread reaches the provider under one session id (#533).
 		// A stateless turn sends its Turn.SessionID instead, if any (#911).
-		SessionID:  turnSessionID(turn),
-		Advisory:   turn.Advisory,
-		SystemKeys: turn.SystemKeys,
+		SessionID:       turnSessionID(turn),
+		Advisory:        turn.Advisory,
+		SystemKeys:      turn.SystemKeys,
+		ForeignExposure: turn.ForeignExposure,
 		// Strictness is inherited from an enclosing run through ctx, so the
 		// exempt names are set even when this runtime is not strict (#584).
 		StrictApproval: r.strictApproval,
-		StrictExempt:   strictExemptNames(snap.tools),
+		StrictExempt:   strictExemptNames(turnTools),
 		// #767: AgentFlow and dispatch children build their own requests and stay off.
 		RecoverThinkingOnlyAnswer: true,
+		// #947: opt-in per turn so embedded callers keep exact step-cap behavior
+		// while the CLI enables soft landing and interactive continuation.
+		SoftLandOnStepCap: turn.SoftLandOnStepCap,
+		OnStepCap:         turn.OnStepCap,
+		// #946: soft usage/cost guardrail hook after tools, before next model call.
+		OnBeforeNextCall: turn.OnBeforeNextCall,
 	}
 	if thread != nil {
 		request.History = thread.history()
 		request.HistorySummary = thread.summary()
 		request.PriorExposure = thread.priorExposure()
+		thread.projected = turn.HistoryProjection != nil
 	}
-	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, verifier)
+	if turn.HistoryProjection != nil {
+		request.History = slices.Clone(turn.HistoryProjection.History)
+		request.HistorySummary = turn.HistoryProjection.Summary
+	}
+	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, turnVerifier)
 	if !r.retainReasoning {
 		scrubReasoning(&result)
 	}
+	retainExposure := func() error {
+		if thread == nil || !turn.RetainForeignExposure || turn.ForeignExposure == "" {
+			return nil
+		}
+		if expErr := r.saveThreadExposure(ctx, thread, turn.ForeignExposure, result.Exposure); expErr != nil {
+			return fmt.Errorf("%w: %w", ErrSessionPersistence, expErr)
+		}
+		return nil
+	}
 	if sinkErr != nil {
-		return result, errors.Join(err, sinkErr)
+		return result, errors.Join(err, sinkErr, retainExposure())
 	}
 	if err == nil {
 		err = runCtx.Err()
 	}
 	if err != nil {
+		if expErr := retainExposure(); expErr != nil {
+			err = errors.Join(err, expErr)
+		}
 		eventType, payload := r.terminalFailure(err, result.ModelError)
 		return result, finish(eventType, payload, err)
 	}
 	if thread != nil && result.Answer != "" {
 		if err := r.saveThread(runCtx, active, snap.budget, thread, turn.Message, result); err != nil {
 			err = fmt.Errorf("%w: %w", ErrSessionPersistence, err)
+			if expErr := retainExposure(); expErr != nil {
+				err = errors.Join(err, expErr)
+			}
 			eventType, payload := r.terminalFailure(err, nil)
 			return result, finish(eventType, payload, err)
 		}
-	} else if err := runCtx.Err(); err != nil {
-		return result, finish("run.canceled", struct{}{}, err)
+	} else {
+		if expErr := retainExposure(); expErr != nil {
+			eventType, payload := r.terminalFailure(expErr, nil)
+			return result, finish(eventType, payload, expErr)
+		}
+		if err := runCtx.Err(); err != nil {
+			return result, finish("run.canceled", struct{}{}, err)
+		}
 	}
 	model := ""
 	for i := len(result.Steps) - 1; i >= 0; i-- {
@@ -700,10 +804,13 @@ func isCancellation(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// failurePayload is the run.failed event body.
+// failurePayload is the run.failed event body. Provider is populated only for
+// provider_auth failures, from the configured provider name on
+// provider.CredentialsRejectedError (never from server-supplied response text).
 type failurePayload struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // runFailedPayload centralizes every run.failed construction: classify the
@@ -719,11 +826,20 @@ func (r *Runtime) runFailedPayload(err, modelErr error) failurePayload {
 	if errors.Is(err, ErrRunConflict) {
 		code = "run_conflict"
 	}
+	var providerName string
+	if code == "provider_auth" {
+		var authErr *provider.CredentialsRejectedError
+		if errors.As(modelErr, &authErr) && authErr != nil {
+			// Bound both display fields before JSON escaping. The typed
+			// error keeps the full identity for the host.
+			providerName = truncateDisplay(authErr.Provider)
+		}
+	}
 	message := err.Error()
 	if r.failureMessage != nil {
 		message = r.failureMessage(code, err)
 	}
-	return failurePayload{Code: code, Message: truncateErrorMessage(message)}
+	return failurePayload{Code: code, Message: truncateErrorMessage(message), Provider: providerName}
 }
 
 // terminalFailure picks the terminal event for err. The payload is built only
@@ -773,12 +889,22 @@ func failureCode(err, modelErr error) string {
 	// describes the host's own sink, not the policy.
 	case errors.Is(err, agent.ErrAdvisoryBlocked):
 		return "policy_blocked"
+	// A provider rejecting this run's model credentials (HTTP 401/403) carries
+	// a typed CredentialsRejectedError naming the configured provider (#709).
+	case providerAuth(modelErr):
+		return "provider_auth"
 	// Last, so only a failure that was "internal" changes (#740).
 	case providerRejected(modelErr):
 		return "provider_rejected"
 	default:
 		return "internal"
 	}
+}
+
+// providerAuth reports whether this run's model call ended with a
+// CredentialsRejectedError (HTTP 401 or 403 from a configured provider).
+func providerAuth(modelErr error) bool {
+	return errors.Is(modelErr, provider.ErrCredentialsRejected)
 }
 
 // providerRejected classifies the error recorded by the orchestrator for this
@@ -818,11 +944,14 @@ func turnSessionID(turn Turn) string {
 	return turn.SessionID
 }
 
-func turnSystem(base, instructions string) string {
-	if instructions == "" {
+// SystemPrompt combines the host's base prompt with this turn's instructions
+// as Run does, before the agent adds its trust contract. A host recording a
+// trace can supply a base prompt with its private canary removed.
+func (t Turn) SystemPrompt(base string) string {
+	if t.Instructions == "" {
 		return base
 	}
-	return base + instructionsDelimiter + instructions
+	return base + instructionsDelimiter + t.Instructions
 }
 
 func turnGoal(turn Turn) (string, error) {
@@ -882,6 +1011,36 @@ func (r *Runtime) validateTurn(turn Turn) error {
 	}
 	if len(turn.Message) > r.maxMessageBytes {
 		return fmt.Errorf("%w: message exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+	}
+	if turn.MaxSteps < 0 {
+		return fmt.Errorf("%w: max steps must be non-negative", ErrInvalidRequest)
+	}
+	if len(turn.ForeignExposure) > maxForeignExposureBytes {
+		return fmt.Errorf("%w: foreign exposure exceeds %d bytes", ErrInvalidRequest, maxForeignExposureBytes)
+	}
+	if i := indexControlByte(turn.ForeignExposure); i >= 0 {
+		return fmt.Errorf("%w: foreign exposure contains a control character at byte %d", ErrInvalidRequest, i)
+	}
+	if turn.RetainForeignExposure && turn.ForeignExposure == "" {
+		return fmt.Errorf("%w: retain foreign exposure requires foreign exposure label", ErrInvalidRequest)
+	}
+	if turn.HistoryProjection != nil {
+		totalBytes := len(turn.HistoryProjection.Summary)
+		if totalBytes > r.maxMessageBytes {
+			return fmt.Errorf("%w: history projection exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+		}
+		for i, msg := range turn.HistoryProjection.History {
+			if msg.Role != "user" && msg.Role != "assistant" {
+				return fmt.Errorf("%w: history projection message %d has unsupported role %q", ErrInvalidRequest, i, msg.Role)
+			}
+			if msg.Content == "" {
+				return fmt.Errorf("%w: history projection message %d has empty content", ErrInvalidRequest, i)
+			}
+			totalBytes += len(msg.Content)
+			if totalBytes > r.maxMessageBytes {
+				return fmt.Errorf("%w: history projection exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+			}
+		}
 	}
 	if turn.Advisory != nil {
 		if err := agent.ValidateAdvisory(turn.Advisory); err != nil {
@@ -1267,15 +1426,17 @@ func (o *eventObserver) OnToken(ctx context.Context, event agent.TokenEvent) err
 func (o *eventObserver) OnToolResult(ctx context.Context, event agent.ToolResultEvent) error {
 	if event.Invoked {
 		if err := o.emit("tool.finished", struct {
-			ToolCallID string `json:"toolCallId"`
-			Name       string `json:"name"`
-			Preview    string `json:"preview"`
-			IsError    bool   `json:"isError"`
+			ToolCallID   string `json:"toolCallId"`
+			Name         string `json:"name"`
+			Preview      string `json:"preview"`
+			IsError      bool   `json:"isError"`
+			ApprovalMode string `json:"approvalMode,omitempty"`
 		}{
-			ToolCallID: event.Call.ID,
-			Name:       event.Call.Function.Name,
-			Preview:    truncatePreview(event.Result.Preview),
-			IsError:    event.Result.IsError,
+			ToolCallID:   event.Call.ID,
+			Name:         event.Call.Function.Name,
+			Preview:      truncatePreview(event.Result.Preview),
+			IsError:      event.Result.IsError,
+			ApprovalMode: event.ApprovalMode,
 		}); err != nil {
 			return err
 		}

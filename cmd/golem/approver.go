@@ -32,12 +32,21 @@ type replApprover struct {
 	// fresh prompt for a command, background start or verifier says the
 	// network is not confined (#584).
 	hostCommands bool
+	// mode is the turn-snapshotted Permission Mode (ADR 0003). Consulted only
+	// outside ApproveFresh and only for keyed workspace/command tools on the
+	// mode allowlist; never mints session grants and keeps ViaGrant false.
+	mode permissionMode
+	// allowPrefixGrants gates bounded command-prefix grants (ADR 0004) to
+	// interactive TTY REPL sessions only. False on piped/non-TTY input,
+	// headless runs, and AgentFlow authoring.
+	allowPrefixGrants bool
 }
 
-// Compile-time assertions: replApprover must satisfy all four approver contracts.
+// Compile-time assertions: replApprover must satisfy all five approver contracts.
 var _ agent.Approver = (*replApprover)(nil)
 var _ agent.KeyedApprover = (*replApprover)(nil)
 var _ agent.RiskApprover = (*replApprover)(nil)
+var _ agent.PrefixApprover = (*replApprover)(nil)
 var _ agent.FreshApprover = (*replApprover)(nil)
 
 func newReplApprover(src lineSource, out io.Writer, color bool) *replApprover {
@@ -78,17 +87,29 @@ func (a *replApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall,
 // demand for a human (#725): a harness target or a spelling the tool could
 // not verify. It prompts [y/N] with a notice line after the diff.
 func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, risk, harnessFileCall(call.Function.Name, key), nil)
+	return a.ask(ctx, call, preview, key, nil, risk, harnessFileCall(call.Function.Name, key), false, nil)
+}
+
+// ApproveWithPrefix is the agent.PrefixApprover entry (ADR 0004): like
+// ApproveWithRisk, plus an optional opaque PrefixGrant candidate emitted by
+// RunCommand.Plan. Prefix grants are only consulted or offered on interactive
+// TTY run_command calls with a non-empty exact key (grantable &&
+// allowPrefixGrants && prefixGrantScope == "exec-prefix" && prefixGrant != nil
+// && prefixGrant.Key != ""); non-TTY sessions, ungrantable calls, other tools,
+// and calls without a candidate stay on the exact-only or [y/N] prompt.
+func (a *replApprover) ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport) (agent.ApprovalDecision, error) {
+	return a.ask(ctx, call, preview, key, prefixGrant, risk, harnessFileCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveFresh is the agent.FreshApprover entry (#584): a strict run whose
 // conversation is exposed asks here about this one call. It prints the
 // suspension notice, and on the host runtime "network is not confined" for a
 // command, background start or verifier, then runs the one prompt body with
-// the empty key, so no grant is looked up or stored, the question is [y/N]
-// and "a" denies. keyed decides only the #725 harness notice: a file-tool
-// call that planned without a key keeps it, by the same conservative rule as
-// harnessFileCall.
+// the empty key, no prefix candidate, and fresh=true, so neither session
+// grants (exact or prefix) nor Permission Mode auto-approval are consulted or
+// stored, the question is [y/N], and "a", "s", and "p" deny. keyed decides
+// only the #725 harness notice: a file-tool call that planned without a key
+// keeps it, by the same conservative rule as harnessFileCall.
 func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall, preview string, keyed bool, risk agent.RiskReport, exposure agent.Exposure) (bool, error) {
 	notice := []string{suspendedNotice(exposure)}
 	scope := grantScope(call.Function.Name)
@@ -96,15 +117,18 @@ func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall,
 		notice = append(notice, "network is not confined")
 	}
 	harness := scope == grantScopeFiles && !keyed
-	d, err := a.ask(ctx, call, preview, "", risk, harness, notice)
+	d, err := a.ask(ctx, call, preview, "", nil, risk, harness, true, notice)
 	return d.Approved, err
 }
 
 // suspendedNotice is the line a fresh prompt opens with (#584).
 func suspendedNotice(e agent.Exposure) string {
-	foreign, label := exposureSource(e)
+	kind, label := exposureSource(e)
 	why := "this conversation's provenance is unknown"
-	if foreign {
+	switch kind {
+	case "workspace":
+		why = "workspace detector hit"
+	case "foreign":
 		why = "outside content entered this conversation"
 	}
 	if label != "" {
@@ -114,36 +138,53 @@ func suspendedNotice(e agent.Exposure) string {
 }
 
 // exposureSource reads an exposed record for the strict notice and /grants
-// (#584): whether outside content entered it, and a label naming the first
-// exposing source. The label is First, bounded, without its "tool:" prefix
+// (#584): the kind and label of the first exposing source. Classify the
+// original prefix before stripping "tool:" so a tool name cannot impersonate
+// a detector. The label is First, bounded, without its "tool:" prefix
 // and made one inert line as riskLine makes its badge, because an MCP tool
 // name comes from the server. A missing record reads as unknown "history",
 // as the agent reads it, and so does an unknown one with no First; a foreign
 // one with no First has no label.
-func exposureSource(e agent.Exposure) (foreign bool, label string) {
+func exposureSource(e agent.Exposure) (kind, label string) {
 	if !e.Recorded {
-		return false, "history"
+		return "unknown", "history"
 	}
 	label = strings.TrimPrefix(conversation.BoundExposureFirst(e.First), "tool:")
 	label = sanitizeApprovalPreview(promptfence.FlattenLine(label))
-	if label == "" && !e.Foreign {
+	if e.Foreign {
+		if strings.HasPrefix(e.First, "detector:") {
+			return "workspace", label
+		}
+		return "foreign", label
+	}
+	if label == "" {
 		label = "history"
 	}
-	return e.Foreign, label
+	return "unknown", label
 }
 
-// ask is the one prompt body behind ApproveWithRisk and ApproveFresh. notice
-// lines print after beforeWrite and before the preview; harness adds the #725
-// notice after a diff.
-func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport, harness bool, notice []string) (agent.ApprovalDecision, error) {
+// ask is the one prompt body behind ApproveWithPrefix, ApproveWithRisk, and
+// ApproveFresh. notice lines print after beforeWrite and before the preview;
+// harness adds the #725 notice after a diff.
+func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport, harness, fresh bool, notice []string) (agent.ApprovalDecision, error) {
 	scope := grantScope(call.Function.Name)
-	grantable := key != "" && a.grants != nil && scope != ""
+	grantable := !fresh && key != "" && a.grants != nil && scope != ""
+	prefixScope := prefixGrantScope(call.Function.Name)
+	prefixGrantable := grantable && a.allowPrefixGrants &&
+		prefixScope != "" && prefixGrant != nil && prefixGrant.Key != ""
+	prefixLabel := ""
+	if prefixGrantable {
+		prefixLabel = shortGrantLabel(sanitizeGrantLabel(prefixGrant.Label, defaultGrantLabel(prefixScope)))
+	}
 	// Decided before anything prints, so a failed flush knows whether a
 	// question would have followed.
-	covered := grantable && a.grants.granted(scope, key)
+	exactCovered := grantable && a.grants.granted(scope, key)
+	prefixCovered := !exactCovered && prefixGrantable && a.grants.granted(prefixScope, prefixGrant.Key)
+	covered := exactCovered || prefixCovered
+	modeCovered := !fresh && !covered && modeAutoApproves(a.mode, call.Function.Name, key)
 	if a.beforeWrite != nil {
 		if err := a.beforeWrite(); err != nil {
-			if covered {
+			if covered || modeCovered {
 				// No question: the tool does not run, the turn aborts, and
 				// the session goes on.
 				return agent.ApprovalDecision{}, err
@@ -178,7 +219,11 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		question = grantQuestion("Run this verification command?", grantable, "a=always this verifier")
 	case isExec:
 		a.renderPlain(preview)
-		question = grantQuestion("Run this command?", grantable, "a=always this command")
+		if grantable && prefixGrantable {
+			question = fmt.Sprintf("Run this command? [y/s/p/N] (y=once, s=exact session, p=prefix: %s) ", prefixLabel)
+		} else {
+			question = grantQuestion("Run this command?", grantable, "a=always this command")
+		}
 	case isStart:
 		// #346: the grant covers this exact background command (the exec-bg
 		// key), one-time approval otherwise.
@@ -227,9 +272,17 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	if line := riskLine(risk); line != "" {
 		_, _ = fmt.Fprintln(a.out, line)
 	}
-	if covered {
+	if exactCovered {
 		_, _ = fmt.Fprintln(a.out, "auto-approved (session grant)")
 		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
+	}
+	if prefixCovered {
+		_, _ = fmt.Fprintf(a.out, "auto-approved (session prefix grant: %s)\n", prefixLabel)
+		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
+	}
+	if modeCovered {
+		_, _ = fmt.Fprintf(a.out, "auto-approved (mode: %s)\n", a.mode)
+		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
 	line, ok, err := a.src.ReadAnswer(ctx, question)
 	if errors.Is(err, errInterrupted) {
@@ -251,9 +304,26 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
 		return agent.ApprovalDecision{Approved: true}, nil
+	case "s", "session":
+		if grantable && prefixGrantable {
+			a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+			return agent.ApprovalDecision{Approved: true}, nil
+		}
+		_, _ = fmt.Fprintln(a.out)
+		return agent.ApprovalDecision{}, nil
 	case "a", "always":
+		// Compatibility alias: even on [y/s/p/N] prompts, "a"/"always" grants
+		// ONLY the exact session key so operator muscle memory never widens
+		// scope to a prefix (ADR 0004).
 		if grantable {
-			a.grants.grant(scope, key)
+			a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+			return agent.ApprovalDecision{Approved: true}, nil
+		}
+		_, _ = fmt.Fprintln(a.out)
+		return agent.ApprovalDecision{}, nil
+	case "p", "prefix":
+		if prefixGrantable {
+			a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
 			return agent.ApprovalDecision{Approved: true}, nil
 		}
 		_, _ = fmt.Fprintln(a.out)
@@ -262,6 +332,21 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		_, _ = fmt.Fprintln(a.out)
 		return agent.ApprovalDecision{}, nil
 	}
+}
+
+// exactGrantLabel builds the /grants display label for an exact or class
+// session grant. It is display metadata only and never participates in key
+// derivation. An exec grant names its whole command with recognized secrets
+// redacted, so the user can tell which ID to revoke; the approval prompt
+// already showed the same command.
+func exactGrantLabel(call provider.ToolCall, scope string) string {
+	if scope != grantScopeExec {
+		return defaultGrantLabel(scope)
+	}
+	if label := agenttools.ExecGrantLabel(call.Function.Name, call.Function.Arguments); label != "" {
+		return label
+	}
+	return call.Function.Name
 }
 
 // sanitizeApprovalPreview keeps its name for the callers that render untrusted

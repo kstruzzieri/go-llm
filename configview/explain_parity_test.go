@@ -498,6 +498,7 @@ func TestParity_RowPermutationAndInvalidRows(t *testing.T) {
 			invalid(func(row *fingerprint.EvidenceRow) { row.Endpoint = "http://127.0.0.2:9/v1" }),
 			invalid(func(row *fingerprint.EvidenceRow) { // another adapter's answer is shown, never counted
 				row.Adapter, row.Method, row.Source = other.Adapter, fingerprint.MethodOllamaShow, fingerprint.EvidenceSourceProvider
+				row.MethodVersion = fingerprint.MethodVersion(row.Method)
 			}),
 		}
 	}

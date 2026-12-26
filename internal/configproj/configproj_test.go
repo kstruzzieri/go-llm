@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
 )
 
@@ -20,6 +21,7 @@ func strPtr(s string) *string { return &s }
 
 func TestBuildActiveConfigRouteHealthAndCredentialProjection(t *testing.T) {
 	const envSecret = "SUPER_SECRET_ENV_VALUE_937"
+	const envSecretB = "SUPER_SECRET_ENV_VALUE_937_B"
 	const literalSecret = "sk-literal-secret-value-937"
 
 	rawCfg := `{
@@ -27,6 +29,7 @@ func TestBuildActiveConfigRouteHealthAndCredentialProjection(t *testing.T) {
 			"local": {"base_url": "http://127.0.0.1:8080", "api_format": "openai-compat"},
 			"ollama": {"base_url": "http://localhost:11434", "api_format": "ollama"},
 			"cloud_env": {"base_url": "https://api.example.com", "api_format": "openai-compat", "api_key": "${TEST_CLOUD_KEY_937}"},
+			"cloud_multi": {"base_url": "https://multi.example.com", "api_format": "openai-compat", "api_key": "${TEST_CLOUD_KEY_937}:${TEST_CLOUD_KEY_937_B}"},
 			"cloud_lit": {"base_url": "https://lit.example.com", "api_format": "openai-compat", "api_key": "` + literalSecret + `"}
 		},
 		"models": {
@@ -42,10 +45,14 @@ func TestBuildActiveConfigRouteHealthAndCredentialProjection(t *testing.T) {
 	}`
 
 	lookupEnv := func(name string) (string, bool) {
-		if name == "TEST_CLOUD_KEY_937" {
+		switch name {
+		case "TEST_CLOUD_KEY_937":
 			return envSecret, true
+		case "TEST_CLOUD_KEY_937_B":
+			return envSecretB, true
+		default:
+			return "", false
 		}
-		return "", false
 	}
 	doc, err := config.ParseDocument([]byte(rawCfg), config.Origin{Source: config.OriginExplicit, Path: "/tmp/models.json"}, config.DocumentOptions{LookupEnv: lookupEnv})
 	if err != nil {
@@ -105,6 +112,10 @@ func TestBuildActiveConfigRouteHealthAndCredentialProjection(t *testing.T) {
 	if provByName["cloud_env"].AuthKind != AuthKindEnvRef || len(provByName["cloud_env"].EnvRefs) != 1 || !provByName["cloud_env"].EnvRefs[0].EnvSet || provByName["cloud_env"].EnvRefs[0].Name != "TEST_CLOUD_KEY_937" {
 		t.Fatalf("cloud_env auth = %+v, want env_ref TEST_CLOUD_KEY_937 set=true", provByName["cloud_env"])
 	}
+	if provByName["cloud_multi"].AuthKind != AuthKindEnvRef || len(provByName["cloud_multi"].EnvRefs) != 2 ||
+		provByName["cloud_multi"].EnvRefs[0].Name != "TEST_CLOUD_KEY_937" || provByName["cloud_multi"].EnvRefs[1].Name != "TEST_CLOUD_KEY_937_B" {
+		t.Fatalf("cloud_multi auth = %+v, want env_ref with two refs", provByName["cloud_multi"])
+	}
 	if provByName["cloud_lit"].AuthKind != AuthKindLiteralRedacted || provByName["cloud_lit"].AuthLabel != "Literal key (redacted)" {
 		t.Fatalf("cloud_lit auth = %+v, want literal_redacted", provByName["cloud_lit"])
 	}
@@ -132,7 +143,7 @@ func TestBuildActiveConfigRouteHealthAndCredentialProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{envSecret, literalSecret} {
+	for _, secret := range []string{envSecret, envSecretB, literalSecret} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("configproj snapshot leaked secret %q", secret)
 		}
@@ -236,6 +247,8 @@ func TestRecipesRootedMetadataOnlyAndSymlinkRefusal(t *testing.T) {
 		"version": 1,
 		"name": "review-pr",
 		"description": "Review a pull request",
+		"read_only": true,
+		"max_steps": 32,
 		"inputs": [
 			{"name": "target", "description": "Branch or ref", "default": "` + defaultSecret + `"},
 			{"name": "focus", "description": "Focus area"}
@@ -278,6 +291,9 @@ func TestRecipesRootedMetadataOnlyAndSymlinkRefusal(t *testing.T) {
 	}
 	if len(r0.Inputs) != 2 || r0.Inputs[0].Required || !r0.Inputs[1].Required {
 		t.Fatalf("Inputs = %+v", r0.Inputs)
+	}
+	if !r0.ReadOnly || r0.MaxSteps != 32 {
+		t.Fatalf("execution hints = {ReadOnly:%v MaxSteps:%d}, want {true 32}", r0.ReadOnly, r0.MaxSteps)
 	}
 
 	probByFile := map[string]RecipeProblemView{}
@@ -551,5 +567,64 @@ func TestProfileRedactsModelPaths(t *testing.T) {
 	}
 	if strings.Contains(result.Display.MarkdownReport, path) {
 		t.Error("absolute model file path reached Profiles Share report")
+	}
+}
+
+func TestProfileCatalogProjectsActiveProfileIDAndDiagnostic(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("valid active profile", func(t *testing.T) {
+		storeRoot := t.TempDir()
+		pdir := filepath.Join(storeRoot, "profiles")
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, ".active.json"), []byte(`{"version":1,"active_profile":"curated/local"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := Build(ctx, Input{StoreRoot: storeRoot, CommandsDir: t.TempDir(), ConsultAbsent: true})
+		if snap.Profiles.ActiveProfileID != "curated/local" {
+			t.Fatalf("ActiveProfileID = %q, want curated/local", snap.Profiles.ActiveProfileID)
+		}
+		if snap.Profiles.ActiveProfileDiagnostic != nil {
+			t.Fatalf("unexpected ActiveProfileDiagnostic: %+v", snap.Profiles.ActiveProfileDiagnostic)
+		}
+		if !strings.Contains(snap.Display.MarkdownReport, "active default: `curated/local`") {
+			t.Fatalf("report missing active default:\n%s", snap.Display.MarkdownReport)
+		}
+	})
+
+	t.Run("corrupt active pointer surfaces bounded diagnostic", func(t *testing.T) {
+		storeRoot := t.TempDir()
+		pdir := filepath.Join(storeRoot, "profiles")
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, ".active.json"), []byte(`{corrupt`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := Build(ctx, Input{StoreRoot: storeRoot, CommandsDir: t.TempDir(), ConsultAbsent: true})
+		if snap.Profiles.ActiveProfileID != "" {
+			t.Fatalf("ActiveProfileID = %q, want empty", snap.Profiles.ActiveProfileID)
+		}
+		if snap.Profiles.ActiveProfileDiagnostic == nil || snap.Profiles.ActiveProfileDiagnostic.Code != "config_invalid" {
+			t.Fatalf("ActiveProfileDiagnostic = %+v, want config_invalid", snap.Profiles.ActiveProfileDiagnostic)
+		}
+		raw, _ := json.Marshal(snap)
+		if strings.Contains(string(raw), storeRoot) {
+			t.Fatal("snapshot leaked storeRoot path")
+		}
+	})
+}
+
+func TestProjectAuthCredentialStore(t *testing.T) {
+	kind, label, refs := projectAuth(configview.ProviderSummary{
+		Name:      "hosted",
+		HasKey:    true,
+		KeySource: configview.KeySourceCredentialStore,
+	}, false, func(string) (string, bool) { return "", false })
+	if kind != AuthKindCredentialStore || label != "OS credential store" || refs != nil {
+		t.Fatalf("projectAuth(credential_store) = (%q, %q, %v), want (%q, %q, nil)",
+			kind, label, refs, AuthKindCredentialStore, "OS credential store")
 	}
 }

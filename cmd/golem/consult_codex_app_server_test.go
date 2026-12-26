@@ -222,6 +222,7 @@ func consultAppServerChild() {
 }
 
 func TestConsultAppServerDisablesConfiguredMCP(t *testing.T) {
+	t.Parallel()
 	sess := newAppServerConsultSession(t, &scriptCaller{}, "mcp-disabled", "OK")
 	configPath := filepath.Join(filepath.Dir(sess.consultants["codex"].Command), "consultants.json")
 	before, err := os.ReadFile(configPath)
@@ -241,11 +242,13 @@ func TestConsultAppServerDisablesConfiguredMCP(t *testing.T) {
 }
 
 func TestConsultAppServerStagesForOneGoal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, answer, frozen, digest string }{
 		{"plain", "OK", "OK", "565339bc4d33d72817b583024112eb7f5cdf3e5eef0252d6ec1b9c9a94e12bb3"},
 		{"annotated", "OK.\r\nReady\x1b\u200b", "OK.\nReady�\u200b", "e8bc28577a4dcb6c77f20f087274b27aad182d01f20b6e363857b8cf645296e8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			caller := &scriptCaller{}
 			sess := newAppServerConsultSession(t, caller, "success", tc.answer)
 			old := &agent.Advisory{Source: "previous"}
@@ -299,6 +302,7 @@ func TestConsultAppServerStagesForOneGoal(t *testing.T) {
 }
 
 func TestConsultAppServerRequiresInterceptors(t *testing.T) {
+	t.Parallel()
 	sess := newAppServerConsultSession(t, &scriptCaller{}, "success", "OK")
 	sess.interceptorsOn = false
 	old := &agent.Advisory{Source: "previous"}
@@ -312,6 +316,7 @@ func TestConsultAppServerRequiresInterceptors(t *testing.T) {
 }
 
 func TestConsultAppServerRefusalPreservesSlot(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ mode, answer, want string }{
 		{"config-warning", "REFUSED-ANSWER", "consult failed: protocol (codex-app-server-config-warning-rejected)\n"},
 		{"error-notification", "REFUSED-ANSWER", "consult failed: protocol (codex-app-server-invalid-protocol-turn-error-notification-rejected)\n"},
@@ -322,6 +327,7 @@ func TestConsultAppServerRefusalPreservesSlot(t *testing.T) {
 		{"success", "45320198" + "7654321" + "5", "consult failed: blocked by interceptor policy (sensitive_payment_card)\n"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			caller := &scriptCaller{}
 			sess := newAppServerConsultSession(t, caller, tc.mode, tc.answer)
 			old := &agent.Advisory{Source: "previous"}
@@ -337,6 +343,7 @@ func TestConsultAppServerRefusalPreservesSlot(t *testing.T) {
 }
 
 func TestConsultAppServerCancellationPreservesSlot(t *testing.T) {
+	t.Parallel()
 	caller := &scriptCaller{}
 	sess := newAppServerConsultSession(t, caller, "canceled", "")
 	old := &agent.Advisory{Source: "previous"}
@@ -378,6 +385,7 @@ func TestConsultAppServerCancellationPreservesSlot(t *testing.T) {
 }
 
 func TestConsultAppServerRechecksAtStepZero(t *testing.T) {
+	t.Parallel()
 	caller := &scriptCaller{}
 	sess := newAppServerConsultSession(t, caller, "success", canaryNonceB)
 	var out bytes.Buffer

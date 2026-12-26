@@ -530,7 +530,7 @@ func TestWorkbenchReadsSignedCheckpointWriter(t *testing.T) {
 	if err := fx.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := runview.NewReader(runview.Options{DataDirBase: os.Getenv("XDG_DATA_HOME"), WorkspaceRoot: fx.root})
+	r := runview.NewReader(runview.Options{DataDirBase: fx.dataDir, WorkspaceRoot: fx.root})
 	ledger := r.Snapshot(ctx, opsview.Snapshot{}).Receipts
 	if ledger.State != runview.LedgerStateOK || ledger.Counts.VerifiedApplied != 1 || ledger.Counts.VerifiedIntentOnly != 1 {
 		t.Fatalf("state=%s key=%s counts=%+v (hash=%s expected=%s)", ledger.State, ledger.KeyState, ledger.Counts, ledger.WorkspaceHashShort, fx.store.workspaceHash[:12])

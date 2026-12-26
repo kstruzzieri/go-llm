@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -41,6 +42,8 @@ const sourceSummarySystemPrompt = `Summarize one indexed source using only the f
 	`Return no markdown or commentary.`
 
 type sourceSummaryChatFunc func(context.Context, provider.RoutingRequest) (*provider.ChatResponse, error)
+
+var errSourceSummaryTruncated = errors.New("summary truncated at the output token limit")
 
 func sourceSummaryGenerator(chain []string, chat sourceSummaryChatFunc) rag.SourceSummaryGenerator {
 	chain = append([]string(nil), chain...)
@@ -93,6 +96,11 @@ func sourceSummaryGenerator(chain []string, chat sourceSummaryChatFunc) rag.Sour
 			modeltext.StripCodeFence(strings.TrimSpace(resp.Content))))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&reply); err != nil {
+			// A complete object can end exactly at the cap. Only attribute
+			// missing output to the limit when the provider reports it.
+			if (err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF)) && resp.Finish().Reason == provider.FinishLength {
+				return rag.GeneratedSourceSummary{}, fmt.Errorf("golem: summarize source %q: %w: %w", in.Source, errSourceSummaryTruncated, err)
+			}
 			return rag.GeneratedSourceSummary{}, fmt.Errorf("golem: summarize source %q: decode output: %w", in.Source, err)
 		}
 		if err := dec.Decode(&struct{}{}); err != io.EOF {

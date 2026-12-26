@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/hostgit"
 )
 
 // gitContextEnv is the environment of the read-only Git snapshot capture
@@ -221,32 +222,9 @@ const (
 	gitContextWaitDelay = 100 * time.Millisecond
 )
 
-// capWriter retains the first max bytes written to it, counts every newline in
-// every Write (including discarded bytes), and always reports the full length
-// so the producer never sees a short write.
-type capWriter struct {
-	max       int
-	buf       []byte
-	Lines     int
-	Truncated bool
-}
-
-func (w *capWriter) Write(p []byte) (int, error) {
-	w.Lines += bytes.Count(p, []byte{'\n'})
-	if room := w.max - len(w.buf); room >= len(p) {
-		w.buf = append(w.buf, p...)
-	} else {
-		if room > 0 {
-			w.buf = append(w.buf, p[:room]...)
-		}
-		if len(p) > 0 {
-			w.Truncated = true
-		}
-	}
-	return len(p), nil
-}
-
-func (w *capWriter) String() string { return string(w.buf) }
+// capWriter aliases hostgit.CapWriter so startup capture and mentions share
+// the same bounded newline-counting writer.
+type capWriter = hostgit.CapWriter
 
 // gitContextAbsence says why a capture produced no block. Startup silences both
 // absence cases; refresh clears the old block and reports which one it was.
@@ -268,157 +246,64 @@ type gitContextSnapshot struct {
 	Absence      gitContextAbsence
 }
 
-// gitExitError is a Git command that ran and exited nonzero. Stderr is capped
-// and control-safe, so the error can be shown to the user as-is.
-type gitExitError struct {
-	args   []string
-	code   int
-	stderr string
-}
+// gitExitError aliases hostgit.ExitError.
+type gitExitError = hostgit.ExitError
 
-func (e *gitExitError) Error() string {
-	return fmt.Sprintf("git %s: exit status %d: %s", strings.Join(e.args, " "), e.code, e.stderr)
-}
-
-// runGit runs one read-only Git command with argv only: no shell, no stdin,
-// cmd.Dir=root, the capture environment, capped stdout/stderr, and a pipe
-// grace of gitContextWaitDelay after ctx ends. The command is built by
-// hostGitCommand, so it carries the host git prefix, refuses a git inside
-// the workspace or older than 2.38, and runs the resolved executable; such a
-// refusal is returned wrapped, with args excluding the prefix. Context errors are surfaced
-// through errors.Is; a start failure wraps exec's error (so exec.ErrNotFound
-// stays visible); a nonzero exit becomes *gitExitError.
+// runGit runs one read-only Git command via internal/hostgit with
+// --no-lazy-fetch, capped stdout/stderr, and gitContextWaitDelay.
 func runGit(ctx context.Context, gitPath, root string, args ...string) (*capWriter, error) {
-	// Older Git may ignore the environment guard; an unsupported option
-	// instead rejects capture before any repository command runs.
 	args = append([]string{"--no-lazy-fetch"}, args...)
-	cmd, err := hostGitCommand(ctx, gitPath, root, root, gitContextEnv(), args...)
+	out, err := hostgit.Run(ctx, hostgit.CommandOptions{
+		GitPath:    gitPath,
+		Workspace:  root,
+		Dir:        root,
+		Env:        gitContextEnv(),
+		Prefix:     hostgit.HostPrefix,
+		MinVersion: hostgit.MinHostVersion,
+		WaitDelay:  gitContextWaitDelay,
+	}, gitContextRawCap, args...)
 	if err != nil {
-		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		var exit *hostgit.ExitError
+		if errors.As(err, &exit) {
+			exit.Stderr = gitContextText(exit.Stderr)
+		}
+		return nil, err
 	}
-	stdout := &capWriter{max: gitContextRawCap}
-	stderr := &capWriter{max: gitContextStderrCap}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.WaitDelay = gitContextWaitDelay
-	err = cmd.Run()
-	if err == nil {
-		return stdout, nil
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctxErr)
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return nil, &gitExitError{args: args, code: exit.ExitCode(), stderr: gitContextText(strings.TrimSpace(stderr.String()))}
-	}
-	return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	return out, nil
 }
 
-// completeLines returns the complete, newline-terminated lines retained by w.
-// A cut trailing fragment is dropped: it is counted by w.Lines only if its
-// newline was seen, which by definition it was not.
+// completeLines delegates to hostgit.CompleteLines.
 func completeLines(w *capWriter) []string {
-	s := w.String()
-	i := strings.LastIndexByte(s, '\n')
-	if i < 0 {
-		return nil
-	}
-	return strings.Split(s[:i], "\n")
+	return hostgit.CompleteLines(w)
 }
 
-// gitNotRepository classifies the one silent capture failure: Git's stable
-// LC_ALL=C refusal outside a work tree. The message must be the whole of
-// Git's output (stderr is trimmed, so it starts the text): a refusal that only
-// quotes the phrase, such as one naming a workspace directory called "not a
-// git repository", stays an error. Bare repositories, dubious ownership,
-// and corruption exit 128 with different text and stay errors.
+// gitNotRepository delegates to hostgit.IsNotRepository.
 func gitNotRepository(err error) bool {
-	var exit *gitExitError
-	return errors.As(err, &exit) && exit.code == 128 && strings.HasPrefix(exit.stderr, "fatal: not a git repository")
+	return hostgit.IsNotRepository(err)
 }
 
-// workspacePrefix computes the slash-terminated path of root below toplevel,
-// or "" at the repository root. It rejects a non-absolute toplevel and a root
-// outside it; a valid child named "..foo" is not outside.
+// workspacePrefix delegates to hostgit.WorkspacePrefix.
 func workspacePrefix(toplevel, root string) (string, error) {
-	if !filepath.IsAbs(toplevel) || filepath.Clean(toplevel) != toplevel {
-		return "", fmt.Errorf("git rev-parse: toplevel %q is not an absolute clean path", gitContextText(toplevel))
-	}
-	rel, err := filepath.Rel(toplevel, root)
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse: workspace is not under toplevel: %w", err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("git rev-parse: toplevel %q does not contain the workspace", gitContextText(toplevel))
-	}
-	if rel == "." {
-		return "", nil
-	}
-	return filepath.ToSlash(rel) + "/", nil
+	return hostgit.WorkspacePrefix(toplevel, root)
 }
 
-// nearestGitEntry returns the closest directory at or above root that holds a
-// .git entry (a directory, or the gitfile of a linked worktree or submodule),
-// or "" when none exists up to the filesystem root. It is the repository Git
-// itself would discover from root.
+// nearestGitEntry delegates to hostgit.NearestGitEntry.
 func nearestGitEntry(root string) string {
-	for dir := root; ; {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
+	return hostgit.NearestGitEntry(root)
 }
 
-// gitLocalFilterDriver reports the first content filter driver
-// (filter.<name>.clean or .process) or config include (include.path,
-// includeIf.<condition>.path) defined in the repository's local or worktree
-// config scope, as git printed it (uncleaned), or "" when there is none; the
-// caller tells them apart by the key's include. prefix. An include is refused
-// because local config is read-only to a sandboxed command but an included
-// file may not be, and this precheck and status are separate processes.
-// Global, system and command definitions (git-lfs installs there) are the
-// user's own trust roots and are not reported. `git config --get-regexp`
-// exits 1 when nothing matches. worktree says the key is in the worktree's
-// config.
+// gitLocalFilterDriver delegates to hostgit.CheckLocalConfig using
+// FilterAndIncludeConfigPattern.
 func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (key string, worktree bool, err error) {
-	out, err := runGit(ctx, gitPath, root, "--no-pager", "config", "--null", "--show-scope", "--name-only", "--get-regexp", `^(filter\..*\.(clean|process)|include\.path|includeif\..*\.path)$`)
-	if err != nil {
-		var exit *gitExitError
-		if errors.As(err, &exit) && exit.code == 1 {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	// This is a safety precheck: a retained prefix cannot establish that no
-	// local driver exists. NUL-delimited scope/key pairs avoid interpreting
-	// whitespace in subsection names or newlines in values as record bounds.
-	raw := out.String()
-	if out.Truncated || !strings.HasSuffix(raw, "\x00") {
-		return "", false, errors.New("git config: incomplete filter-driver precheck")
-	}
-	fields := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
-	if len(fields)%2 != 0 {
-		return "", false, errors.New("git config: malformed filter-driver precheck")
-	}
-	for i := 0; i < len(fields); i += 2 {
-		scope, key := fields[i], fields[i+1]
-		if key == "" {
-			return "", false, errors.New("git config: missing filter-driver key")
-		}
-		switch scope {
-		case "local", "worktree":
-			return key, scope == "worktree", nil
-		case "system", "global", "command":
-		default:
-			return "", false, errors.New("git config: unknown filter-driver scope")
-		}
-	}
-	return "", false, nil
+	return hostgit.CheckLocalConfig(ctx, hostgit.CommandOptions{
+		GitPath:    gitPath,
+		Workspace:  root,
+		Dir:        root,
+		Env:        gitContextEnv(),
+		Prefix:     append(append([]string(nil), hostgit.HostPrefix...), "--no-lazy-fetch", "--no-pager"),
+		MinVersion: hostgit.MinHostVersion,
+		WaitDelay:  gitContextWaitDelay,
+	}, gitContextRawCap, hostgit.FilterAndIncludeConfigPattern)
 }
 
 // The kinds of a gitContextError that are not a failed git command.
@@ -501,7 +386,7 @@ func gitContextProblem(err error) attentionEntry {
 // with git --version, whose text is parsed, never shown.
 func oldGit(ctx context.Context, gitPath, root string, failed error) (major, minor int, ok bool) {
 	if hv := (*hostGitVersionError)(nil); errors.As(failed, &hv) {
-		return hv.major, hv.minor, hv.parsed
+		return hv.Major, hv.Minor, hv.Parsed
 	}
 	if ge := (*gitExitError)(nil); !errors.As(failed, &ge) {
 		return 0, 0, false
@@ -510,7 +395,7 @@ func oldGit(ctx context.Context, gitPath, root string, failed error) (major, min
 	if err != nil {
 		return 0, 0, false
 	}
-	out := &capWriter{max: gitContextStderrCap}
+	out := &capWriter{Max: gitContextStderrCap}
 	cmd.Stdout = out
 	cmd.WaitDelay = gitContextWaitDelay
 	if cmd.Run() != nil {

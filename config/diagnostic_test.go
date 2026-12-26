@@ -50,6 +50,9 @@ func TestDiagnosticOfSentinels(t *testing.T) {
 		{fmt.Errorf("x: %w", ErrRevisionConflict), CodeRevisionConflict},
 		{fmt.Errorf("x: %w", ErrDurabilityUncertain), CodeDurabilityUncertain},
 		{fmt.Errorf("x: %w", ErrConfigNotFound), CodeConfigNotFound},
+		{fmt.Errorf("x: %w", ErrCredentialNotFound), CodeCredentialNotFound},
+		{fmt.Errorf("x: %w", ErrCredentialStoreUnavailable), CodeCredentialStoreUnavailable},
+		{fmt.Errorf("x: %w", ErrCredentialAccessDenied), CodeCredentialAccessDenied},
 	}
 	for _, tc := range cases {
 		d, ok := DiagnosticOf(tc.err)
@@ -393,12 +396,15 @@ func TestExportedErrorCodeSetMatchesContract(t *testing.T) {
 		"selector_conflict": true, "target_exists": true,
 		"revision_conflict": true, "durability_uncertain": true,
 		"role_exists": true, "role_in_use": true,
-		"use_case_not_found":         true,
-		"drop_confirmation_required": true,
-		"key_reference_refused":      true,
+		"use_case_not_found":           true,
+		"drop_confirmation_required":   true,
+		"key_reference_refused":        true,
+		"credential_not_found":         true,
+		"credential_store_unavailable": true,
+		"credential_access_denied":     true,
 	}
-	if len(want) != 32 {
-		t.Fatalf("test contract has %d codes, want 32", len(want))
+	if len(want) != 35 {
+		t.Fatalf("test contract has %d codes, want 35", len(want))
 	}
 
 	fset := token.NewFileSet()

@@ -79,7 +79,7 @@ func exRow(b provider.EvidenceBinding, model, digest, capability string, state f
 	r := fingerprint.EvidenceRow{
 		KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: b.Endpoint, Adapter: b.Adapter,
 		Model: model, Digest: digest, Capability: capability, Source: source, Kind: fingerprint.EvidenceKindAnswer,
-		State: state, Method: method, MethodVersion: 1, ObservedAt: at,
+		State: state, Method: method, MethodVersion: fingerprint.MethodVersion(method), ObservedAt: at,
 	}
 	r.FreshUntil, r.ExpiresAt = fingerprint.ExpiryFor(r, 0)
 	return r
@@ -914,7 +914,7 @@ func TestExplain_GoldenJSON(t *testing.T) {
 		return fingerprint.EvidenceRow{
 			ID: id, KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: b.Endpoint, Adapter: b.Adapter, Model: "m", Digest: digest,
 			Capability: capability, Source: source, Kind: kind, State: state,
-			Method: fingerprint.MethodChatStreamTools, MethodVersion: 1, ObservedAt: at,
+			Method: fingerprint.MethodChatStreamTools, MethodVersion: fingerprint.MethodVersion(fingerprint.MethodChatStreamTools), ObservedAt: at,
 		}
 	}
 	chatProbe := row(-1, "chat", fingerprint.EvidenceSourceProbe, fingerprint.EvidenceKindAnswer, fingerprint.CapProbeYes, t0.Add(time.Hour))
@@ -928,10 +928,12 @@ func TestExplain_GoldenJSON(t *testing.T) {
 	chatFlag.Detail, chatFlag.ExpiresAt = fingerprint.DetailRequestRejected, far
 	chatOther := row(9, "chat", fingerprint.EvidenceSourceProvider, fingerprint.EvidenceKindAnswer, fingerprint.CapProbeYes, t0.Add(time.Hour))
 	chatOther.Adapter, chatOther.Method = fingerprint.AdapterOllama, fingerprint.MethodOllamaShow
+	chatOther.MethodVersion = fingerprint.MethodVersion(chatOther.Method)
 	toolFlag := row(-5, "tool_call", fingerprint.EvidenceSourceObserved, fingerprint.EvidenceKindFlag, fingerprint.CapProbeFlagged, t0.Add(3*time.Hour))
 	toolFlag.Detail, toolFlag.HTTPStatus, toolFlag.ExpiresAt = fingerprint.DetailRunRefused, 400, far
 	toolOther := row(-6, "tool_call", fingerprint.EvidenceSourceProvider, fingerprint.EvidenceKindAnswer, fingerprint.CapProbeYes, t0.Add(time.Hour))
 	toolOther.Adapter, toolOther.Method = fingerprint.AdapterOllama, fingerprint.MethodOllamaShow
+	toolOther.MethodVersion = fingerprint.MethodVersion(toolOther.Method)
 	streamStale := row(-7, "stream", fingerprint.EvidenceSourceProbe, fingerprint.EvidenceKindAnswer, fingerprint.CapProbeYes, t0.Add(time.Hour))
 	streamStale.FreshUntil = t0.Add(90 * time.Minute)
 

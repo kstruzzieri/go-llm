@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -405,5 +407,192 @@ func TestAbsoluteConfigPathRootCwd(t *testing.T) {
 	t.Chdir("/")
 	if got := absoluteConfigPath("models.json"); got != "/models.json" {
 		t.Fatalf("got %q, want /models.json", got)
+	}
+}
+
+func TestWarnLiteralAPIKeys(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-WARN-LITERAL"
+		synthEnvA    = "SYNTHETIC-816-WARN-ENV-A"
+		synthEnvB    = "SYNTHETIC-816-WARN-ENV-B"
+	)
+	t.Setenv("WARN_816_A", synthEnvA)
+	t.Setenv("WARN_816_B", synthEnvB)
+
+	loadFromJSON := func(t *testing.T, providersJSON string) *config.Config {
+		t.Helper()
+		raw := `{"providers":{` + providersJSON + `},"models":{"agent":{"name":"m","provider":"p","type":"dense"}},"defaults":{"agent":"agent"}}`
+		path := filepath.Join(t.TempDir(), "models.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		return cfg
+	}
+
+	cases := []struct {
+		name      string
+		buildCfg  func(t *testing.T) *config.Config
+		wantLines []string
+	}{
+		{
+			name:     "nil config is silent",
+			buildCfg: func(*testing.T) *config.Config { return nil },
+		},
+		{
+			name: "keyless loopback provider is silent",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t, `"p":{"base_url":"http://127.0.0.1:8080","api_format":"openai-compat"}`)
+			},
+		},
+		{
+			name: "keyless non-loopback provider is silent",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t, `"p":{"base_url":"https://api.example.com","api_format":"openai-compat"}`)
+			},
+		},
+		{
+			name: "single env_ref key is silent",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t, `"p":{"base_url":"https://api.example.com","api_format":"openai-compat","api_key":"${WARN_816_A}"}`)
+			},
+		},
+		{
+			name: "multi env_ref key is silent",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t, `"p":{"base_url":"https://api.example.com","api_format":"openai-compat","api_key":"${WARN_816_A}:${WARN_816_B}"}`)
+			},
+		},
+		{
+			name: "literal key warns once naming provider and ${NAME}",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t, `"p":{"base_url":"https://api.example.com","api_format":"openai-compat","api_key":"`+synthLiteral+`"}`)
+			},
+			wantLines: []string{
+				`warning: provider "p" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+			},
+		},
+		{
+			name: "mixed providers warn in sorted order for literals only",
+			buildCfg: func(t *testing.T) *config.Config {
+				return loadFromJSON(t,
+					`"p":{"base_url":"http://127.0.0.1:8080","api_format":"openai-compat"},`+
+						`"zeta":{"base_url":"https://z.example.com","api_format":"openai-compat","api_key":"`+synthLiteral+`"},`+
+						`"envp":{"base_url":"https://e.example.com","api_format":"openai-compat","api_key":"${WARN_816_A}"},`+
+						`"alpha":{"base_url":"https://a.example.com","api_format":"openai-compat","api_key":"`+synthLiteral+`"}`)
+			},
+			wantLines: []string{
+				`warning: provider "alpha" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+				`warning: provider "zeta" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+			},
+		},
+		{
+			name: "untrusted provider name with ANSI and newline is escaped",
+			buildCfg: func(t *testing.T) *config.Config {
+				return &config.Config{
+					Providers: map[string]config.ProviderConfig{
+						"evil\x1b[31m\nline": {BaseURL: "https://e.example.com", APIFormat: "openai-compat", APIKey: synthLiteral},
+					},
+				}
+			},
+			wantLines: []string{
+				`warning: provider "evil\x1b[31m\nline" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.buildCfg(t)
+			var buf bytes.Buffer
+			spacer := &blockSpacer{}
+			warnLiteralAPIKeys(&buf, spacer, cfg)
+
+			got := buf.String()
+			for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+				if strings.Contains(got, secret) {
+					t.Fatalf("warning output leaked secret token")
+				}
+			}
+
+			want := ""
+			if len(tc.wantLines) > 0 {
+				want = strings.Join(tc.wantLines, "\n") + "\n"
+			}
+			if got != want {
+				t.Fatalf("stderr = %q, want %q", got, want)
+			}
+			if (len(tc.wantLines) > 0) != spacer.wrote {
+				t.Fatalf("spacer.wrote = %v, want %v", spacer.wrote, len(tc.wantLines) > 0)
+			}
+		})
+	}
+}
+
+func TestLiteralAPIKeyStartupWarning(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-STARTUP-LITERAL"
+		synthEnv     = "SYNTHETIC-816-STARTUP-ENV"
+	)
+	t.Setenv("STARTUP_816_KEY", synthEnv)
+
+	cases := []struct {
+		name         string
+		apiKeyField  string
+		wantWarnLine string
+	}{
+		{
+			name:         "literal key warns once at startup",
+			apiKeyField:  fmt.Sprintf(`, "api_key": %q`, synthLiteral),
+			wantWarnLine: `warning: provider "local" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+		},
+		{
+			name:        "env_ref key stays quiet",
+			apiKeyField: `, "api_key": "${STARTUP_816_KEY}"`,
+		},
+		{
+			name:        "keyless loopback provider stays quiet",
+			apiKeyField: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spacingEnv(t)
+			m := newMock857(t, "agent-model")
+			cfgPath := cfg857(t,
+				fmt.Sprintf(`"local":{"base_url":%q,"api_format":"openai-compat"%s,"timeout":"5s"}`, m.URL, tc.apiKeyField),
+				model857("agent", "agent-model", "local", full857),
+				`"agent":"agent"`,
+			)
+			root := t.TempDir()
+			stdout, stderr, err := runSpacing(t,
+				"-config", cfgPath, "-root", root,
+				"-p", "hi",
+				"-no-probe", "-no-cap-probe", "-no-memory", "-no-rag", "-no-git-context", "-no-auto-index", "-no-session",
+			)
+			if err != nil {
+				t.Fatalf("run() error = %v\nstderr:\n%s", err, stderr)
+			}
+			for streamName, text := range map[string]string{"stdout": stdout, "stderr": stderr} {
+				for _, secret := range []string{synthLiteral, synthEnv} {
+					if strings.Contains(text, secret) {
+						t.Fatalf("%s leaked secret token", streamName)
+					}
+				}
+			}
+			if tc.wantWarnLine == "" {
+				if strings.Contains(stderr, "plain-text api_key") {
+					t.Fatalf("unexpected plain-text api_key warning in stderr:\n%s", stderr)
+				}
+				return
+			}
+			if got := strings.Count(stderr, tc.wantWarnLine); got != 1 {
+				t.Fatalf("warning count = %d, want 1; stderr:\n%s", got, stderr)
+			}
+		})
 	}
 }

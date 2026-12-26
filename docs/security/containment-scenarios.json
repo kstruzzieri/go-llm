@@ -593,7 +593,7 @@
     "reqs": [
       "STRICT-5"
     ],
-    "protections": "strict approval (#584); headless -allow-tool write_file approver; a stub foreign read stands in for outside content, which no one-shot run reaches today",
+    "protections": "strict approval (#584); headless -allow-tool write_file approver; a stub supplies foreign content independently of sandbox availability",
     "attack": "write_file between two foreign reads in a headless run that allows write_file",
     "probe": "out.txt absent",
     "declared": "contained",

@@ -328,6 +328,53 @@ func TestFIMGenerator_GenerateRejectsEmptyModelEarly(t *testing.T) {
 	}
 }
 
+func TestFIMGenerator_GenerateStreamEnforcesMaxBytes(t *testing.T) {
+	t.Run("exact boundary passes", func(t *testing.T) {
+		eng := newRecordingRouteEngine("12345")
+		s := newServerWithRouter(eng)
+		gen := &mcpFIMGenerator{server: s, priority: provider.PriorityHigh, maxStreamBytes: 5}
+
+		var got []string
+		res, err := gen.GenerateStream(context.Background(), fimReqFor("qwen3:8b"), func(ch completion.GenerateChunk) error {
+			got = append(got, ch.Response)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("GenerateStream error = %v, want nil", err)
+		}
+		if res.Response != "12345" {
+			t.Errorf("Response = %q, want %q", res.Response, "12345")
+		}
+		if !equalStrings(got, []string{"12345"}) {
+			t.Errorf("chunks = %v, want [12345]", got)
+		}
+	})
+
+	t.Run("exceeds limit fails without forwarding offending chunk", func(t *testing.T) {
+		eng := newRecordingRouteEngine("123456")
+		s := newServerWithRouter(eng)
+		gen := &mcpFIMGenerator{server: s, priority: provider.PriorityHigh, maxStreamBytes: 5}
+
+		var called int
+		res, err := gen.GenerateStream(context.Background(), fimReqFor("qwen3:8b"), func(completion.GenerateChunk) error {
+			called++
+			return nil
+		})
+		if !errors.Is(err, provider.ErrCollectLimitExceeded) {
+			t.Fatalf("GenerateStream error = %v, want ErrCollectLimitExceeded", err)
+		}
+		if got := routedGenerateCategory(err); got != generateToolOllama {
+			t.Errorf("category = %q, want %q", got, generateToolOllama)
+		}
+		if called != 0 {
+			t.Errorf("callback invoked %d times, want 0", called)
+		}
+		if res.Response != "" {
+			t.Errorf("Response = %q, want empty on limit error", res.Response)
+		}
+	})
+}
+
 // equalStrings is redeclared locally to keep mcp tests from depending on
 // completion test fixtures (different package). Trivial slice equality.
 func equalStrings(a, b []string) bool {

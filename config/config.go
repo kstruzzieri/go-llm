@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/internal/profileid"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -74,6 +75,18 @@ type ProviderConfig struct {
 	// to a host that documents no key. Other values, and any value on a
 	// provider whose api_format is not "openai-compat", fail Load.
 	CacheAffinity string `json:"cache_affinity,omitempty"`
+}
+
+// Compile-time check: ProviderConfig satisfies provider.ObservedProviderConfig
+// so hosts pass materialized ProviderConfig values directly to
+// provider.RecordObservedRun without unpacking keys or endpoints.
+var _ provider.ObservedProviderConfig = ProviderConfig{}
+
+// ObservedProviderEndpoint returns the connection fields
+// provider.RecordObservedRun uses to derive canonical endpoint, adapter, and
+// account identity.
+func (p ProviderConfig) ObservedProviderEndpoint() (baseURL, apiFormat, apiKey string) {
+	return p.BaseURL, p.APIFormat, p.APIKey
 }
 
 // ModelConfig describes a model's identity, capabilities, and fallback chain.
@@ -195,6 +208,75 @@ type ThinkTagsConfig struct {
 	Close string `json:"close"`
 }
 
+// maxGolemSteps is the largest golem.max_steps a config may suggest, the same
+// ceiling a recipe has (recipe.MaxStepsLimit): a config file can arrive with a
+// cloned repository, so it must not set an open-ended run. -max-steps is not
+// limited.
+const maxGolemSteps = 200
+
+// GolemDefaults holds optional advisory Golem CLI defaults embedded in a
+// models.json or Model Profile under the top-level "golem" key. Explicit CLI
+// flags always override these defaults, and authority boundaries (Runtime
+// Profile, Permission Mode, sandbox, tool permissions, grants, and destination
+// trust) are strictly excluded from this schema.
+type GolemDefaults struct {
+	Dispatch          *bool    `json:"dispatch,omitempty"`
+	DispatchRole      string   `json:"dispatch_role,omitempty"`
+	Delegate          *bool    `json:"delegate,omitempty"`
+	DelegateRole      string   `json:"delegate_role,omitempty"`
+	MaxSteps          *int     `json:"max_steps,omitempty"`
+	EscalationProfile string   `json:"escalation_profile,omitempty"`
+	WarnTokens        *int     `json:"warn_tokens,omitempty"`
+	WarnCostUSD       *float64 `json:"warn_cost_usd,omitempty"`
+
+	// problem records a strict-decode refusal (forbidden authority key) found
+	// by UnmarshalJSON and reported by validate(). JSON never carries it.
+	problem string
+}
+
+// UnmarshalJSON decodes GolemDefaults and rejects any authority-bearing key
+// (runtime_profile, permission_mode, sandbox, allow_*, grants, trust, etc.)
+// so a Model Profile can never widen authority. Benign future keys still pass
+// through Document's schema walker untouched.
+func (g *GolemDefaults) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		return nil
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return fmt.Errorf("config: golem: %w", err)
+	}
+	type plain GolemDefaults // no methods: decodes without recursing
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("config: golem: %w", err)
+	}
+	*g = GolemDefaults(v)
+	for _, k := range slices.Sorted(maps.Keys(members)) {
+		if forbiddenGolemDefaultKey(k) {
+			g.problem = fmt.Sprintf("authority field %q is not allowed in golem defaults", k)
+			return nil
+		}
+	}
+	return nil
+}
+
+func forbiddenGolemDefaultKey(k string) bool {
+	lower := strings.ToLower(k)
+	if strings.HasPrefix(lower, "allow_") || strings.HasPrefix(lower, "approve_") || strings.HasPrefix(lower, "sandbox") {
+		return true
+	}
+	switch lower {
+	case "runtime_profile", "permission_mode", "profile", "mode",
+		"grants", "trust", "trust_project_context", "strict_approval",
+		"destination_trust", "destinations", "tool_allowlist",
+		"mcp", "mcp_stdio", "mcp_http", "mcp_tools", "mcp_env":
+		return true
+	default:
+		return false
+	}
+}
+
 // Config is the top-level configuration loaded from models.json. An empty
 // Models or Defaults is omitted when encoded, so saving a Document never adds
 // a section the file did not have (#912); an absent section loads as empty.
@@ -202,10 +284,13 @@ type Config struct {
 	Providers map[string]ProviderConfig `json:"providers"`
 	Models    map[string]ModelConfig    `json:"models,omitempty"`
 	Defaults  map[string]string         `json:"defaults,omitempty"`
+	Golem     *GolemDefaults            `json:"golem,omitempty"`
 
-	// resolved is the private, nonserialized sidecar SecretMatcher reads:
-	// per provider, the values its api_key's ${NAME} references resolved
-	// to during the last successful finalize. Literal keys have no entry.
+	// resolved is the private, nonserialized sidecar SecretMatcher and
+	// provenance helpers read: per provider, either the values its api_key's
+	// ${NAME} references resolved to during finalize, or an OS credential
+	// store resolution record (fromStore: true). Pure literal keys have no
+	// entry.
 	resolved map[string]resolvedKey
 }
 
@@ -216,6 +301,8 @@ type resolvedKey struct {
 	effective  string
 	components []string
 	names      []string // variable names, never values, in reference order
+	hasLiteral bool     // true when the original template contained bytes outside ${NAME}
+	fromStore  bool     // true when effective was resolved from the OS credential store
 }
 
 // APIKeyRefNames returns the environment variable names the provider's
@@ -235,6 +322,43 @@ func (c *Config) APIKeyRefNames(provider string) []string {
 		return nil
 	}
 	return slices.Clone(rk.names)
+}
+
+// APIKeyHasLiteral reports whether provider's api_key contains any literal
+// text (either a plain-text literal key or a mixed literal/${NAME} template).
+// It returns false for keyless providers, pure ${NAME} templates, unknown
+// providers, or a nil Config. When a previously finalized record is stale
+// because api_key was mutated after finalize, any non-empty api_key fails
+// closed and reports true.
+func (c *Config) APIKeyHasLiteral(provider string) bool {
+	if c == nil {
+		return false
+	}
+	p, ok := c.Providers[provider]
+	if !ok || p.APIKey == "" {
+		return false
+	}
+	rk, ok := c.resolved[provider]
+	if !ok || rk.effective != p.APIKey {
+		return true
+	}
+	return rk.hasLiteral
+}
+
+// APIKeyFromStore reports whether provider's effective api_key was resolved
+// from the OS credential store (and has not been mutated since). It returns
+// false for keyless providers, literal keys, ${NAME} templates, unknown
+// providers, or a nil Config.
+func (c *Config) APIKeyFromStore(provider string) bool {
+	if c == nil {
+		return false
+	}
+	p, ok := c.Providers[provider]
+	if !ok || p.APIKey == "" {
+		return false
+	}
+	rk, ok := c.resolved[provider]
+	return ok && rk.fromStore && rk.effective == p.APIKey
 }
 
 // ErrConfigNotFound indicates that Default could not find a models.json file
@@ -660,27 +784,28 @@ func refuseKeyRefs(c *Config) error {
 // secret value. Only the provider api_key field uses this helper.
 // components holds each value lookup returned, and names the matching
 // variable names, in reference order; both are nil for a literal value and
-// on error.
-func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, bool)) (expanded string, components, names []string, err error) {
+// on error. hasLiteral reports whether any byte outside a ${NAME} reference
+// was present in value.
+func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, bool)) (expanded string, components, names []string, hasLiteral bool, err error) {
 	if !strings.Contains(value, "${") {
-		return value, nil, nil, nil
+		return value, nil, nil, value != "", nil
 	}
 	var b strings.Builder
 	for i := 0; i < len(value); {
 		if value[i] == '$' && i+1 < len(value) && value[i+1] == '{' {
 			rel := strings.IndexByte(value[i+2:], '}')
 			if rel < 0 {
-				return "", nil, nil, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key: malformed environment reference", providerName))
 			}
 			name := value[i+2 : i+2+rel]
 			if !validEnvName(name) {
-				return "", nil, nil, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key: malformed environment reference", providerName))
 			}
 			v, ok := lookup(name)
 			if !ok || v == "" {
-				return "", nil, nil, diagWrap(CodeKeyReferenceUnavailable, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceUnavailable, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key references unset or empty environment variable %q", providerName, name))
 			}
 			b.WriteString(v)
@@ -689,10 +814,11 @@ func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, b
 			i += 2 + rel + 1
 			continue
 		}
+		hasLiteral = true
 		b.WriteByte(value[i])
 		i++
 	}
-	return b.String(), components, names, nil
+	return b.String(), components, names, hasLiteral, nil
 }
 
 // validEnvName reports whether s is a POSIX-style environment identifier
@@ -752,7 +878,7 @@ func (cfg *Config) expandProviderAPIKeys(lookup func(string) (string, bool)) err
 	var resolved map[string]resolvedKey
 	for _, k := range keys {
 		p := cfg.Providers[k]
-		expanded, components, names, err := expandAPIKeyRefs(k, p.APIKey, memoLookup)
+		expanded, components, names, hasLiteral, err := expandAPIKeyRefs(k, p.APIKey, memoLookup)
 		if err != nil {
 			return err
 		}
@@ -762,7 +888,7 @@ func (cfg *Config) expandProviderAPIKeys(lookup func(string) (string, bool)) err
 			if resolved == nil {
 				resolved = make(map[string]resolvedKey)
 			}
-			resolved[k] = resolvedKey{effective: expanded, components: components, names: names}
+			resolved[k] = resolvedKey{effective: expanded, components: components, names: names, hasLiteral: hasLiteral}
 		}
 	}
 	cfg.resolved = resolved
@@ -1042,6 +1168,10 @@ func (cfg *Config) validate() error {
 		}
 	}
 
+	if err := cfg.validateGolemDefaults(); err != nil {
+		return err
+	}
+
 	// Enforce per-selector conflict invariants. Runs after the model loop
 	// so think_mode is already normalized.
 	if err := cfg.validateSelectorConflicts(); err != nil {
@@ -1061,6 +1191,48 @@ func (cfg *Config) validate() error {
 		}
 	}
 
+	return nil
+}
+
+// validateGolemDefaults validates the optional top-level "golem" advisory
+// defaults block purely from the config struct (no filesystem or env access).
+func (cfg *Config) validateGolemDefaults() error {
+	g := cfg.Golem
+	if g == nil {
+		return nil
+	}
+	if g.problem != "" {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem: %s", g.problem))
+	}
+	if g.DispatchRole != "" {
+		if _, ok := cfg.Models[g.DispatchRole]; !ok {
+			return diagWrap(CodeDefaultsInvalid, SubjectRole, g.DispatchRole,
+				fmt.Errorf("config: golem.dispatch_role references unknown role %q", g.DispatchRole))
+		}
+	}
+	if g.DelegateRole != "" {
+		if _, ok := cfg.Models[g.DelegateRole]; !ok {
+			return diagWrap(CodeDefaultsInvalid, SubjectRole, g.DelegateRole,
+				fmt.Errorf("config: golem.delegate_role references unknown role %q", g.DelegateRole))
+		}
+	}
+	if g.MaxSteps != nil && (*g.MaxSteps < 1 || *g.MaxSteps > maxGolemSteps) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.max_steps must be between 1 and %d", maxGolemSteps))
+	}
+	if g.EscalationProfile != "" && !profileid.Valid(g.EscalationProfile) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.escalation_profile: invalid profile id %q", profileid.TruncateForError(g.EscalationProfile)))
+	}
+	if g.WarnTokens != nil && *g.WarnTokens < 0 {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.warn_tokens must be >= 0"))
+	}
+	if g.WarnCostUSD != nil && (math.IsNaN(*g.WarnCostUSD) || math.IsInf(*g.WarnCostUSD, 0) || *g.WarnCostUSD < 0) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.warn_cost_usd must be a finite number >= 0"))
+	}
 	return nil
 }
 

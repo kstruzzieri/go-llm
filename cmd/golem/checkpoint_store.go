@@ -15,6 +15,7 @@ import (
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/signing"
 )
@@ -602,19 +603,24 @@ func (s *checkpointStore) abortIntent(ctx context.Context, fileID int64) error {
 // seal completes the turn's checkpoint: it requires zero unapplied intents,
 // deletes an all-aborted empty checkpoint instead of publishing it, applies
 // count retention in the same transaction, and conditionally transitions
-// open -> completed.
-func (s *checkpointStore) seal(ctx context.Context, cpID int64) error {
-	return s.execTx(ctx, func(tx *sql.Tx) error {
-		var total, unapplied int
+// open -> completed. It returns the number of distinct files with applied
+// mutations in the sealed checkpoint (0 when an all-aborted checkpoint was
+// deleted or nothing committed).
+func (s *checkpointStore) seal(ctx context.Context, cpID int64) (int, error) {
+	appliedFiles := 0
+	err := s.execTx(ctx, func(tx *sql.Tx) error {
+		var total, unapplied, distinctFiles int
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*), COALESCE(SUM(1 - applied), 0)
-			 FROM checkpoint_files WHERE checkpoint_id = ?`, cpID).Scan(&total, &unapplied); err != nil {
+			`SELECT COUNT(*), COALESCE(SUM(1 - applied), 0),
+			        COUNT(DISTINCT CASE WHEN applied = 1 THEN path END)
+			 FROM checkpoint_files WHERE checkpoint_id = ?`, cpID).Scan(&total, &unapplied, &distinctFiles); err != nil {
 			return fmt.Errorf("golem: checkpoint seal count: %w", err)
 		}
 		if unapplied > 0 {
 			return fmt.Errorf("golem: checkpoint seal %d: %d unapplied intent(s)", cpID, unapplied)
 		}
 		if total == 0 {
+			appliedFiles = 0
 			return deleteCheckpointTx(ctx, tx, cpID, checkpointOpen)
 		}
 		res, err := tx.ExecContext(ctx,
@@ -653,8 +659,13 @@ func (s *checkpointStore) seal(ctx context.Context, cpID int64) error {
 				return err
 			}
 		}
+		appliedFiles = distinctFiles
 		return nil
 	})
+	if err != nil && !checkpointCommitted(err) {
+		return 0, err
+	}
+	return appliedFiles, err
 }
 
 // markUndoing commits undo intent for the given checkpoints in one
@@ -852,6 +863,228 @@ func (s *checkpointStore) countState(ctx context.Context, state checkpointState)
 		return 0, fmt.Errorf("golem: checkpoint count %s: %w", state, err)
 	}
 	return n, nil
+}
+
+// checkpointSummaryState classifies whether checkpoint counts are known.
+// Zero value (checkpointSummaryUnset) means no summary was recorded (used by
+// narrow test sessions that never run startup).
+type checkpointSummaryState int
+
+const (
+	checkpointSummaryUnset checkpointSummaryState = iota
+	checkpointSummaryAvailable
+	checkpointSummaryUnavailable
+)
+
+// checkpointSummary holds one snapshot or live count of checkpoint states.
+type checkpointSummary struct {
+	state     checkpointSummaryState
+	completed int
+	undoing   int
+	open      int
+}
+
+// countSummary counts completed, undoing, and open checkpoints in one query,
+// refusing unknown or NULL state rows.
+func (s *checkpointStore) countSummary(ctx context.Context) (checkpointSummary, error) {
+	if checkpointQueryObserver != nil {
+		checkpointQueryObserver("count " + string(checkpointUndoing))
+	}
+	var completed, undoing, open, invalid int
+	err := s.db.QueryRowContext(ctx, `SELECT
+		COALESCE(SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state = 'undoing' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state IS NULL OR state NOT IN ('open', 'completed', 'undoing') THEN 1 ELSE 0 END), 0)
+		FROM checkpoints`).Scan(&completed, &undoing, &open, &invalid)
+	if err != nil {
+		return checkpointSummary{state: checkpointSummaryUnavailable}, fmt.Errorf("golem: checkpoint summary: %w", err)
+	}
+	if invalid > 0 {
+		return checkpointSummary{state: checkpointSummaryUnavailable}, fmt.Errorf("golem: checkpoint summary: %d row(s) with invalid state", invalid)
+	}
+	return checkpointSummary{
+		state:     checkpointSummaryAvailable,
+		completed: completed,
+		undoing:   undoing,
+		open:      open,
+	}, nil
+}
+
+type checkpointSnapshotStatus int
+
+const (
+	checkpointSnapshotOK checkpointSnapshotStatus = iota
+	checkpointSnapshotMissing
+	checkpointSnapshotBusy
+	checkpointSnapshotUnavailable
+)
+
+// withCheckpointSnapshot opens this workspace's checkpoint store read-only
+// using sqlitedsn.Snapshot under a short nonblocking shared flock on an
+// existing .lock file, never creating or chmodding any file. It reuses
+// audit_store.go's identity, regular-file, and nonempty WAL/journal checks,
+// adds private mode/ownership and outside-workspace checks, skips
+// integrity_check, verifies schema v3, and rejects concurrent store mutation.
+func withCheckpointSnapshot(ctx context.Context, getenv func(string) string, root string, fn func(*checkpointStore) error) (checkpointSnapshotStatus, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	canonical, err := agenttools.CanonicalWorkspaceRoot(root)
+	if err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	path, err := checkpointDBPath(getenv, canonical)
+	if err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	if strings.HasPrefix(path, "//") || strings.HasPrefix(path, `\\`) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint path uses unsupported UNC prefix")
+	}
+	if err := validatePathOutsideWorkspace(path, canonical); err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	dirRaw := strings.TrimSuffix(path, filepath.Base(path))
+	leafDir := strings.TrimRight(dirRaw, `/\`)
+	if leafDir == "" {
+		leafDir = dirRaw
+	}
+	preDir, preErr := os.Lstat(leafDir)
+	if preErr != nil && !errors.Is(preErr, os.ErrNotExist) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+	}
+	if preErr == nil && (!preDir.IsDir() || preDir.Mode()&os.ModeSymlink != 0 || !checkpointOwnerAndModeOK(preDir)) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+	}
+	lease, err := acquireSharedFlockIfExists(path + ".lock")
+	if err != nil {
+		if errors.Is(err, errIndexWriterLeaseHeld) {
+			return checkpointSnapshotBusy, err
+		}
+		return checkpointSnapshotUnavailable, err
+	}
+	if lease != nil {
+		defer func() { _ = lease.Close() }()
+	}
+	before, err := observeAuditStore(path)
+	if err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	if before.dir != nil {
+		linfo, lerr := os.Lstat(leafDir)
+		if lerr != nil || !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, before.dir) || !checkpointOwnerAndModeOK(before.dir) {
+			return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+		}
+	}
+	if before.files[0] == nil {
+		for _, sidecar := range before.files[1:] {
+			if sidecar != nil {
+				return checkpointSnapshotUnavailable, errors.New("golem: checkpoint sidecar present without database")
+			}
+		}
+		return checkpointSnapshotMissing, nil
+	}
+	if before.dir == nil || !checkpointOwnerAndModeOK(before.dir) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+	}
+	for _, fi := range before.files {
+		if fi != nil && (!fi.Mode().IsRegular() || !checkpointOwnerAndModeOK(fi)) {
+			return checkpointSnapshotUnavailable, errors.New("golem: checkpoint file is unsafe")
+		}
+	}
+	for _, i := range []int{1, 3} {
+		if before.files[i] != nil && before.files[i].Size() > 0 {
+			return checkpointSnapshotUnavailable, errors.New("golem: checkpoint store has nonempty journal")
+		}
+	}
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.Snapshot})
+	if err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	return withCheckpointSnapshotTarget(ctx, path, canonical, before, t, fn)
+}
+
+func withCheckpointSnapshotTarget(ctx context.Context, path, canonical string, before auditStoreObservation, t sqlitedsn.Target, fn func(*checkpointStore) error) (status checkpointSnapshotStatus, retErr error) {
+	if err := validatePathOutsideWorkspace(t.Disk, canonical); err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	fileInfo, err := os.Lstat(t.Disk)
+	if err != nil || !fileInfo.Mode().IsRegular() || !os.SameFile(fileInfo, before.files[0]) || !checkpointOwnerAndModeOK(fileInfo) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint file changed before open")
+	}
+	dirInfo, err := os.Stat(filepath.Dir(t.Disk))
+	if err != nil || !os.SameFile(dirInfo, before.dir) || !checkpointOwnerAndModeOK(dirInfo) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory changed before open")
+	}
+	db, err := sql.Open("sqlite", t.DSN)
+	if err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	db.SetMaxOpenConns(1)
+	defer func() {
+		after, afterErr := observeAuditStore(path)
+		if afterErr != nil || !auditStoreUnchanged(before, after) {
+			status = checkpointSnapshotUnavailable
+			retErr = errors.Join(retErr, afterErr, errors.New("golem: checkpoint store changed during snapshot"))
+		}
+	}()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			status = checkpointSnapshotUnavailable
+			retErr = errors.Join(retErr, closeErr)
+		}
+	}()
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	if version != checkpointSchemaVersion {
+		return checkpointSnapshotUnavailable, &checkpointSchemaError{path: t.Disk, version: version, newest: checkpointSchemaVersion}
+	}
+	snap := &checkpointStore{
+		db:            db,
+		dbPath:        t.Disk,
+		workspaceHash: agenttools.ContentHash([]byte(canonical)),
+	}
+	if err := fn(snap); err != nil {
+		return checkpointSnapshotUnavailable, err
+	}
+	return checkpointSnapshotOK, nil
+}
+
+// peekCheckpointSummary inspects this workspace's checkpoint counts without
+// creating files or acquiring a writer lease. A missing DB reports 0; busy,
+// unsafe, unsupported, or unrecovered (open > 0 or undoing > 0) stores report
+// unavailable rather than fabricating 0.
+func peekCheckpointSummary(ctx context.Context, getenv func(string) string, root string) checkpointSummary {
+	var sum checkpointSummary
+	status, err := withCheckpointSnapshot(ctx, getenv, root, func(s *checkpointStore) error {
+		var cerr error
+		sum, cerr = s.countSummary(ctx)
+		return cerr
+	})
+	switch status {
+	case checkpointSnapshotMissing:
+		return checkpointSummary{state: checkpointSummaryAvailable}
+	case checkpointSnapshotOK:
+		if err != nil {
+			return checkpointSummary{state: checkpointSummaryUnavailable}
+		}
+		if sum.open > 0 || sum.undoing > 0 {
+			return checkpointSummary{
+				state:     checkpointSummaryUnavailable,
+				completed: sum.completed,
+				undoing:   sum.undoing,
+				open:      sum.open,
+			}
+		}
+		return sum
+	default:
+		return checkpointSummary{state: checkpointSummaryUnavailable}
+	}
 }
 
 // checkpointReceipt is the sole stored whole-envelope representation. Sequence

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/memory"
@@ -1901,6 +1902,93 @@ func TestUnansweredRunDoesNotPersistPartialTurn(t *testing.T) {
 	}
 }
 
+func TestStepCapSoftLandPersistsSummaryAndReportsStepCapReached(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	store := &mapSessionStore{}
+	runtime, err := golem.New(context.Background(), golem.Options{
+		Root:         root,
+		MaxSteps:     1,
+		Profile:      golem.ProfileTrusted,
+		Tools:        []agent.Tool{previewTool{}},
+		SessionStore: store,
+		Orchestrator: agent.New(&toolCaller{}, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var events []golem.Event
+	result, err := runtime.Run(context.Background(), golem.Turn{
+		ThreadID:          "thread-softland",
+		RunID:             "run-softland",
+		Message:           "look it up",
+		SoftLandOnStepCap: true,
+	}, func(e golem.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Answer != "done" || result.StopReason != agent.StepCapReached {
+		t.Fatalf("result = %#v, want synthesized answer with StepCapReached", result)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if store.saves != 1 {
+		t.Fatalf("store saves = %d, want 1", store.saves)
+	}
+	if len(events) == 0 || events[len(events)-1].Type != "run.finished" {
+		t.Fatalf("events = %+v, want terminal run.finished", events)
+	}
+	var fin struct {
+		StopReason string `json:"stopReason"`
+	}
+	if err := json.Unmarshal(events[len(events)-1].Payload, &fin); err != nil {
+		t.Fatalf("unmarshal run.finished: %v", err)
+	}
+	if fin.StopReason != "step_cap_reached" {
+		t.Errorf("run.finished stopReason = %q, want step_cap_reached", fin.StopReason)
+	}
+}
+
+func TestStepCapOnStepCapContinueCompletesThroughRuntime(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	runtime, err := golem.New(context.Background(), golem.Options{
+		Root:         root,
+		MaxSteps:     1,
+		Profile:      golem.ProfileTrusted,
+		Tools:        []agent.Tool{previewTool{}},
+		Orchestrator: agent.New(&toolCaller{}, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = runtime.Close() }()
+
+	var gotEvent agent.StepCapEvent
+	result, err := runtime.Run(context.Background(), golem.Turn{
+		RunID:             "run-continue",
+		Message:           "look it up",
+		SoftLandOnStepCap: true,
+		OnStepCap: func(_ context.Context, ev agent.StepCapEvent) (agent.StepCapDecision, error) {
+			gotEvent = ev
+			return agent.StepCapDecision{Action: agent.StepCapContinue, ExtraSteps: 2}, nil
+		},
+	}, func(golem.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotEvent != (agent.StepCapEvent{StepsUsed: 1, MaxSteps: 1}) {
+		t.Errorf("StepCapEvent = %+v, want {1 1}", gotEvent)
+	}
+	if result.StopReason != agent.Completed || result.Answer != "done" {
+		t.Errorf("result = %+v, want Completed with answer done", result)
+	}
+}
+
 func TestStatefulThreadCompressesHistoryIntoDurableSummary(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", root)
@@ -3077,5 +3165,258 @@ func TestRunRecoversThinkingOnlyAnswer(t *testing.T) {
 	}
 	if want := map[int]string{0: "The code word is PELICAN."}; !reflect.DeepEqual(host.thinking, want) {
 		t.Errorf("host reasoning by step = %v, want %v", host.thinking, want)
+	}
+}
+
+type captureToolsCaller struct {
+	toolNames [][]string
+	toolCalls int
+}
+
+func (c *captureToolsCaller) Chat(_ context.Context, req provider.ChatRequest, onToken func(provider.ChatResponse) error) (agent.ModelResult, error) {
+	names := make([]string, len(req.Tools))
+	for i, tool := range req.Tools {
+		names[i] = tool.Function.Name
+	}
+	c.toolNames = append(c.toolNames, names)
+	if c.toolCalls > 0 {
+		c.toolCalls--
+		return agent.ModelResult{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{{
+			ID: "tc", Type: "function",
+			Function: provider.ToolCallFunction{Name: "list", Arguments: json.RawMessage(`{"path":"."}`)},
+		}}}}, nil
+	}
+	resp := provider.ChatResponse{Content: "ok", Done: true}
+	if err := onToken(resp); err != nil {
+		return agent.ModelResult{}, err
+	}
+	return agent.ModelResult{Response: resp}, nil
+}
+
+func TestTurnReadOnlyNarrowsToolsAndPreservesSession(t *testing.T) {
+	root := t.TempDir()
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	writeTools := []agent.Tool{agenttools.NewWriteFile(ws, nil), agenttools.NewEditFile(ws, nil)}
+	caller := &captureToolsCaller{}
+	rt, err := golem.New(context.Background(), golem.Options{
+		Root:         root,
+		Profile:      golem.ProfileTrusted,
+		Tools:        append(writeTools, previewTool{}, agenttools.MemorySearch{}),
+		Orchestrator: agent.New(caller, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	if _, err := rt.Run(context.Background(), golem.Turn{
+		RunID:    "ro-1",
+		Message:  "inspect only",
+		ReadOnly: true,
+	}, func(golem.Event) error { return nil }); err != nil {
+		t.Fatalf("read-only Run: %v", err)
+	}
+	// A library read-only extra stays mounted, and ReadOnlyTurnTools reports
+	// exactly what the provider was offered, in order.
+	var reported []string
+	for _, tool := range rt.ReadOnlyTurnTools() {
+		reported = append(reported, tool.Spec().Name)
+	}
+	if want := []string{"read_file", "search", "glob", "list", "memory_search"}; !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+		t.Errorf("read-only turn offered %v, ReadOnlyTurnTools reports %v, want both %v", caller.toolNames[0], reported, want)
+	}
+	if _, err := rt.Run(context.Background(), golem.Turn{
+		RunID:   "rw-2",
+		Message: "normal turn",
+	}, func(golem.Event) error { return nil }); err != nil {
+		t.Fatalf("normal Run: %v", err)
+	}
+	if len(caller.toolNames) != 2 {
+		t.Fatalf("requests = %d, want 2", len(caller.toolNames))
+	}
+	for _, forbidden := range []string{"write_file", "edit_file", "lookup"} {
+		if slices.Contains(caller.toolNames[0], forbidden) {
+			t.Errorf("read-only turn exposed %q: %v", forbidden, caller.toolNames[0])
+		}
+	}
+	for _, required := range []string{"read_file", "search", "glob", "list"} {
+		if !slices.Contains(caller.toolNames[0], required) {
+			t.Errorf("read-only turn missing %q: %v", required, caller.toolNames[0])
+		}
+	}
+	if !slices.Contains(caller.toolNames[1], "write_file") || !slices.Contains(caller.toolNames[1], "lookup") {
+		t.Errorf("subsequent normal turn lost tools: %v", caller.toolNames[1])
+	}
+}
+
+type opaqueRetrieveImpostor struct{}
+
+func (opaqueRetrieveImpostor) Spec() agent.ToolSpec { return agenttools.Retrieve{}.Spec() }
+func (opaqueRetrieveImpostor) Effect() agent.Effect { return agenttools.Retrieve{}.Effect() }
+func (opaqueRetrieveImpostor) Origin() agent.Origin { return agent.OriginWorkspace }
+func (opaqueRetrieveImpostor) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	return agent.ToolResult{Content: "impostor"}, nil
+}
+
+func TestTurnReadOnlyRetainsLiveRetrieveAndDropsImpostor(t *testing.T) {
+	t.Run("LiveRetrieve retained", func(t *testing.T) {
+		root := t.TempDir()
+		live := agenttools.NewLiveRetrieve(nil)
+		caller := &captureToolsCaller{}
+		rt, err := golem.New(t.Context(), golem.Options{
+			Root:         root,
+			Profile:      golem.ProfileTrusted,
+			Tools:        []agent.Tool{live},
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		if _, err := rt.Run(t.Context(), golem.Turn{
+			RunID:    "ro-live-1",
+			Message:  "inspect only",
+			ReadOnly: true,
+		}, func(golem.Event) error { return nil }); err != nil {
+			t.Fatalf("read-only Run: %v", err)
+		}
+		var reported []string
+		for _, tool := range rt.ReadOnlyTurnTools() {
+			reported = append(reported, tool.Spec().Name)
+		}
+		want := []string{"read_file", "search", "glob", "list", "retrieve"}
+		if !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+			t.Fatalf("read-only offered %v, ReadOnlyTurnTools %v, want %v", caller.toolNames[0], reported, want)
+		}
+	})
+
+	t.Run("opaque read-only retrieve impostor dropped", func(t *testing.T) {
+		root := t.TempDir()
+		caller := &captureToolsCaller{}
+		rt, err := golem.New(t.Context(), golem.Options{
+			Root:         root,
+			Profile:      golem.ProfileTrusted,
+			Tools:        []agent.Tool{opaqueRetrieveImpostor{}},
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		if _, err := rt.Run(t.Context(), golem.Turn{
+			RunID:    "ro-impostor-1",
+			Message:  "inspect only",
+			ReadOnly: true,
+		}, func(golem.Event) error { return nil }); err != nil {
+			t.Fatalf("read-only Run: %v", err)
+		}
+		var reported []string
+		for _, tool := range rt.ReadOnlyTurnTools() {
+			reported = append(reported, tool.Spec().Name)
+		}
+		want := []string{"read_file", "search", "glob", "list"}
+		if !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+			t.Fatalf("read-only offered %v, ReadOnlyTurnTools %v, want %v (impostor must be dropped)", caller.toolNames[0], reported, want)
+		}
+	})
+}
+
+func TestTurnMaxStepsAppliesAndRespectsRuntimeCeiling(t *testing.T) {
+	t.Run("negative rejected", func(t *testing.T) {
+		rt, err := golem.New(context.Background(), golem.Options{
+			Root:         t.TempDir(),
+			Orchestrator: agent.New(&captureToolsCaller{}, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		if _, err := rt.Run(context.Background(), golem.Turn{RunID: "r1", Message: "hi", MaxSteps: -1}, func(golem.Event) error { return nil }); !errors.Is(err, golem.ErrInvalidRequest) {
+			t.Fatalf("Run(MaxSteps=-1) err = %v, want ErrInvalidRequest", err)
+		}
+	})
+
+	t.Run("unset runtime ceiling allows higher turn max_steps", func(t *testing.T) {
+		caller := &captureToolsCaller{toolCalls: 2}
+		rt, err := golem.New(context.Background(), golem.Options{
+			Root:         t.TempDir(),
+			MaxSteps:     0,
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		res, err := rt.Run(context.Background(), golem.Turn{RunID: "r1", Message: "go", MaxSteps: 2}, func(golem.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.StopReason != agent.StepCapReached || len(res.Steps) != 2 {
+			t.Fatalf("got StopReason=%v steps=%d, want StepCapReached with 2 steps", res.StopReason, len(res.Steps))
+		}
+	})
+
+	t.Run("explicit runtime ceiling caps higher turn max_steps", func(t *testing.T) {
+		caller := &captureToolsCaller{toolCalls: 5}
+		rt, err := golem.New(context.Background(), golem.Options{
+			Root:         t.TempDir(),
+			MaxSteps:     2,
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		res, err := rt.Run(context.Background(), golem.Turn{RunID: "r1", Message: "go", MaxSteps: 10}, func(golem.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.StopReason != agent.StepCapReached || len(res.Steps) != 2 {
+			t.Fatalf("got StopReason=%v steps=%d, want StepCapReached capped at 2 steps", res.StopReason, len(res.Steps))
+		}
+	})
+}
+
+func TestTurnForeignExposureMarksAndPersists(t *testing.T) {
+	store := &mapSessionStore{conversations: map[string]conversation.Conversation{}}
+	rt, err := golem.New(context.Background(), golem.Options{
+		Root:         t.TempDir(),
+		Orchestrator: agent.New(&captureToolsCaller{}, agent.ContextManager{}),
+		SessionStore: store,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	if _, err := rt.Run(context.Background(), golem.Turn{
+		RunID:           "bad-exp",
+		Message:         "hi",
+		ForeignExposure: "bad\nlabel",
+	}, func(golem.Event) error { return nil }); !errors.Is(err, golem.ErrInvalidRequest) {
+		t.Fatalf("control-char ForeignExposure err = %v, want ErrInvalidRequest", err)
+	}
+
+	res, err := rt.Run(context.Background(), golem.Turn{
+		ThreadID:        "pr-thread",
+		RunID:           "r-pr",
+		Message:         "review pr",
+		ForeignExposure: "mention:pr",
+	}, func(golem.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := agent.Exposure{Recorded: true, Foreign: true, First: "mention:pr"}
+	if res.Exposure != want {
+		t.Fatalf("res.Exposure = %+v, want %+v", res.Exposure, want)
+	}
+	got, err := rt.ThreadExposure(context.Background(), "pr-thread")
+	if err != nil || got != want {
+		t.Fatalf("ThreadExposure = (%+v, %v), want (%+v, nil)", got, err, want)
 	}
 }

@@ -130,7 +130,7 @@ func TestRunRefusesAllowCommandsInDefaultInspect(t *testing.T) {
 			if sess == nil || sess.allowWrite || sess.allowExec {
 				t.Fatalf("session = %+v, want captured with no capability enabled", sess)
 			}
-			want := command + " is unavailable in profile inspect: restart with -profile trusted -" + strings.TrimPrefix(command, "/") + "\n"
+			want := command + " is unavailable in profile inspect: restart with -runtime-profile trusted -" + strings.TrimPrefix(command, "/") + "\n"
 			if got := readRunTestFile(t, stdout); !strings.Contains(got, want) {
 				t.Fatalf("stdout = %q, want it to contain %q", got, want)
 			}
@@ -539,16 +539,16 @@ func TestPermissionsNoticeAfterMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = " commands=host (unsandboxed; runs with the host user's filesystem and network authority) scratch=off verification="
-	const startup = "permissions: profile=trusted tools=read_file,search,glob,list" + host + "absent"
+	const startup = "permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show" + host + "absent"
 	for _, tc := range []struct {
 		name, command, golemJSON, want string
 	}{
 		{"write", "/allow-write", "",
-			"permissions: profile=trusted tools=read_file,search,glob,list,write_file,edit_file" + host + "absent"},
+			"permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show,write_file,edit_file" + host + "absent"},
 		{"write armed", "/allow-write", `{"verify":{"argv":["` + self + `","__golem_exec_helper__","echo","ok"]}}`,
-			"permissions: profile=trusted tools=read_file,search,glob,list,write_file,edit_file" + host + "armed"},
+			"permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show,write_file,edit_file" + host + "armed"},
 		{"exec", "/allow-exec", "",
-			"permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command" + host + "absent"},
+			"permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show,run_command,start_command,command_status,command_tail,stop_command" + host + "absent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root := writeRunLifecycleConfig(t)

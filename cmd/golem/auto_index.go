@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -48,25 +46,74 @@ func probeAutoIndexEmbedder(ctx context.Context, embedder rag.Embedder, model st
 // set: expectedVectorSpaces(cfg) and embeddingChain(cfg) return the identical
 // chain, so no separate expected field is carried.
 type autoIndexJob struct {
-	root        string
-	dbPath      string
-	workspaceID string
-	cfg         *config.Config
-	router      *provider.Router
-	embedder    rag.Embedder
-	embChain    []string
-	weighter    rag.BehavioralWeighter
-	progressive bool
-	summarize   rag.SourceSummaryGenerator
-	recorder    *evidenceRecorder // -grounding evidence capture; nil => no capture
-	usage       *usageLedger      // query embeddings of each published generation; nil records nothing
-	ready       *readyRetrieve
-	notice      func(string)
+	root          string
+	dbPath        string
+	workspaceID   string
+	cfg           *config.Config
+	router        *provider.Router
+	embedder      rag.Embedder
+	probeEmbedder rag.Embedder // unwrapped embedder for probe after turnGate admission (#946)
+	embChain      []string
+	weighter      rag.BehavioralWeighter
+	progressive   bool
+	summarize     rag.SourceSummaryGenerator
+	recorder      *evidenceRecorder // -grounding evidence capture; nil => no capture
+	usage         *usageLedger      // query embeddings of each published generation; nil records nothing
+	ready         *readyRetrieve
+	gate          *turnGate // optional same-host contention coordinator (#946)
+	// yield, when set, reports whether an unreachable embedding server should
+	// end the job quietly because a deferred preflight will start it again.
+	yield  func() bool
+	notice func(string)
 
 	// openRetriever is a test seam: nil selects the real buildGatedRetriever
 	// over cfg/router; tests inject a fake because buildGatedRetriever needs
 	// a live provider router to construct the query-time chain embedder.
 	openRetriever func(context.Context, string) (*retrievalReader, vsDecision, rag.StoreStats, error)
+}
+
+// indexTarget is the provider side of an auto-index run, the part a /use
+// switch replaces: the bundle's config and router, the embedding chain, the
+// -grounding recorder and the -progressive summarizer.
+type indexTarget struct {
+	cfg       *config.Config
+	router    *provider.Router
+	embChain  []string
+	usage     *usageLedger
+	recorder  *evidenceRecorder
+	summarize rag.SourceSummaryGenerator
+}
+
+// autoIndexRunner owns the session's one background index job. launch starts a
+// job and returns its cancel-and-join. Used from the session goroutine only.
+type autoIndexRunner struct {
+	launch func(indexTarget) (stop func())
+	halt   func()
+	target indexTarget // what the last job ran over
+}
+
+// start replaces the running job, if any, with one over t.
+func (r *autoIndexRunner) start(t indexTarget) {
+	r.stop()
+	r.target = t
+	r.halt = r.launch(t)
+}
+
+// restart runs the last job again. Safe on nil and when none ever ran.
+func (r *autoIndexRunner) restart() {
+	if r == nil || r.halt == nil {
+		return
+	}
+	r.start(r.target)
+}
+
+// stop cancels and joins the running job. Safe on nil and when none runs.
+func (r *autoIndexRunner) stop() {
+	if r == nil || r.halt == nil {
+		return
+	}
+	r.halt()
+	r.halt = nil
 }
 
 // runAutoIndex acquires the workspace writer lease, probes the actual vector
@@ -82,31 +129,35 @@ func runAutoIndex(ctx context.Context, job autoIndexJob) {
 
 // executeAutoIndex retains internal causes separately from safe public notices.
 func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
-	// failAs renders a failure: the human line from cause's failure view, so
-	// a path error reads its errno words only (a failed walk or .gitignore
-	// read names a workspace path, F41), and the message served to the model
-	// from modelErr's text, as it always was.
-	failAs := func(cause, modelErr error) {
+	// fail renders the human notice from cause's failure view so a path error
+	// reads its errno words only (F41). Model-facing retrieval observations
+	// stay fixed and library-owned inside agenttools.LiveRetrieve (#972).
+	fail := func(cause error) error {
 		if ctx.Err() != nil {
-			return
+			return cause
 		}
 		why := describeFailure(cause).line("the index run failed")
 		if job.ready.hasReader() {
 			// The outcome only: a pointer published before the failure, or a
 			// retirement, decides at retrieval which index (if any) serves.
 			job.notice("warning: automatic workspace index refresh failed: " + why)
-			return
+			return cause
 		}
-		job.ready.markFailed("retrieve: the workspace auto-index failed (" + indexDiagnostic(modelErr.Error()) + "); " +
-			"use read_file, search, glob, and list instead.")
+		job.ready.markFailed()
 		job.notice("warning: automatic workspace index failed: " + why + "; using file and search tools")
-	}
-	fail := func(err error) error {
-		failAs(err, err)
-		return err
+		return cause
 	}
 	if len(job.embChain) == 0 {
 		return fail(errors.New("no embedding chain configured"))
+	}
+	if job.gate != nil {
+		job.gate.SetBackgroundRunning(true)
+		defer job.gate.SetBackgroundRunning(false)
+		// Defer the entire initial auto-index job before acquiring the writer
+		// lease or starting the 30s embed probe timeout (#946).
+		if err := job.gate.WaitStartupQuiet(ctx); err != nil {
+			return err
+		}
 	}
 	contended := false
 	lease, err := acquireIndexWriterLease(job.dbPath)
@@ -131,20 +182,38 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		return nil
 	}
 	// Probe before any filesystem scan: failure preserves the active generation.
-	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, job.embedder, job.embChain[0])
+	// Acquire the turnGate slot BEFORE starting autoIndexProbeTimeout (30s) so
+	// waiting behind an active foreground turn + cooldown cannot expire the probe (#946).
+	probeEmb := job.probeEmbedder
+	if probeEmb == nil {
+		probeEmb = job.embedder
+	}
+	var releaseProbe func()
+	if job.gate != nil && job.probeEmbedder != nil {
+		var gerr error
+		releaseProbe, gerr = job.gate.AcquireBackground(ctx)
+		if gerr != nil {
+			return gerr
+		}
+	}
+	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, probeEmb, job.embChain[0])
+	if releaseProbe != nil {
+		releaseProbe()
+	}
 	if err != nil {
+		if ctx.Err() == nil && job.yield != nil && job.yield() {
+			return err
+		}
 		return fail(err)
 	}
 
 	job.ready.mu.RLock()
 	affectedReader := job.ready.reader
 	job.ready.mu.RUnlock()
-	var buf bytes.Buffer
 	built, err := buildIndexGeneration(ctx, generationBuildOptions{
 		root: job.root, dbPath: job.dbPath, workspaceID: job.workspaceID,
 		requestedModel: job.embChain[0], actualVectorSpace: actualVectorSpace,
-		// buf takes today's line bytes for the model's text; the human lines are not shown.
-		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: io.Discard, modelOut: &buf,
+		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: io.Discard,
 	})
 	failBuilt := func(cause error, retire bool) error {
 		if !built.index.policyAffected {
@@ -178,10 +247,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	if err != nil {
 		if !built.index.policyAffected {
-			// The model keeps the first line of today's bytes executeIndex
-			// wrote to modelOut; the human line reads only the original tree.
-			failAs(err, errors.New(autoIndexFailReason(&buf, err)))
-			return err
+			return fail(err)
 		}
 		return failBuilt(err, false) // builder already attempted retirement
 	}
@@ -206,7 +272,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		return failBuilt(errors.Join(err, reader.closeAfterDrain()), true)
 	}
 	line := autoIndexReadyLine(built.sidecar, openedStats)
-	if !job.ready.install(reader, line) || ctx.Err() != nil {
+	if !job.ready.install(reader) || ctx.Err() != nil {
 		return nil
 	}
 	job.notice(line)
@@ -267,7 +333,7 @@ func adoptActiveGeneration(ctx context.Context, job autoIndexJob) bool {
 	}
 	reader.bindGeneration(job.dbPath, job.workspaceID, gen)
 	line := autoGenerationLine(gen.metadata, stats)
-	if !job.ready.install(reader, line) || ctx.Err() != nil {
+	if !job.ready.install(reader) || ctx.Err() != nil {
 		return true
 	}
 	job.notice(line)
@@ -283,19 +349,4 @@ func autoIndexReadyLine(sc indexSidecar, stats rag.StoreStats) string {
 	}
 	return fmt.Sprintf("retrieve: auto-index ready, %d sources, %s, updated %s",
 		stats.TotalSources, displayField(sc.VectorSpaceID), displayField(sc.IndexedAt))
-}
-
-// autoIndexFailReason caps the background failure reason to one line: the
-// first useful line of executeIndex's model-facing bytes (modelOut), else the
-// exit error.
-func autoIndexFailReason(buf *bytes.Buffer, exitErr error) string {
-	for _, line := range strings.Split(buf.String(), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			return line
-		}
-	}
-	if exitErr != nil {
-		return exitErr.Error()
-	}
-	return "index failed"
 }

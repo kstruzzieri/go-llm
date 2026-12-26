@@ -38,15 +38,29 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
+	opCtx, cancel := interruptContext(ctx, sess.interrupts)
+	defer cancel()
 	resolveValue := value
 	if value == "default" {
 		resolveValue = ""
-	} else if sess.thinkModels == nil {
-		_, _ = fmt.Fprintln(out, "think: model configuration unavailable")
-		return
+	} else {
+		endTurn, gateErr := sess.turnGate.BeginTurn(opCtx)
+		if gateErr != nil {
+			_, _ = fmt.Fprintln(out, "think: "+describeFailure(gateErr).line("the thinking setting was not changed"))
+			return
+		}
+		defer endTurn()
+		if err := sess.ensurePreflight(opCtx, out); err != nil {
+			reportLazyPreflightError(opCtx, out, sess, err)
+			return
+		}
+		if sess.thinkModels == nil {
+			_, _ = fmt.Fprintln(out, "think: model configuration unavailable")
+			return
+		}
 	}
-	resolved, ignored, err := resolveThinkOptions(ctx, sess.thinkModels, sess.selection.chain, resolveValue)
-	if err := ctx.Err(); err != nil {
+	resolved, ignored, err := resolveThinkOptions(opCtx, sess.thinkModels, sess.selection.chain, resolveValue)
+	if err := opCtx.Err(); err != nil {
 		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}

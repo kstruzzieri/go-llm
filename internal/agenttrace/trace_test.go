@@ -300,6 +300,40 @@ func TestTraceRequestRecoverThinkingOnlyAnswer(t *testing.T) {
 	}
 }
 
+// #947: the soft-landing opt-in round-trips through a trace, and a trace
+// without it omits the key so pre-#947 traces stay byte-identical.
+func TestTraceRequestSoftLandOnStepCap(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		rec := BuildTrace(TraceMeta{Goal: "g", SoftLandOnStepCap: on}, sampleResult(), "completed", false, nil)
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys struct {
+			Request map[string]json.RawMessage `json:"request"`
+		}
+		var back struct {
+			Request TraceRequest `json:"request"`
+		}
+		if err := json.Unmarshal(raw, &keys); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &back); err != nil {
+			t.Fatal(err)
+		}
+		if back.Request.SoftLandOnStepCap != on {
+			t.Errorf("on=%v: round-tripped opt-in = %v", on, back.Request.SoftLandOnStepCap)
+		}
+		got, present := keys.Request["soft_land_on_step_cap"]
+		if on && string(got) != "true" {
+			t.Errorf("on: request key = %s (present %v), want true", got, present)
+		}
+		if !on && present {
+			t.Errorf("off: request carries soft_land_on_step_cap = %s, want the key omitted", got)
+		}
+	}
+}
+
 // routedTraceFixture writes a real trace for a result whose step and delegate
 // tool call carry distinct route attempts, and returns the file bytes with the
 // original attempt slices.

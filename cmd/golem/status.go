@@ -54,18 +54,27 @@ func handleStatus(out io.Writer, sess *replSession) {
 
 // statusDetails are /status's details: the fixed startup details, the live
 // ones, then the current session, project context, retrieval, thinking,
-// input ceiling (a safe fallback is a problem instead), last routed model
+// input ceiling (a default ceiling is a problem instead), last routed model
 // and permissions. Never the start details.
 func statusDetails(sess *replSession, v *startupView) []string {
 	d := slices.Concat(v.fixed(sess.selection.checkOutcomes), liveDetails(sess, false))
+	if sess.activeProfileID != "" {
+		d = append(d, "model profile: "+string(sess.activeProfileID))
+	}
+	if sess.mode != "" {
+		d = append(d, "permission mode: "+modeStatusSummary(sess))
+	}
 	if sess.session != nil {
 		d = append(d, "session: "+displayField(sess.session.id))
 	} else {
 		d = append(d, "session: persistence off")
 	}
 	d = append(d, projectContextStatus(sess), retrieveStatus(sess), formatThinkOptions(sess.runtime.ModelOptions()))
-	if src := sess.selection.ceilingSource; src == inputCeilingExplicit || src == inputCeilingChainMinimum {
+	if src := sess.selection.ceilingSource; src == inputCeilingExplicit || src == inputCeilingChainMinimum || src == inputCeilingPending {
 		d = append(d, inputCeilingResolution{ceiling: sess.runtime.Budget().InputCeiling, source: src}.line())
+	}
+	if lp := sess.lazyPreflight; lp.pending() && !lp.chainReported {
+		d = append(d, "model servers and tool support: checked before the first goal")
 	}
 	last := sess.lastModel
 	if last == "" {
@@ -111,12 +120,32 @@ func retrieveStatus(sess *replSession) string {
 		return "retrieve: off"
 	}
 	state, hasReader := sess.retrieval.snapshot()
+	phase := sess.turnGate.Phase()
 	text := "unavailable"
 	switch {
 	case state == retrieveWarming:
-		text = "warming"
+		switch phase {
+		case autoIndexPhaseNone:
+			text = "warming"
+			if lp := sess.lazyPreflight; lp.pending() && lp.indexYielded.Load() {
+				text = "warming (deferred until the first goal)"
+			}
+		case autoIndexPhasePaused:
+			text = "warming (paused during turn)"
+		case autoIndexPhaseDeferred:
+			text = "warming (deferred until idle)"
+		default:
+			text = "warming"
+		}
 	case state == retrieveReady && hasReader:
-		text = "ready"
+		switch phase {
+		case autoIndexPhasePaused, autoIndexPhaseDeferred:
+			text = "ready (refresh deferred)"
+		case autoIndexPhaseActive:
+			text = "ready (refreshing)"
+		default:
+			text = "ready"
+		}
 	}
 	if sess.retrievalExplicit {
 		text += " (explicit -rag-db)"
@@ -133,11 +162,12 @@ func statusAttention(style consoleStyle, sess *replSession, v *startupView) stri
 	rf := sess.repairFacts()
 	sel := sess.selection
 	var ceiling *attentionEntry
-	if sel.ceilingSource == inputCeilingSafeFallback {
+	if sel.ceilingSource == inputCeilingDefault {
 		e := inputCeilingResolution{
-			ceiling: sess.runtime.Budget().InputCeiling, source: inputCeilingSafeFallback,
+			ceiling: sess.runtime.Budget().InputCeiling, source: inputCeilingDefault,
 			fallbackReason: sel.ceilingReason, fallbackSelectors: sel.ceilingSelectors,
-			failedLookups: sel.ceilingFailedLookups, explicitReserve: sel.ceilingExplicitReserve,
+			failedLookups: sel.ceilingFailedLookups, hasUsableWindow: sel.ceilingHasUsableWindow,
+			explicitReserve: sel.ceilingExplicitReserve,
 		}.problem(rf)
 		ceiling = &e
 	}

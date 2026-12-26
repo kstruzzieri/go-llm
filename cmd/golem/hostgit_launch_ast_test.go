@@ -28,11 +28,9 @@ var launchAPIs = map[string][]string{
 // classified here, which means routing it through hostGitCommand or
 // reviewing it as deliberately non-git.
 var allowedLaunches = map[string]int{
-	"hostGitCommand exec.CommandContext":   1,
-	"hostGitCommand Path assignment":       1, // pins the resolved git path
-	"requireHostGit exec.CommandContext":   1, // the --version probe
-	"requireHostGit Args assignment":       1, // probe.Args[0] = path, the real argv[0]
 	"runEditorProcess exec.CommandContext": 1,
+	"runGHCommand exec.CommandContext":     1, // bounded argv-first @pr:<num> fetch
+	"runGHCommand Path assignment":         1, // pins the resolved gh path outside workspace
 }
 
 // canonPkg names each API group in records, whatever the local import alias.

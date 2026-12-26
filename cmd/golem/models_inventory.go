@@ -25,14 +25,7 @@ import (
 // also not a binding -- configview.Build projects authored defaults only, so
 // a config that never writes defaults.planning shows no planning row.
 func golemViewRequirements() map[string]provider.Capability {
-	return map[string]provider.Capability{
-		"agent":      agent.ModelCallCapabilities(true),
-		"planning":   agent.ModelCallCapabilities(true),
-		"chat":       agent.ModelCallCapabilities(false),
-		"analysis":   agent.ModelCallCapabilities(false),
-		"embedding":  provider.CapEmbed,
-		"completion": provider.CapGenerate | provider.CapInsert,
-	}
+	return agent.UseCaseRequirements()
 }
 
 // renderModelsJSON emits the configview snapshot for -json.

@@ -5585,6 +5585,73 @@
       "artifacts": []
     },
     {
+      "id": "STRICT-10",
+      "source": "issue-819:13",
+      "requirement": "Seatbelt and bwrap command results, including scratch, a timeout, a cancellation or a failed run, and background status, tail and stop reads, are foreign when the launch policy allows network. Host and network-denied results stay local. Strict approval asks fresh and narrows the next command (#819).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSandboxCommandExposure",
+          "file": "agent/tools/narrowing_test.go",
+          "func": "TestSandboxCommandExposure"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSandboxJobOutputOrigin",
+          "file": "agent/tools/narrowing_test.go",
+          "func": "TestSandboxJobOutputOrigin"
+        }
+      ],
+      "profiles": [
+        "linux-host",
+        "darwin-host"
+      ],
+      "mutations": [
+        "M-559",
+        "M-560",
+        "M-561",
+        "M-562"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "STRICT-11",
+      "source": "issue-819:18",
+      "requirement": "After a network-allowed native command exposes the conversation, the next TCP probe requires fresh approval and cannot connect. With no one to ask, a repeated append is denied. Both headless appends run with network denied from the outset (#819).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./cmd/golem",
+          "test": "TestStrictModeEvaluationNative",
+          "file": "cmd/golem/strict_evaluation_native_test.go",
+          "func": "TestStrictModeEvaluationNative"
+        },
+        {
+          "package": "./cmd/golem",
+          "test": "TestNativeCommandExposureHeadless",
+          "file": "cmd/golem/strict_evaluation_native_test.go",
+          "func": "TestNativeCommandExposureHeadless"
+        }
+      ],
+      "profiles": [
+        "seatbelt",
+        "bwrap"
+      ],
+      "mutations": [
+        "M-559"
+      ],
+      "artifacts": []
+    },
+    {
       "id": "EXPOSURE-1",
       "source": "issue-452:75",
       "requirement": "Foreign or unknown exposure propagates through child results; no transformation silently clears it (#582/#583).",

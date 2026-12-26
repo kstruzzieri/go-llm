@@ -12,11 +12,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
 
 const (
@@ -152,30 +152,22 @@ type execPending struct {
 	// while approvals were suspended (#584); nil runs on the tool's own
 	// backend. Stamped by the owning tool together with sandbox.
 	narrowed *resolvedExecBackend
+	// prefixRealExe is the canonical EvalSymlinks target validated when Plan
+	// emitted a PrefixGrant (ADR 0004). Non-empty causes recheckExecPlan to
+	// re-verify external go executable identity and real path before launch.
+	prefixRealExe string
 }
 
 type execPlanCache struct {
-	mu       sync.Mutex
-	argsHash string
-	plan     execPending
-	hasPlan  bool
+	plans pendingPlanCache[execPending]
 }
 
-func (c *execPlanCache) store(argsHash string, p execPending) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.argsHash, c.plan, c.hasPlan = argsHash, p, true
+func (c *execPlanCache) store(ctx context.Context, argsHash string, p execPending) {
+	c.plans.store(ctx, argsHash, p)
 }
 
-func (c *execPlanCache) consume(argsHash string) (execPending, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.hasPlan || c.argsHash != argsHash {
-		return execPending{}, false
-	}
-	p := c.plan
-	c.hasPlan, c.plan, c.argsHash = false, execPending{}, ""
-	return p, true
+func (c *execPlanCache) consume(ctx context.Context, argsHash string) (execPending, bool) {
+	return c.plans.consume(ctx, argsHash)
 }
 
 // cappedBuffer stores at most cap bytes but ALWAYS consumes every Write, so a child
@@ -367,11 +359,8 @@ func (t *RunCommand) baseEffect() agent.Effect {
 
 func (t *RunCommand) Effect() agent.Effect { return t.baseEffect() }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
-// Output fetched from the network by the command is still classified
-// workspace; #439 adds capability findings on the call itself and does not
-// change observation provenance.
+// Origin is the default for planning and setup errors. Command output
+// carries the origin of the policy the command ran under (#819).
 func (*RunCommand) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Plan validates args, resolves cwd + executable + env + timeout, renders the preview,
@@ -409,7 +398,9 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
-	t.store(ContentHash(raw), p)
+	prefixGrant, prefixRealExe := buildExecPrefixGrant(t.ws, p)
+	p.prefixRealExe = prefixRealExe
+	t.store(ctx, ContentHash(raw), p)
 	// The credential screen's pre-run walk is bounded by its budget, which is
 	// added here and never to the fingerprinted timeout.
 	eff.Timeout = timeout + t.ws.screenBudget()
@@ -426,6 +417,7 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 		Effect:      eff,
 		Preview:     renderExecPreview(p, args.Argv[0]),
 		ApprovalKey: execApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint,
+		PrefixGrant: prefixGrant,
 	}, nil
 }
 
@@ -497,6 +489,14 @@ func recheckExecPlan(ctx context.Context, ws *Workspace, pp execPending) (execSp
 	if rerr != nil || path != pp.path || !os.SameFile(fi, pp.identity) {
 		return execSpec{}, errors.New("executable changed since approval; retry")
 	}
+	if pp.prefixRealExe != "" {
+		rechecked := pp
+		rechecked.path = path
+		rechecked.identity = fi
+		if realExe, ok := validateExternalGoExecutable(rechecked); !ok || realExe != pp.prefixRealExe {
+			return execSpec{}, errors.New("executable changed since approval; retry")
+		}
+	}
 	screen, err := buildOutputScreen(ctx, ws)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
@@ -548,14 +548,14 @@ func resolveExecDir(ws *Workspace, dir string) (abs, label string, identity os.F
 // recheckExecPlan, then spawns through the backend the plan was approved for. Non-zero
 // exit is a normal observation; only infra failures are tool errors.
 func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
-	pp, ok := t.consume(ContentHash(raw))
+	pp, ok := t.consume(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("exec preview missing; retry"), nil
 	}
-	// One pending plan serves every run sharing this tool, so a plan approved
-	// in the other suspension state may reach this run (#584): refuse it
-	// rather than run with network the approver was told was denied, or the
-	// reverse.
+	// Refuse a plan approved in the other suspension state (#584) — e.g. when
+	// exposure flips during approval or direct callers share an unscoped
+	// context — rather than run with network the approver was told was denied,
+	// or the reverse.
 	if t.variant().active(ctx) != (pp.narrowed != nil) {
 		return errResult(approvalStateChanged), nil
 	}
@@ -575,16 +575,19 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.Too
 	runCtx, cancelRun := context.WithTimeout(ctx, pp.timeout)
 	res, runErr := t.runnerFor(pp).Run(runCtx, spec)
 	cancelRun()
-	if runErr != nil {
-		if res.TimedOut {
-			return execErr(fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes), nil
-		}
-		if errors.Is(runErr, context.Canceled) {
-			return execErr("command canceled", res.Notes), nil
-		}
-		return execErr("command failed to run: "+runErr.Error(), res.Notes), nil
+	var out agent.ToolResult
+	switch {
+	case runErr == nil:
+		out = agent.ToolResult{Content: formatExecResult(res)}
+	case res.TimedOut:
+		out = execErr(fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes)
+	case errors.Is(runErr, context.Canceled):
+		out = execErr("command canceled", res.Notes)
+	default:
+		out = execErr("command failed to run: "+runErr.Error(), res.Notes)
 	}
-	return agent.ToolResult{Content: formatExecResult(res)}, nil
+	out.Origin = pp.sandbox.outputOrigin()
+	return out, nil
 }
 
 // variant returns the network-denied variant of t's backend (#584): nil for a
@@ -617,6 +620,15 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 		// execution.
 		return errResult("scratch snapshot failed; command not run: " + err.Error()), nil
 	}
+	out := t.runScratched(ctx, pp, session, rewritten)
+	out.Origin = pp.sandbox.outputOrigin()
+	return out, nil
+}
+
+// runScratched runs the command in its prepared session and renders the
+// outcome. Every return follows the hand-off to the backend, so the caller
+// stamps them all with one origin.
+func (t *RunCommand) runScratched(ctx context.Context, pp execPending, session *scratchSession, rewritten execSpec) agent.ToolResult {
 	runCtx, cancelRun := context.WithTimeout(ctx, pp.timeout)
 	res, runErr := t.runnerFor(pp).Run(runCtx, rewritten)
 	cancelRun()
@@ -624,9 +636,9 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 	if ctx.Err() != nil {
 		session.discard()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return execErr("scratch effect budget exhausted; result discarded", res.Notes), nil
+			return execErr("scratch effect budget exhausted; result discarded", res.Notes)
 		}
-		return execErr("command canceled", res.Notes), nil
+		return execErr("command canceled", res.Notes)
 	}
 	if t.scratchRT.beforeCapture != nil {
 		t.scratchRT.beforeCapture()
@@ -637,22 +649,22 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 	if ctx.Err() != nil {
 		session.discard()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return execErr("scratch effect budget exhausted; result discarded", res.Notes), nil
+			return execErr("scratch effect budget exhausted; result discarded", res.Notes)
 		}
-		return execErr("command canceled", res.Notes), nil
+		return execErr("command canceled", res.Notes)
 	}
 	summary := renderScratchResultLine(t.scratchRT, session.id)
 
 	if runErr != nil {
 		if res.TimedOut {
-			return execErr(summary+fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes), nil
+			return execErr(summary+fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes)
 		}
 		if errors.Is(runErr, context.Canceled) {
-			return execErr(summary+"command canceled", res.Notes), nil
+			return execErr(summary+"command canceled", res.Notes)
 		}
-		return execErr(summary+"command failed to run: "+runErr.Error(), res.Notes), nil
+		return execErr(summary+"command failed to run: "+runErr.Error(), res.Notes)
 	}
-	return agent.ToolResult{Content: summary + formatExecResult(res)}, nil
+	return agent.ToolResult{Content: summary + formatExecResult(res)}
 }
 
 // renderScratchResultLine is the bounded scratch-first line every scratched
@@ -908,6 +920,77 @@ func renderExecPreview(p execPending, originalArgv0 string) string {
 	}
 	fmt.Fprintf(&b, "  id:      %s\n", id)
 	return b.String()
+}
+
+// ExecGrantLabel renders a run_command or start_command call's raw arguments
+// as the one-line label of the exact session grant that covers it: the tool,
+// any requested timeout and directory, then the whole argv. Each of these is
+// part of the grant's key, so calls that need separate grants read
+// differently, unless a redacted secret or something outside the call, such as
+// a replaced executable, sets them apart. The bounds come before the argv
+// because the model writes the argv, which could otherwise imitate them.
+//
+// Secrets the scanner recognizes are redacted. Any other argument shows as the
+// model wrote it. The label is display text, never parsed and never part of a
+// key. It is "" for any other tool, and for arguments the tool would refuse.
+func ExecGrantLabel(toolName string, raw json.RawMessage) string {
+	var args runCommandArgs
+	var err error
+	switch toolName {
+	case "run_command":
+		err = json.Unmarshal(raw, &args)
+	case "start_command": // decoded as the tool does, which ignores a timeout
+		var start startCommandArgs
+		err = json.Unmarshal(raw, &start)
+		args.Argv, args.Dir = start.Argv, start.Dir
+	default:
+		return ""
+	}
+	if err != nil || len(args.Argv) == 0 {
+		return ""
+	}
+	timeout, requested, clamped, err := resolveExecTimeout(args.TimeoutSeconds)
+	if err != nil {
+		return ""
+	}
+	dir := args.Dir
+	if strings.TrimSpace(dir) == "" || filepath.Clean(dir) == "." {
+		dir = "" // the workspace root, as resolveExecDir reads it
+	}
+	// Each argument is scanned as the model wrote it, because quoting it first
+	// would break up a multi-line key. The line is scanned again for a flag
+	// whose value is the next argument.
+	for i, arg := range args.Argv {
+		args.Argv[i] = redactSecrets(arg)
+	}
+	return toolName + grantBounds(timeout, requested, clamped, dir) + ": " +
+		redactSecrets(renderArgvForPreview(args.Argv))
+}
+
+// grantBounds renders what a grant's key binds besides the command and what a
+// plain call leaves out: a requested timeout and a directory other than the
+// workspace root. A clamped timeout names the request too, because the key
+// holds both. It is "" when there is neither.
+func grantBounds(timeout time.Duration, requested int, clamped bool, dir string) string {
+	var bounds []string
+	if requested != 0 {
+		bounds = append(bounds, "timeout: "+fmtTimeout(timeout))
+	}
+	if clamped {
+		bounds = append(bounds, fmt.Sprintf("requested %ds", requested))
+	}
+	if dir != "" {
+		bounds = append(bounds, "dir: "+quoteArgForPreview(redactSecrets(dir)))
+	}
+	if len(bounds) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(bounds, ", ") + ")"
+}
+
+// redactSecrets returns text with recognized secrets replaced.
+func redactSecrets(text string) string {
+	return secretscan.Redact(text, secretscan.Scan(text))
 }
 
 // formatExecResult renders the model-facing observation (spec §10.3). Truncation

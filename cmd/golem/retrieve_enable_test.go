@@ -414,14 +414,14 @@ func TestEnableRetrieve_ManagedPointerAdmission(t *testing.T) {
 			if got.reader == nil {
 				t.Fatal("reader not discovered")
 			}
-			delegate := &countingTool{content: "chunks"}
-			got.reader.tool = delegate
-			ready := newReadyRetrieve(warmingRetrieveMessage)
-			ready.install(got.reader, got.line)
+			delegateTool, delegate := newCountingRetrieveTool("chunks")
+			got.reader.tool = delegateTool
+			ready := newReadyRetrieve()
+			ready.install(got.reader)
 			t.Cleanup(func() { _ = ready.close() })
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if result, err := ready.Invoke(ctx, nil); err != nil || result.Content != "chunks" {
+			if result, err := ready.liveTool().Invoke(ctx, json.RawMessage(`{"query":"q"}`)); err != nil || result.Content != "chunks" {
 				t.Fatal("valid reader not admitted")
 			}
 			switch mode {
@@ -471,7 +471,7 @@ func TestEnableRetrieve_ManagedPointerAdmission(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result, err := ready.Invoke(ctx, nil)
+			result, err := ready.liveTool().Invoke(ctx, json.RawMessage(`{"query":"q"}`))
 			if err != nil {
 				t.Fatal("admission returned an error instead of an observation")
 			}
@@ -516,38 +516,35 @@ func TestRun_ManagedReaderAdmissionWithNoAutoIndex(t *testing.T) {
 			err = run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex: func() func() { return func() {} },
 				afterSessionReady: func(sess *replSession) error {
-					for _, tool := range sess.tools {
-						ready, ok := tool.(*readyRetrieve)
-						if !ok {
-							continue
-						}
-						delegate := &countingTool{content: "chunks"}
-						ready.mu.Lock()
-						if ready.reader == nil {
-							ready.mu.Unlock()
-							t.Error("startup reader missing")
-							return stop
-						}
-						ready.reader.tool = delegate
-						ready.mu.Unlock()
-						if err := retireActiveGeneration(context.Background(), dbPath, workspaceID); err != nil {
-							t.Error("retirement setup failed")
-							return stop
-						}
-						result, invokeErr := ready.Invoke(context.Background(), nil)
-						if invokeErr != nil {
-							t.Error("admission did not return an observation")
-						}
-						if mode == "explicit" {
-							if result.Content != "chunks" {
-								t.Error("explicit database was bound to managed pointer")
-							}
-						} else if delegate.calls.Load() != 0 || result.Content != unavailableRetrieveMessage {
-							t.Error("managed startup reader ignored pointer retirement")
-						}
+					ready := sess.retrieval
+					if ready == nil {
+						t.Error("startup did not register reader controller")
 						return stop
 					}
-					t.Error("startup did not register reader wrapper")
+					delegateTool, delegate := newCountingRetrieveTool("chunks")
+					ready.mu.Lock()
+					if ready.reader == nil {
+						ready.mu.Unlock()
+						t.Error("startup reader missing")
+						return stop
+					}
+					ready.reader.tool = delegateTool
+					ready.mu.Unlock()
+					if err := retireActiveGeneration(context.Background(), dbPath, workspaceID); err != nil {
+						t.Error("retirement setup failed")
+						return stop
+					}
+					result, invokeErr := ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+					if invokeErr != nil {
+						t.Error("admission did not return an observation")
+					}
+					if mode == "explicit" {
+						if result.Content != "chunks" {
+							t.Error("explicit database was bound to managed pointer")
+						}
+					} else if delegate.calls.Load() != 0 || result.Content != testUnavailableRetrieveMessage {
+						t.Error("managed startup reader ignored pointer retirement")
+					}
 					return stop
 				},
 			})

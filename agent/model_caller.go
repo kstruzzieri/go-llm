@@ -33,6 +33,27 @@ func ModelCallCapabilities(hasTools bool) provider.Capability {
 	return caps
 }
 
+// UseCaseRequirements returns Golem's declared per-use-case capability shapes
+// for configview eligibility checks and embedding hosts that gate the same
+// floors as Golem (#738).
+//
+// This is Golem's consumer declaration, not a library-wide floor table:
+// configview.BuildInput.Requirements is consumer-declared by contract, and
+// other consumers (such as MCP) declare their own operation-specific shapes.
+// A declared requirement is also not a binding — configview.Build projects
+// authored defaults only. Each call returns a fresh map so callers may mutate
+// it safely.
+func UseCaseRequirements() map[string]provider.Capability {
+	return map[string]provider.Capability{
+		"agent":      ModelCallCapabilities(true),
+		"planning":   ModelCallCapabilities(true),
+		"chat":       ModelCallCapabilities(false),
+		"analysis":   ModelCallCapabilities(false),
+		"embedding":  provider.CapEmbed,
+		"completion": provider.CapGenerate | provider.CapInsert,
+	}
+}
+
 // planExecutor is the minimal slice of *provider.RoutePlan the adapter needs;
 // abstracting it lets tests fake the streaming execution.
 type planExecutor interface {

@@ -2,13 +2,17 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/mcpclient"
+	"github.com/kstruzzieri/go-llm/profiles"
+	"github.com/kstruzzieri/go-llm/projectcontext"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -651,5 +655,466 @@ func TestNarrowWidthKeepsProtectedText(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestNotePartsCheckpointSummary(t *testing.T) {
+	tests := []struct {
+		name     string
+		sum      checkpointSummary
+		headless bool
+		want     []string
+	}{
+		{
+			name: "unset emits nothing",
+			sum:  checkpointSummary{},
+		},
+		{
+			name: "zero completed emits nothing",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 0},
+		},
+		{
+			name: "one completed",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 1},
+			want: []string{"1 checkpoint available (/rewind or /undo)"},
+		},
+		{
+			name: "multiple completed",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 3},
+			want: []string{"3 checkpoints available (/rewind or /undo)"},
+		},
+		{
+			name: "unavailable never fabricates zero",
+			sum:  checkpointSummary{state: checkpointSummaryUnavailable},
+			want: []string{"checkpoints unavailable"},
+		},
+		{
+			name:     "headless omits REPL checkpoint note",
+			sum:      checkpointSummary{state: checkpointSummaryAvailable, completed: 2},
+			headless: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := liveNotes(&replSession{checkpoints: tc.sum}, &startupView{}, tc.headless)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("liveNotes = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderCompactHeader(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	adm := testAdmission(t)
+	trustedCmd := []golemruntime.ToolPermission{{Name: "read_file"}, {Name: "run_command"}}
+	hostEP := golemruntime.EffectivePermissions{
+		Profile: golemruntime.ProfileTrusted,
+		Tools:   trustedCmd,
+		Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted"},
+	}
+	seatbeltEP := golemruntime.EffectivePermissions{
+		Profile: golemruntime.ProfileTrusted,
+		Tools:   trustedCmd,
+		Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied"},
+	}
+	bwrapEP := golemruntime.EffectivePermissions{
+		Profile: golemruntime.ProfileTrusted,
+		Tools:   trustedCmd,
+		Command: golemruntime.CommandPermissions{Runtime: "bwrap", Network: "ip-denied"},
+	}
+	inspectEP := golemruntime.EffectivePermissions{
+		Profile: golemruntime.ProfileInspect,
+		Command: golemruntime.CommandPermissions{Runtime: "n/a"},
+	}
+
+	t.Run("trusted ask with model profile and checkpoints fits 3 lines at 80 cols", func(t *testing.T) {
+		sess := &replSession{
+			root:            filepath.Join(home, "projects", "ws"),
+			profile:         golemruntime.ProfileTrusted,
+			mode:            modeAsk,
+			activeProfileID: profiles.ID("curated/local"),
+			destAdmission:   adm,
+			selection:       modelSelection{chain: []string{"llamacpp/qwen3.6:35b-a3b"}, useCase: "agent"},
+			checkpoints:     checkpointSummary{state: checkpointSummaryAvailable, completed: 3},
+		}
+		v := &startupView{sessionState: "new session"}
+		plain := renderCompactHeaderFor(consoleStyle{color: false, width: 80}, sess, v, hostEP, true, true)
+		lines := strings.Split(plain, "\n")
+		if len(lines) != 3 {
+			t.Fatalf("got %d lines, want 3:\n%s", len(lines), plain)
+		}
+		for i, l := range lines {
+			if cols := displayCols(l); cols > 80 {
+				t.Errorf("line %d is %d cols (>80): %q", i+1, cols, l)
+			}
+		}
+		if lines[0] != "golem · model profile: curated/local · qwen3.6:35b-a3b on llamacpp (local)" {
+			t.Errorf("line 1 = %q", lines[0])
+		}
+		if !strings.Contains(lines[1], "runtime: trusted") || !strings.Contains(lines[1], "mode: ask") || !strings.Contains(lines[1], "3 checkpoints (/undo)") {
+			t.Errorf("line 2 = %q", lines[1])
+		}
+		if lines[2] != "commands: not sandboxed: commands run with your files and network" {
+			t.Errorf("line 3 = %q", lines[2])
+		}
+		// Color preserves exact stripped text and paints host disclosure yellow bold.
+		colored := renderCompactHeaderFor(consoleStyle{color: true, width: 80}, sess, v, hostEP, true, true)
+		if stripped := sgrRE.ReplaceAllString(colored, ""); stripped != plain {
+			t.Errorf("colored header differs when stripped:\n%s\nwant:\n%s", stripped, plain)
+		}
+		if !strings.Contains(colored, "\x1b["+sgrYellowBold+"mnot sandboxed: commands run with your files and network\x1b[0m") {
+			t.Errorf("colored line 3 lacks yellow-bold host disclosure: %q", colored)
+		}
+	})
+
+	t.Run("trusted plan preserves mandatory line 3 from EffectivePermissions", func(t *testing.T) {
+		sess := &replSession{
+			root:          filepath.Join(home, "ws"),
+			profile:       golemruntime.ProfileTrusted,
+			mode:          modePlan,
+			destAdmission: adm,
+			selection:     modelSelection{chain: []string{"llamacpp/agent-model"}, useCase: "agent"},
+			checkpoints:   checkpointSummary{state: checkpointSummaryAvailable, completed: 0},
+		}
+		got := renderCompactHeaderFor(consoleStyle{width: 80}, sess, &startupView{sessionState: "new session"}, hostEP, true, true)
+		lines := strings.Split(got, "\n")
+		if len(lines) != 3 {
+			t.Fatalf("trusted plan header = %d lines, want 3:\n%s", len(lines), got)
+		}
+		if !strings.Contains(lines[1], "runtime: trusted") || !strings.Contains(lines[1], "mode: plan") || !strings.Contains(lines[1], "0 checkpoints") {
+			t.Errorf("line 2 = %q", lines[1])
+		}
+		if lines[2] != "commands: not sandboxed: commands run with your files and network" {
+			t.Errorf("line 3 = %q", lines[2])
+		}
+	})
+
+	t.Run("inspect omits line 3 for a 2-line header", func(t *testing.T) {
+		sess := &replSession{
+			root:          filepath.Join(home, "ws"),
+			profile:       golemruntime.ProfileInspect,
+			mode:          modePlan,
+			destAdmission: adm,
+			selection:     modelSelection{chain: []string{"llamacpp/agent-model"}, useCase: "agent"},
+			checkpoints:   checkpointSummary{state: checkpointSummaryAvailable, completed: 0},
+		}
+		got := renderCompactHeaderFor(consoleStyle{width: 80}, sess, &startupView{sessionState: "persistence off"}, inspectEP, true, true)
+		lines := strings.Split(got, "\n")
+		if len(lines) != 2 {
+			t.Fatalf("inspect header = %d lines, want 2:\n%s", len(lines), got)
+		}
+		if !strings.Contains(lines[1], "runtime: inspect") || !strings.Contains(lines[1], "mode: plan") {
+			t.Errorf("line 2 = %q", lines[1])
+		}
+		if strings.Contains(got, "commands:") {
+			t.Errorf("inspect header must omit commands line:\n%s", got)
+		}
+	})
+
+	t.Run("seatbelt and bwrap preserve sandbox policy text on line 3", func(t *testing.T) {
+		sess := &replSession{
+			root:          filepath.Join(home, "ws"),
+			profile:       golemruntime.ProfileTrusted,
+			mode:          modeAsk,
+			destAdmission: adm,
+			selection:     modelSelection{chain: []string{"llamacpp/agent-model"}, useCase: "agent"},
+			checkpoints:   checkpointSummary{state: checkpointSummaryUnavailable},
+		}
+		for _, tc := range []struct {
+			name string
+			ep   golemruntime.EffectivePermissions
+			want string
+		}{
+			{"seatbelt", seatbeltEP, "commands: seatbelt sandbox · network denied"},
+			{"bwrap", bwrapEP, "commands: bwrap sandbox · IP network denied (Unix sockets allowed)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := renderCompactHeaderFor(consoleStyle{width: 80}, sess, &startupView{sessionState: "resumed session"}, tc.ep, true, true)
+				lines := strings.Split(got, "\n")
+				if len(lines) != 3 || lines[2] != tc.want {
+					t.Fatalf("got:\n%s\nwant line 3 %q", got, tc.want)
+				}
+				if !strings.Contains(lines[1], "checkpoints unavailable") || strings.Contains(lines[1], "0 checkpoints") {
+					t.Errorf("unavailable checkpoints must not fabricate zero: %q", lines[1])
+				}
+				for i, l := range lines {
+					if displayCols(l) > 80 {
+						t.Errorf("line %d exceeds 80 cols (%d): %q", i+1, displayCols(l), l)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("long dynamic segments and hostile control bytes fit 80 cols cleanly", func(t *testing.T) {
+		hostile := "bad\x1b[2J\u202e" + strings.Repeat("x", 60)
+		flood := "m" + strings.Repeat("\u0301", 30)
+		sess := &replSession{
+			root:            filepath.Join(home, "very", "deep", "nested", "workspace", hostile),
+			profile:         golemruntime.ProfileTrusted,
+			mode:            modeAsk,
+			activeProfileID: profiles.ID("user/" + strings.Repeat("p", 50)),
+			destAdmission:   adm,
+			selection:       modelSelection{chain: []string{"opencode/" + flood + "-" + strings.Repeat("q", 50)}, useCase: "agent"},
+			checkpoints:     checkpointSummary{state: checkpointSummaryAvailable, completed: 12},
+		}
+		for _, width := range []int{80, 40} {
+			got := renderCompactHeaderFor(consoleStyle{width: width}, sess, &startupView{sessionState: "resumed session"}, hostEP, true, true)
+			lines := strings.Split(got, "\n")
+			if len(lines) < 3 {
+				t.Fatalf("width %d: got %d lines:\n%s", width, len(lines), got)
+			}
+			for i, l := range lines {
+				if cols := displayCols(l); cols > width {
+					t.Errorf("width %d: line %d = %d cols: %q", width, i+1, cols, l)
+				}
+			}
+			// The disclosure is never clipped: past the width it wraps at a word.
+			if text := strings.Join(strings.Fields(strings.Join(lines[2:], " ")), " "); text != "commands: not sandboxed: commands run with your files and network" {
+				t.Errorf("width %d: commands disclosure = %q", width, text)
+			}
+			if strings.ContainsAny(got, "\x1b\u202e\r") {
+				t.Errorf("width %d: raw control or bidi byte leaked: %q", width, got)
+			}
+			if width == 80 && !strings.Contains(lines[0], "(remote)") {
+				t.Errorf("width 80: line 1 lost remote locality: %q", lines[0])
+			}
+			if width == 40 && (!strings.Contains(lines[1], "runtime: trusted") || !strings.Contains(lines[1], "mode: ask")) {
+				t.Errorf("width 40: line 2 dropped runtime/mode: %q", lines[1])
+			}
+		}
+	})
+
+	t.Run("escapes straddling cut boundary never emit corrupted half-escapes", func(t *testing.T) {
+		// Place an escape right where clipping lands at narrow widths.
+		escapedTail := "ab\x1b\u202ecd\x1bef"
+		sess := &replSession{
+			root:            filepath.Join(home, escapedTail),
+			profile:         golemruntime.ProfileTrusted,
+			mode:            modeAsk,
+			activeProfileID: profiles.ID("user/p"),
+			destAdmission:   adm,
+			selection:       modelSelection{useRecommend: true, useCase: "agent\x1b[31m\u202e" + strings.Repeat("u", 30)},
+			checkpoints:     checkpointSummary{state: checkpointSummaryAvailable, completed: 1},
+		}
+		for _, width := range []int{80, 40, 24} {
+			got := renderCompactHeaderFor(consoleStyle{width: width}, sess, &startupView{sessionState: "new session"}, hostEP, true, true)
+			lines := strings.Split(got, "\n")
+			for i := 0; i < 2; i++ {
+				if cols := displayCols(lines[i]); cols > width {
+					t.Errorf("width %d: line %d = %d cols (>%d): %q", width, i+1, cols, width, lines[i])
+				}
+				if regexp.MustCompile(`\\(x[0-9a-f]?|u[0-9a-f]{0,3})(…|»|$)`).MatchString(lines[i]) {
+					t.Errorf("width %d: line %d cut mid-escape: %q", width, i+1, lines[i])
+				}
+			}
+		}
+	})
+
+	t.Run("recommendation mode and bare providerless selector on line 1", func(t *testing.T) {
+		recSess := &replSession{
+			root:            filepath.Join(home, "ws"),
+			profile:         golemruntime.ProfileInspect,
+			mode:            modePlan,
+			activeProfileID: profiles.ID("curated/local"),
+			selection:       modelSelection{useRecommend: true, useCase: "agent"},
+		}
+		gotRec := renderCompactHeaderFor(consoleStyle{width: 80}, recSess, &startupView{sessionState: "new session"}, inspectEP, true, true)
+		if !strings.HasPrefix(gotRec, "golem · model profile: curated/local · model recommendation (use case: agent)\n") {
+			t.Errorf("recommendation line 1 = %q", gotRec)
+		}
+		bareSess := &replSession{
+			root:      filepath.Join(home, "ws"),
+			profile:   golemruntime.ProfileInspect,
+			mode:      modePlan,
+			selection: modelSelection{chain: []string{"bare-model"}},
+		}
+		gotBare := renderCompactHeaderFor(consoleStyle{width: 80}, bareSess, &startupView{sessionState: "new session"}, inspectEP, true, true)
+		if !strings.HasPrefix(gotBare, "golem · bare-model\n") {
+			t.Errorf("bare selector line 1 = %q", gotBare)
+		}
+	})
+}
+
+func TestCompactHeaderKeepsWorkspaceName(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, state := range []string{"new session", "resumed session", "persistence off"} {
+		for _, completed := range []int{0, 1, 12, 345} {
+			for _, dir := range []string{"github/go-llm", "github/geo-iq-server", "geo-iq-server"} {
+				sess := &replSession{
+					root:        filepath.Join(home, "projects", dir),
+					profile:     golemruntime.ProfileTrusted,
+					mode:        modeAsk,
+					selection:   modelSelection{chain: []string{"local/m"}},
+					checkpoints: checkpointSummary{state: checkpointSummaryAvailable, completed: completed},
+				}
+				got := compactLine2(consoleStyle{width: 80}, sess, &startupView{sessionState: state})
+				if name := "/" + filepath.Base(dir) + " ("; !strings.Contains(got, name) {
+					t.Errorf("%s, %d checkpoints: line 2 cut the workspace name %q: %q", state, completed, name, got)
+				}
+				if cols := displayCols(got); cols > 80 {
+					t.Errorf("%s, %d checkpoints: line 2 = %d cols: %q", state, completed, cols, got)
+				}
+			}
+		}
+	}
+}
+
+func TestCompactHeaderWrapsLongCommandsPolicy(t *testing.T) {
+	sess := &replSession{root: "/ws", profile: golemruntime.ProfileTrusted, mode: modeAsk, selection: modelSelection{chain: []string{"local/m"}}}
+	for _, rt := range []string{"seatbelt", "bwrap"} {
+		ep := golemruntime.EffectivePermissions{
+			Profile:        golemruntime.ProfileTrusted,
+			Tools:          []golemruntime.ToolPermission{{Name: "run_command"}},
+			Command:        golemruntime.CommandPermissions{Runtime: rt, Network: "allowed"},
+			StrictApproval: true,
+		}
+		policy, _ := commandsRow(ep, true)
+		plain := renderCompactHeaderFor(consoleStyle{width: 80}, sess, &startupView{sessionState: "new session"}, ep, true, true)
+		lines := strings.Split(plain, "\n")[2:]
+		if len(lines) < 2 {
+			t.Fatalf("%s: policy did not wrap: %q", rt, lines)
+		}
+		for i, l := range lines {
+			if cols := displayCols(l); cols > 80 {
+				t.Errorf("%s: policy row %d = %d cols: %q", rt, i+1, cols, l)
+			}
+		}
+		if text := strings.Join(strings.Fields(strings.Join(lines, " ")), " "); text != "commands: "+policy {
+			t.Errorf("%s: policy = %q, want %q", rt, text, "commands: "+policy)
+		}
+		colored := renderCompactHeaderFor(consoleStyle{color: true, width: 80}, sess, &startupView{sessionState: "new session"}, ep, true, true)
+		if stripped := sgrRE.ReplaceAllString(colored, ""); stripped != plain {
+			t.Errorf("%s: color changed the layout:\n%s\nwant:\n%s", rt, stripped, plain)
+		}
+	}
+}
+
+func TestCompactDeferredProjectContextFlushAndK1(t *testing.T) {
+	t.Run("flushDeferredProject writes loadErr and mismatchLine without extra blank line", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		spacer := &blockSpacer{}
+		v := &startupView{
+			deferredProject: &deferredProjectContextReview{
+				loadErr:      errors.New("boom"),
+				mismatchLine: "project context untrusted: expected sha256:0000; actual unavailable: boom",
+			},
+		}
+		v.flush(f, spacer, nil, flags{})
+		got := readRunTestFile(t, f)
+		want := "project context unavailable: the documents could not be read\nproject context untrusted: expected sha256:0000; actual unavailable: boom\n"
+		if got != want {
+			t.Errorf("flush output = %q, want %q", got, want)
+		}
+		if v.deferredProject != nil {
+			t.Error("deferredProject was not cleared after flush")
+		}
+	})
+
+	t.Run("transition keeps K1 shown false when stderr refuses write", func(t *testing.T) {
+		ro, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ro.Close() })
+		docs := []projectcontext.Document{{Source: "workspace", Path: "/ws/AGENTS.md", Size: 4, Content: "rule"}}
+		state := newProjectContextState("/ws", docs, false, nil)
+		sess := &replSession{
+			root:           "/ws",
+			profile:        golemruntime.ProfileInspect,
+			mode:           modePlan,
+			stdinTerminal:  true,
+			selection:      modelSelection{chain: []string{"local/m"}},
+			projectContext: &state,
+		}
+		v := &startupView{
+			sessionState:    "persistence off",
+			deferredProject: &deferredProjectContextReview{},
+		}
+		v.transition(ro, &blockSpacer{}, sess, flags{}, repairFacts{})
+		if sess.projectContext.shown.set {
+			t.Error("K1 violated: shown.set marked true after failed stderr write")
+		}
+	})
+
+	t.Run("transition writes deferredPublished approved receipt beneath compact header", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		docs := []projectcontext.Document{{Source: "workspace", Path: "/ws/AGENTS.md", Size: 4, Content: "rule"}}
+		state := newProjectContextState("/ws", docs, false, nil)
+		grants := newApprovalGrants()
+		state.approve(grants, state.digest)
+		sysIn := projectContextInputs(systemInputs{}, docs, gitContextSnapshot{}, true)
+		sess := &replSession{
+			root:           "/ws",
+			profile:        golemruntime.ProfileInspect,
+			mode:           modePlan,
+			stdinTerminal:  true,
+			selection:      modelSelection{chain: []string{"local/m"}},
+			grants:         grants,
+			sysInputs:      sysIn,
+			projectContext: &state,
+		}
+		v := &startupView{
+			sessionState:      "persistence off",
+			deferredPublished: true,
+		}
+		v.transition(f, &blockSpacer{}, sess, flags{}, repairFacts{})
+		got := readRunTestFile(t, f)
+		hdrIdx := strings.Index(got, "golem · m on local")
+		approvedIdx := strings.Index(got, "project context approved: "+formatProjectContextDigest(state.digest))
+		if hdrIdx < 0 || approvedIdx < hdrIdx {
+			t.Errorf("expected compact header before approved project-context receipt:\n%s", got)
+		}
+	})
+
+	t.Run("pre-admission failure flushes deferred project-context mismatch", func(t *testing.T) {
+		spacingEnv(t)
+		root := t.TempDir()
+		writeTrustDocument(t, root, "guidance")
+		badDigest := "sha256:" + strings.Repeat("0", 64)
+		_, stderr, err := runView(t, "", runHooks{stdinTerminal: boolPtr(true)},
+			"-config", filepath.Join(t.TempDir(), "missing.json"),
+			"-root", root,
+			"-trust-project-context", badDigest,
+			"-no-probe", "-no-cap-probe", "-no-memory", "-no-rag", "-no-git-context", "-no-auto-index", "-no-session",
+		)
+		if err == nil {
+			t.Fatal("expected missing -config to fail")
+		}
+		if !strings.Contains(stderr, "project context untrusted: expected "+badDigest) {
+			t.Errorf("pre-admission failure dropped deferred project-context mismatch:\n%s", stderr)
+		}
+	})
+}
+
+func TestCompactInterruptedUndoWarning(t *testing.T) {
+	tests := []struct {
+		name string
+		sess *replSession
+		want string
+	}{
+		{"none", &replSession{}, ""},
+		{"eager pending", &replSession{undoPending: 2}, "warning: an interrupted undo exists (2 checkpoint(s)); /undo resumes it"},
+		{"eager unknown", &replSession{undoPending: -1}, "warning: an interrupted undo may exist; /undo resumes it"},
+		{"lazy peek undoing", &replSession{checkpoints: checkpointSummary{state: checkpointSummaryUnavailable, undoing: 1}},
+			"warning: an interrupted undo exists (1 checkpoint(s)); /undo resumes it"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactInterruptedUndoWarning(consoleStyle{width: 80}, tc.sess); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

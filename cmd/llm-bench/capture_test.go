@@ -813,9 +813,11 @@ func FuzzRedactor(f *testing.F) {
 // again for every label inside it cannot finish these in the time allowed,
 // which is far above what one reading needs.
 func TestRedactorLongRunsOfLabels(t *testing.T) {
+	t.Parallel()
 	const size = 1 << 20
 	for _, unit := range []string{"token=", "password: ", "Bearer ", "Authorization:"} {
 		t.Run(unit, func(t *testing.T) {
+			t.Parallel()
 			input := strings.Repeat(unit, size/len(unit)) + "hunter2"
 			done := make(chan string, 1)
 			go func() { done <- defaultRedactor().Redact(input) }()

@@ -71,7 +71,8 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 	prepared := make([]preparedCall, len(calls))
 	for i, call := range calls {
 		res.Events = append(res.Events, EventRecord{Step: step, Kind: "tool_call"})
-		p, err := o.prepareCall(ctx, reg, call, approver, obs, step, gov, ic)
+		callCtx, callScope := withToolCallScope(ctx)
+		p, err := o.prepareCall(callCtx, reg, call, approver, obs, step, gov, ic)
 		if err != nil {
 			if errors.Is(err, errRunBudgetExhausted) {
 				// No workers started; only prior synthetic outcomes are audited.
@@ -84,6 +85,7 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 			}
 			return err // hard abort: no invokes launched, nothing to cancel
 		}
+		p.callScope = callScope
 		prepared[i] = p
 	}
 
@@ -107,7 +109,8 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 		g.Go(func() error {
 			start := o.now()
 			starts[i] = start
-			results[i], invokeErrors[i] = o.invokeCall(gctx, prepared[i].tool, prepared[i].effect, prepared[i].call.Function.Arguments)
+			icCtx := withExistingToolCallScope(gctx, prepared[i].callScope)
+			results[i], invokeErrors[i] = o.invokeCall(icCtx, prepared[i].tool, prepared[i].effect, prepared[i].call.Function.Arguments)
 			invoked[i] = invokeErrors[i] == nil
 			latencies[i] = o.now().Sub(start)
 			return nil // never fail the group; tool errors are model-visible results

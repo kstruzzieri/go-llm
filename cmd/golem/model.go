@@ -13,6 +13,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -136,8 +137,9 @@ type modelPreparation struct {
 	router *provider.Router // bundle.Router: the one router the caller routes through
 	plan   chainPlan        // the admitted chain AND the use case it routes as
 
-	resolveEndpoint endpointResolver // provider base_url/discovery path for diagnostics
-	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
+	resolveEndpoint endpointResolver          // provider base_url/discovery path for diagnostics
+	resolver        toolCallResolver          // nil under -no-cap-probe: no active probing
+	observed        *observedEvidenceRecorder // passive real-run capability recorder (stays active under -no-cap-probe)
 
 	// think is the RESOLVER input, not a flag: startup passes -think, and a
 	// mid-session switch passes thinkFlagValue of the accepted current
@@ -210,7 +212,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 		thinkIgnored: ignored,
 		ceiling:      ceiling,
 		budget:       budget,
-		caller:       newActiveChainCaller(in.router, in.plan),
+		caller:       newActiveChainCallerWithObserver(in.router, in.plan, in.observed),
 	}, nil
 }
 
@@ -238,14 +240,15 @@ type modelSelection struct {
 	useCase       string             // the routing use case the chain is served under
 	useRecommend  bool               // startup recommendation mode; the first successful set clears it for good
 	ceilingSource inputCeilingSource // which rule produced the live input ceiling
-	// The chain entries behind a safe-fallback ceiling, as the ceiling line
+	// The chain entries behind a default ceiling, as the ceiling line
 	// names them; "" otherwise.
 	ceilingFallbackFrom string
-	// The safe fallback's cause, as inputCeilingResolution records it, so
-	// /status names its repair (#857).
+	// The default ceiling's cause, as inputCeilingResolution records it, so
+	// /status and /model name its cause and repair (#857, #890).
 	ceilingReason          fallbackReason
 	ceilingSelectors       []string
 	ceilingFailedLookups   []string
+	ceilingHasUsableWindow bool
 	ceilingExplicitReserve bool
 	// checkOutcomes are this selection's last published tool-capability
 	// check: what /status and the startup notes read (#857).
@@ -261,8 +264,9 @@ type modelSelection struct {
 	models          capChecker
 	router          *provider.Router
 	resolveEndpoint endpointResolver
-	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
-	readsSaved      bool             // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
+	resolver        toolCallResolver          // nil under -no-cap-probe: no active probing
+	observedLog     fingerprint.EvidenceStore // passive real-run capability evidence store (stays active under -no-cap-probe)
+	readsSaved      bool                      // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
 	planOpts        providerbootstrap.PlanOptions
 	flags           flags
 	orchVerifier    agent.Verifier // the REPL's VerifierSlot (#576), or nil outside the REPL
@@ -378,6 +382,34 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	ctx, cancel := interruptContext(ctx, sess.interrupts)
 	defer cancel()
 
+	endTurn, gateErr := sess.turnGate.BeginTurn(ctx)
+	if gateErr != nil {
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "model unchanged: ", "the background index could not yield", callerSwitchRefused, gateErr))
+		return
+	}
+	defer endTurn()
+
+	// Before the first goal the servers are still to be found and read, but
+	// the startup chain is not checked: a chain that fails its check is what
+	// this command repairs (#946). The candidate is prepared on that stack,
+	// which the session keeps only if the switch succeeds.
+	var backend *lazyBackend
+	if sess.lazyPreflight.pending() {
+		var berr error
+		if backend, berr = sess.prepareLazyBackend(ctx, out); berr != nil {
+			reportLazyPreflightError(ctx, out, sess, berr)
+			return
+		}
+		before := sess.selection
+		sess.selection = backend.selectionOn(sess.selection)
+		defer func() {
+			if sess.lazyPreflight.backend != backend { // never committed
+				sess.selection = before
+				backend.rollback()
+			}
+		}()
+	}
+
 	sw, newGrantAdmitted, err := prepareModelSwitch(ctx, sess, arg)
 	if err == nil {
 		// Last look before authority changes hands. ReplaceConfiguration
@@ -406,12 +438,26 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	// Infallible CLI bookkeeping, in the synchronous handler, before the next
 	// prompt (#376 M4 step 8).
 	sess.selection = sw.selection
+	if sess.selection.followsParentDispatch() {
+		sess.dispatchChain = slices.Clone(sess.selection.chain)
+	}
 	sess.routes = switchedRoutes(sess, sw.routes)
 	sess.tools = sw.tools
 	sess.orch = sw.orch
 	sess.newOrchestrator = sw.newOrch
 	sess.pressure = nil // the old sample described a request the old model assembled
 	sess.lastModel = "" // nothing has routed on the new selection yet
+	if backend != nil {
+		// The rest of the deferred preflight (an explicit dispatch chain, the
+		// tools bound to the startup stack) still runs before the first goal,
+		// now over the chain this command just checked and reports below.
+		problems := sess.commitLazyBackend(ctx, backend)
+		sess.lazyPreflight.plan, sess.lazyPreflight.chainReported = chainPlanFor(sw.routes[0]), true
+		if block := renderNeedsAttention(styleFor(sess.stdoutFile, sess.noColor), problems, false, ""); block != "" {
+			_, _ = fmt.Fprintln(out, block)
+		}
+	}
+	sess.recomputeTurnGateContention()
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
@@ -435,6 +481,12 @@ const recipeHintRefusedLead = "recipe model hint refused: "
 // before each of these; anything else reads the view, or the fallback that
 // names what the caller could not do.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	return refusalTextFor(ctx, sess, sess.repairFacts, lead, summary, caller, err)
+}
+
+// refusalTextFor is refusalText with its own repairs: a refused /use
+// checked another profile's chain, so its repairs name that profile's file.
+func refusalTextFor(ctx context.Context, sess *replSession, repairs func() repairFacts, lead, summary string, caller callerKind, err error) string {
 	refused := lead
 	if caller == callerRecipeRefused {
 		refused += recipeHintRefusedLead
@@ -447,7 +499,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 			// Any cause but outcomeNotChecked: the caller's plain consequence.
 			return lead + "the check was interrupted. " + caller.consequenceFor(outcomeCheckFailed, 1) + "\n"
 		}
-		rf := sess.repairFacts()
+		rf := repairs()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
 			return renderCommandResponse(responseStyle(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
 		}
@@ -547,6 +599,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		plan:            chainPlanFor(route),
 		resolveEndpoint: sel.resolveEndpoint,
 		resolver:        sel.resolver,
+		observed:        newObservedEvidenceRecorder(sel.observedLog, sel.effective),
 		think:           thinkFlagValue(sess.runtime.ModelOptions()),
 		inputCeiling:    sel.flags.inputCeiling,
 		outputReserve:   sel.flags.outputReserve,
@@ -586,6 +639,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.ceilingReason = prep.ceiling.fallbackReason
 	next.ceilingSelectors = prep.ceiling.fallbackSelectors
 	next.ceilingFailedLookups = prep.ceiling.failedLookups
+	next.ceilingHasUsableWindow = prep.ceiling.hasUsableWindow
 	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
 	next.checkOutcomes = prep.outcomes
 	return modelSwitch{
@@ -659,7 +713,7 @@ func rebuildDispatchTool(sess *replSession, chain []string, childCeiling int) ([
 	}
 	sel := sess.selection
 	fan := resolveDispatchFanout(sel.router.SlotCapacity, chain)
-	caller := newRouterChainCallerFor(sel.router, chain, dispatchUseCase)
+	caller := newRouterChainCallerWithObserver(sel.router, chain, dispatchUseCase, newObservedEvidenceRecorder(sel.observedLog, sel.effective))
 	dpt, err := newDispatchTool(caller, sel.flags,
 		agent.Budget{InputCeiling: childCeiling, OutputReserve: sel.flags.outputReserve},
 		fan, sel.dispatchNotify, sess.tools[:idx], sess.canary)
@@ -700,9 +754,14 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 	}
 	_, _ = fmt.Fprintln(out, modelStatusChainLine(sel))
 	_, _ = fmt.Fprintln(out, inputCeilingResolution{
-		ceiling:      sess.runtime.Budget().InputCeiling,
-		source:       sel.ceilingSource,
-		fallbackFrom: sel.ceilingFallbackFrom,
+		ceiling:           sess.runtime.Budget().InputCeiling,
+		source:            sel.ceilingSource,
+		fallbackFrom:      sel.ceilingFallbackFrom,
+		fallbackReason:    sel.ceilingReason,
+		fallbackSelectors: sel.ceilingSelectors,
+		failedLookups:     sel.ceilingFailedLookups,
+		hasUsableWindow:   sel.ceilingHasUsableWindow,
+		explicitReserve:   sel.ceilingExplicitReserve,
 	}.line())
 	_, _ = fmt.Fprintln(out, formatThinkOptions(sess.runtime.ModelOptions()))
 	last := sess.lastModel

@@ -9,12 +9,18 @@ evidence_out=""
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/ci-local [--mode security|pre-push|full] [--evidence-out PATH]
+Usage: scripts/ci-local [--mode security|docs|compile-smoke|pre-push|full] [--evidence-out PATH]
 
 Modes:
-  security  Run only the hardening-contract phase (used by the GitHub CI job).
-  pre-push  Run fast deterministic checks intended for every push.
-  full      Run pre-push checks plus slower compile smoke checks.
+  security       Run the hardening-contract and containment-inventory checks (used by GitHub CI).
+  docs           Run security contracts, containment inventory, and non-race tests.
+  compile-smoke  Run only the cross-platform compile-smoke builds and vets.
+  pre-push       Run the local lint, security, and race-test subset without compile smoke.
+  full           Run pre-push checks plus slower compile smoke checks.
+
+Environment:
+  CI_LOCAL_SMOKE_JOBS  Parallel cross-platform smoke lanes (1..64, default 2;
+                       clamped to 7 lanes).
 
 --evidence-out names the containment evidence file; without it the evidence
 goes to a fresh mktemp file. Either way the path is printed.
@@ -37,7 +43,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --mode)
       if [ "$#" -lt 2 ]; then
-        printf '--mode requires a value\n' >&2
+        printf '%s\n' '--mode requires a value' >&2
         usage >&2
         exit 2
       fi
@@ -70,7 +76,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$mode" in
-  security|pre-push|full)
+  security|docs|compile-smoke|pre-push|full)
     ;;
   *)
     printf 'unknown mode: %s\n' "$mode" >&2
@@ -78,6 +84,27 @@ case "$mode" in
     exit 2
     ;;
 esac
+
+if [ "$mode" = compile-smoke ] && [ -n "$evidence_out" ]; then
+  printf '%s\n' 'ci-local: --evidence-out is not supported in compile-smoke mode' >&2
+  usage >&2
+  exit 2
+fi
+
+smoke_jobs=2
+if [ "$mode" = full ] || [ "$mode" = compile-smoke ]; then
+  smoke_jobs="${CI_LOCAL_SMOKE_JOBS-2}"
+  case "$smoke_jobs" in
+    '' | 0* | *[!0-9]*)
+      printf 'ci-local: CI_LOCAL_SMOKE_JOBS must be a positive decimal integer 1..64 (got %q)\n' "$smoke_jobs" >&2
+      exit 2
+      ;;
+  esac
+  if [ "${#smoke_jobs}" -gt 2 ] || [ "$smoke_jobs" -gt 64 ]; then
+    printf 'ci-local: CI_LOCAL_SMOKE_JOBS must be a positive decimal integer 1..64 (got %s)\n' "$smoke_jobs" >&2
+    exit 2
+  fi
+fi
 
 # Run from the module root so `golangci-lint` and `go test ./...` resolve
 # packages regardless of the caller's working directory. Resolve the root from
@@ -98,12 +125,17 @@ fi
 cd "$repo_root"
 
 require_cmd go
-# Security mode runs no format or lint phase, so CI's docs tier can run it
-# without installing golangci-lint.
-if [ "$mode" != security ]; then
+# Security, docs, and compile-smoke modes run no format or lint phase, so they
+# can run without installing golangci-lint.
+if [ "$mode" != security ] && [ "$mode" != docs ] && [ "$mode" != compile-smoke ]; then
   require_cmd golangci-lint
 fi
-require_cmd python3
+if [ "$mode" != compile-smoke ]; then
+  require_cmd python3
+fi
+if [ "$mode" = full ] || [ "$mode" = compile-smoke ]; then
+  require_cmd mkfifo
+fi
 require_cmd id
 require_cmd uname
 
@@ -118,11 +150,276 @@ export GOFLAGS=' '
 # still starts as root, so refuse before any phase runs rather than report a
 # hollow green. Security mode may run as root: its aggregate is not
 # permission-sensitive, and its containment check fails any cited leaf that
-# skips, so a root run fails loudly rather than passing hollow.
-if [ "$mode" != security ] && [ "$(id -u)" = 0 ]; then
-  printf 'ci-local: refusing to run the test suite as root; permission-denial tests would skip\n' >&2
-  printf 'hint: rebuild the CI image: docker compose -f docker-compose.ci.yml build ci\n' >&2
-  exit 2
+# skips, so a root run fails loudly rather than passing hollow. Compile-smoke
+# mode runs no permission-sensitive tests either.
+if [ "$mode" != security ] && [ "$mode" != compile-smoke ]; then
+  uid="$(id -u)"
+  case "$uid" in
+    0)
+      printf 'ci-local: refusing to run the test suite as root; permission-denial tests would skip\n' >&2
+      printf 'hint: rebuild the CI image: docker compose -f docker-compose.ci.yml build ci\n' >&2
+      exit 2
+      ;;
+    '' | *[!0-9]*)
+      printf 'ci-local: could not determine effective uid (got %q)\n' "$uid" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+detect_effective_cpus() {
+  local host_cpus="" quota="" period="" quota_cpus=""
+  # CI_LOCAL_CGROUP_CPU_MAX lets scripts/test-ci-local supply a cpu.max file.
+  local cpu_max="${CI_LOCAL_CGROUP_CPU_MAX-/sys/fs/cgroup/cpu.max}"
+  if command -v nproc >/dev/null 2>&1; then
+    host_cpus="$(nproc 2>/dev/null || true)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    host_cpus="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+  fi
+  case "$host_cpus" in
+    '' | 0* | *[!0-9]*) host_cpus="" ;;
+  esac
+  # Respect a Linux cgroup v2 CPU quota (e.g. Docker --cpus=4 on a 16-core
+  # host) so concurrent lanes do not oversubscribe. The quota is floored, and
+  # only this one file is read: a cgroup v1 or parent-cgroup limit is not seen.
+  if [ -r "$cpu_max" ]; then
+    IFS=' ' read -r quota period <"$cpu_max" 2>/dev/null || true
+    case "$quota" in
+      '' | 0* | *[!0-9]*) quota="" ;;
+    esac
+    case "$period" in
+      '' | 0* | *[!0-9]*) period="" ;;
+    esac
+    if [ -n "$quota" ] && [ -n "$period" ] && [ "${#quota}" -le 15 ] && [ "${#period}" -le 15 ]; then
+      quota_cpus=$((quota / period))
+      if [ "$quota_cpus" -lt 1 ]; then
+        quota_cpus=1
+      fi
+    fi
+  fi
+  if [ -n "$quota_cpus" ]; then
+    if [ -z "$host_cpus" ] || [ "$quota_cpus" -lt "$host_cpus" ]; then
+      printf '%s\n' "$quota_cpus"
+      return
+    fi
+  fi
+  if [ -n "$host_cpus" ]; then
+    printf '%s\n' "$host_cpus"
+  fi
+}
+
+run_smoke_cmd() {
+  local child="" rc=0
+  trap 'if [ -n "$child" ]; then kill -HUP "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 129' HUP
+  trap 'if [ -n "$child" ]; then kill -INT "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 130' INT
+  trap 'if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 143' TERM
+  "$@" 3>&- &
+  child=$!
+  wait "$child" || rc=$?
+  trap - HUP INT TERM
+  return "$rc"
+}
+
+run_smoke_lane() {
+  # Same cross-platform builds and vets as the CI workflow's compile smoke
+  # step. CGO_ENABLED=0 overrides the image's cgo-on default, as release does.
+  # Invoked inside a dedicated worker subshell, so exports stay scoped to this
+  # lane. Explicit `|| return $?` stops a paired lane on build failure before
+  # vet even when invoked on the left of `||` (where bash disables `set -e`).
+  case "$1" in
+    windows/amd64)
+      export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_smoke_cmd go vet ./... || return $?
+      ;;
+    darwin/amd64)
+      export GOOS=darwin GOARCH=amd64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_smoke_cmd go vet ./... || return $?
+      ;;
+    darwin/arm64)
+      export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_smoke_cmd go vet ./... || return $?
+      ;;
+    freebsd/amd64)
+      export GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0
+      run_smoke_cmd go vet ./... || return $?
+      ;;
+    windows/arm64)
+      export GOOS=windows GOARCH=arm64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      ;;
+    linux/amd64)
+      export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      ;;
+    linux/arm64)
+      export GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      ;;
+    *)
+      printf 'ci-local: unknown compile smoke lane: %s\n' "$1" >&2
+      return 2
+      ;;
+  esac
+}
+
+smoke_tmp=""
+smoke_pids=()
+smoke_waiter_pid=""
+
+cleanup_smoke_tmp() {
+  # Redirections on a bare `exec` are permanent, so nothing else may ride on
+  # this line: a `2>/dev/null` here would silence the rest of the script.
+  # Closing an FD that is not open is not an error.
+  exec 3>&-
+  if [ -n "${smoke_tmp-}" ]; then
+    rm -rf "$smoke_tmp"
+    smoke_tmp=""
+  fi
+}
+
+reap_smoke_workers() {
+  local code="$1" p
+  trap - HUP INT TERM
+  if [ -n "${smoke_waiter_pid-}" ]; then
+    kill -TERM "$smoke_waiter_pid" 2>/dev/null || true
+    wait "$smoke_waiter_pid" 2>/dev/null || true
+    smoke_waiter_pid=""
+  fi
+  # Use explicit length check (not `${arr[@]+"${arr[@]}"}`) because bash 3.2
+  # collapses the alternate form into a single word when IFS is empty.
+  if [ "${#smoke_pids[@]}" -gt 0 ]; then
+    for p in "${smoke_pids[@]}"; do
+      [ -n "$p" ] || continue
+      kill -TERM "$p" 2>/dev/null || true
+    done
+    for p in "${smoke_pids[@]}"; do
+      [ -n "$p" ] || continue
+      wait "$p" 2>/dev/null || true
+    done
+  fi
+  cleanup_smoke_tmp
+  exit "$code"
+}
+
+acquire_smoke_slot() {
+  # Consume a semaphore token inside a background subshell and `wait` on it:
+  # unlike a direct blocking `read` in bash 3.2, `wait` is immediately
+  # interruptible by trapped HUP/INT/TERM signals.
+  (read -r _ <&3) &
+  smoke_waiter_pid=$!
+  wait "$smoke_waiter_pid"
+  smoke_waiter_pid=""
+}
+
+run_cross_platform_compile_smoke() {
+  local requested_jobs="$1"
+  # Longest-processing-time-first order: heavy build+vet lanes first so short
+  # build-only lanes backfill the tail under bounded concurrency.
+  local smoke_lanes=(
+    windows/amd64
+    darwin/amd64
+    darwin/arm64
+    freebsd/amd64
+    windows/arm64
+    linux/amd64
+    linux/arm64
+  )
+  local lane_count="${#smoke_lanes[@]}"
+  local effective_jobs="$requested_jobs"
+  if [ "$effective_jobs" -gt "$lane_count" ]; then
+    effective_jobs="$lane_count"
+  fi
+
+  local per_lane_gomaxprocs=""
+  if [ "$effective_jobs" -gt 1 ] && [ -z "${GOMAXPROCS-}" ]; then
+    local eff_cpus=""
+    eff_cpus="$(detect_effective_cpus)"
+    if [ -n "$eff_cpus" ]; then
+      per_lane_gomaxprocs=$((eff_cpus / effective_jobs))
+      if [ "$per_lane_gomaxprocs" -lt 1 ]; then
+        per_lane_gomaxprocs=1
+      fi
+    fi
+  fi
+
+  smoke_pids=()
+  smoke_waiter_pid=""
+  smoke_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ci-local-smoke.XXXXXXXX")"
+  trap 'cleanup_smoke_tmp' EXIT
+  trap 'reap_smoke_workers 129' HUP
+  trap 'reap_smoke_workers 130' INT
+  trap 'reap_smoke_workers 143' TERM
+
+  mkfifo "$smoke_tmp/slots"
+  exec 3<>"$smoke_tmp/slots"
+  rm -f "$smoke_tmp/slots"
+  local i=0
+  while [ "$i" -lt "$effective_jobs" ]; do
+    printf 'x\n' >&3
+    i=$((i + 1))
+  done
+
+  local idx=0 lane
+  for lane in "${smoke_lanes[@]}"; do
+    acquire_smoke_slot
+    if [ -e "$smoke_tmp/failed" ]; then
+      break
+    fi
+    (
+      trap 'rc=$?; if [ "$rc" -ne 0 ]; then (: >"$smoke_tmp/failed") 2>/dev/null || true; fi; printf "x\n" >&3 2>/dev/null || true' EXIT
+      if [ -n "$per_lane_gomaxprocs" ]; then
+        export GOMAXPROCS="$per_lane_gomaxprocs"
+      fi
+      rc=0
+      lane_started=$SECONDS
+      run_smoke_lane "$lane" >"$smoke_tmp/lane-$idx.log" 2>&1 || rc=$?
+      # Lane output is replayed in lane order once earlier lanes finish, so
+      # report each lane's outcome and duration as soon as it is known.
+      if [ "$rc" -eq 0 ]; then
+        printf 'ci-local: compile smoke lane %s: ok in %ss\n' "$lane" "$((SECONDS - lane_started))" >&2
+      else
+        printf 'ci-local: compile smoke lane %s: failed (exit %s) in %ss\n' "$lane" "$rc" "$((SECONDS - lane_started))" >&2
+      fi
+      exit "$rc"
+    ) &
+    smoke_pids+=("$!")
+    idx=$((idx + 1))
+  done
+
+  local first_rc=0 lane_rc
+  i=0
+  while [ "$i" -lt "${#smoke_pids[@]}" ]; do
+    lane_rc=0
+    wait "${smoke_pids[$i]}" || lane_rc=$?
+    smoke_pids[$i]=""
+    if [ "$lane_rc" -ne 0 ]; then
+      if [ "$first_rc" -eq 0 ]; then
+        first_rc="$lane_rc"
+      fi
+      printf 'ci-local: compile smoke failed: %s (exit %s)\n' "${smoke_lanes[$i]}" "$lane_rc" >&2
+      if [ -s "$smoke_tmp/lane-$i.log" ]; then
+        cat "$smoke_tmp/lane-$i.log" >&2
+      fi
+    elif [ -s "$smoke_tmp/lane-$i.log" ]; then
+      cat "$smoke_tmp/lane-$i.log"
+    fi
+    i=$((i + 1))
+  done
+
+  trap - HUP INT TERM EXIT
+  cleanup_smoke_tmp
+  smoke_pids=()
+  smoke_waiter_pid=""
+  return "$first_rc"
+}
+
+if [ "$mode" = compile-smoke ]; then
+  section "compile smoke"
+  run_cross_platform_compile_smoke "$smoke_jobs"
+  exit 0
 fi
 
 section "security contracts"
@@ -190,6 +487,11 @@ printf 'containment evidence: %s\n' "$evidence_out"
 if [ "$mode" = security ]; then
   exit 0
 fi
+if [ "$mode" = docs ]; then
+  section "tests (non-race)"
+  go test -count=1 -timeout 30m ./...
+  exit 0
+fi
 
 section "format"
 golangci-lint fmt --diff
@@ -205,16 +507,5 @@ go test -race -timeout 30m ./...
 if [ "$mode" = "full" ]; then
   section "compile smoke"
   go test -run '^$' ./...
-  # Same cross-platform builds and vets as the CI workflow's compile smoke
-  # step. CGO_ENABLED=0 overrides the image's cgo-on default, as release does.
-  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-  GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-  GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp
-  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./...
+  run_cross_platform_compile_smoke "$smoke_jobs"
 fi

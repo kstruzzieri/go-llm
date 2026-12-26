@@ -71,8 +71,12 @@ func handleContext(out io.Writer, sess *replSession, fields []string) {
 	// One read of the live snapshot: the configured limits shown are the ones
 	// the next turn will actually reserve, and /model set republishes them.
 	budget := sess.runtime.Budget()
-	_, _ = fmt.Fprintf(out, "configured input ceiling: %d tokens; explicit output reserve: %d tokens\n", budget.InputCeiling, budget.OutputReserve)
-	for _, line := range sess.usage.render(sess.prices) {
+	if sess.selection.ceilingSource == inputCeilingPending {
+		_, _ = fmt.Fprintln(out, inputCeilingResolution{source: inputCeilingPending}.line())
+	} else {
+		_, _ = fmt.Fprintf(out, "configured input ceiling: %d tokens; explicit output reserve: %d tokens\n", budget.InputCeiling, budget.OutputReserve)
+	}
+	for _, line := range sess.usage.render() {
 		_, _ = fmt.Fprintln(out, line)
 	}
 }
