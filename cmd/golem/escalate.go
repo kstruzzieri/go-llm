@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -53,7 +52,7 @@ const (
 type escalationTurnOptions struct {
 	warnTokens  int
 	warnCostUSD float64
-	prices      map[string]*config.ModelPrice
+	usage       *usageLedger
 	maxSteps    int
 	tools       []agent.Tool
 	system      string
@@ -984,6 +983,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		})
 	}
 	bootCfg, bootCredStore := bootstrapCredentialInput(escCfg, escEff.Config(), backendRes.source == "discovered", sess.credentialStore)
+	var escUsage *usageLedger
 	escBundle, err := providerbootstrap.New(prepCtx, providerbootstrap.Options{
 		Config:                          bootCfg,
 		OllamaURLOverride:               escFlags.ollamaURL,
@@ -998,7 +998,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		ContentGuard:           true,
 		AdditionalContentGuard: baseMatcher,
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
-			sess.usage.addSide("probe", k.String(), u)
+			escUsage.addSide("probe", k.String(), u)
 		},
 		SlotProbeGate:   sess.turnGate.TryAcquireProbe,
 		ConfigOrigin:    escOrigin.Source,
@@ -1009,6 +1009,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		return
 	}
 	defer func() { _ = escBundle.Close() }()
+	escUsage = sess.usage.forProfile(priceLookup(escBundle.Prices))
 	evidenceCfgPtr.Store(escBundle.Config)
 	warnBundleCredentialWarnings(out, nil, escBundle.Effective, escBundle.Warnings)
 
@@ -1077,7 +1078,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 
 	escTools, _, err := rebuildProfileTools(
-		sess, escFlags, escBundle.Router, escObs, dchain, delegateChain, childCeiling, escChain,
+		sess, escFlags, escBundle.Router, escObs, escUsage, dchain, delegateChain, childCeiling, escChain,
 	)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "escalation failed: "+describeFailure(err).line("tools could not be rebuilt for escalation"))
@@ -1166,11 +1167,6 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 			escMaxSteps = 16
 		}
 	}
-	escPrices := priceLookup(escBundle.Prices)
-	if sess.escalationPrices == nil {
-		sess.escalationPrices = make(map[string]*config.ModelPrice, len(escPrices))
-	}
-	maps.Copy(sess.escalationPrices, escPrices)
 	if strings.TrimSpace(userPrompt) != "" {
 		sess.lastGoal = handoff.Message
 	}
@@ -1183,7 +1179,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		escalation: &escalationTurnOptions{
 			warnTokens:  escFlags.warnTokens,
 			warnCostUSD: escFlags.warnCostUSD,
-			prices:      escPrices,
+			usage:       escUsage,
 			maxSteps:    escMaxSteps,
 			tools:       escTools,
 			system:      traceSystem(escSysInputs),

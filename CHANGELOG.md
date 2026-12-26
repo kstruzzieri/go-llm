@@ -8,6 +8,11 @@ All notable changes to `go-llm` are documented here. Downstream consumers
 
 ## [0.10.0] - 2026-12-25
 
+### Fixed — Credential and price isolation across configurations (#997)
+
+- Resolving a stored provider key on a shallow copy of a `config.Config` leaves the original provider and its credential source unchanged.
+- Golem uses the current profile's rates for cost warnings and turn footers, even when profiles share a model name. `/context` keeps the rates each call used and excludes calls made without a price.
+
 ### Fixed — Secret scanner reads command-line flags (#990)
 
 - The shared secret scanner now recognizes a credential given to a flag: `--token=VALUE`, `-token=VALUE` and `--token VALUE`. Before, the leading dashes counted as part of the name, so only `token=VALUE` was found. The names, the 20-byte minimum, the entropy threshold and the placeholder exemptions are unchanged. A flag followed by another flag, as in `mysql --password --default-character-set=utf8mb4`, has no value and is left alone.

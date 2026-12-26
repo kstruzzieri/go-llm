@@ -79,6 +79,7 @@ type indexTarget struct {
 	cfg       *config.Config
 	router    *provider.Router
 	embChain  []string
+	usage     *usageLedger
 	recorder  *evidenceRecorder
 	summarize rag.SourceSummaryGenerator
 }

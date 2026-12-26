@@ -113,7 +113,7 @@ func TestPerTurnFooter_FormattingAndDegradationRules(t *testing.T) {
 	})
 
 	t.Run("footer stays per-turn while /context keeps cumulative totals", func(t *testing.T) {
-		ledger := &usageLedger{}
+		ledger := newUsageLedger(prices)
 		turn1 := agent.Result{
 			Answer: "first",
 			Steps: []agent.StepRecord{
@@ -135,7 +135,7 @@ func TestPerTurnFooter_FormattingAndDegradationRules(t *testing.T) {
 		if !strings.Contains(buf.String(), "55k tok") {
 			t.Errorf("turn2 footer should report per-turn 55k tok, got %q", buf.String())
 		}
-		ctxLines := strings.Join(ledger.render(prices), "\n")
+		ctxLines := strings.Join(ledger.render(), "\n")
 		if !strings.Contains(ctxLines, "input 150000 tok") {
 			t.Errorf("/context should report cumulative 150000 input tok, got:\n%s", ctxLines)
 		}
@@ -242,7 +242,7 @@ func TestUsageGuardrail_InteractiveTTY_HeadlessAndPipedREPL(t *testing.T) {
 		sess.stdinTerminal = true
 		sess.warnTokens = 100_000
 		sess.warnCostUSD = 0
-		sess.prices = prices
+		sess.usage = newUsageLedger(prices)
 
 		var out, stderr strings.Builder
 		sess.stderr = &stderr
@@ -280,7 +280,7 @@ func TestUsageGuardrail_InteractiveTTY_HeadlessAndPipedREPL(t *testing.T) {
 		sess.stdinTerminal = true
 		sess.warnTokens = 0
 		sess.warnCostUSD = 2.00
-		sess.prices = prices
+		sess.usage = newUsageLedger(prices)
 
 		var out strings.Builder
 		src := newScannerSource(strings.NewReader("go\ny\n\n"), &out)
@@ -317,7 +317,7 @@ func TestUsageGuardrail_InteractiveTTY_HeadlessAndPipedREPL(t *testing.T) {
 		sess.stdinTerminal = false // piped REPL!
 		sess.warnTokens = 100_000
 		sess.warnCostUSD = 1.50
-		sess.prices = prices
+		sess.usage = newUsageLedger(prices)
 
 		var out, stderr strings.Builder
 		sess.stderr = &stderr
@@ -357,7 +357,7 @@ func TestUsageGuardrail_InteractiveTTY_HeadlessAndPipedREPL(t *testing.T) {
 		sess.stdinTerminal = false
 		sess.warnTokens = 100_000
 		sess.warnCostUSD = 1.50
-		sess.prices = prices
+		sess.usage = newUsageLedger(prices)
 
 		var stdout, stderr strings.Builder
 		sess.stderr = &stderr

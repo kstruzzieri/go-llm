@@ -268,7 +268,6 @@ func (s *replSession) commitLazyBackend(ctx context.Context, b *lazyBackend) []a
 			lp.usage.addSide("summarize", model, u)
 		}))
 	}
-	s.prices = priceLookup(b.bundle.Prices)
 	s.thinkModels = b.bundle.Models
 	s.secretMatcher = b.bundle.SecretMatcher
 	if s.canary != nil {
@@ -277,7 +276,7 @@ func (s *replSession) commitLazyBackend(ctx context.Context, b *lazyBackend) []a
 		}
 	}
 	indexing := autoIndexEnabled(lp.f, lp.autoErr, lp.embChainErr)
-	target := indexTarget{cfg: b.bundle.Config, router: b.bundle.Router, embChain: lp.embChain}
+	target := indexTarget{cfg: b.bundle.Config, router: b.bundle.Router, embChain: lp.embChain, usage: lp.usage}
 	if lp.f.progressive && indexing {
 		target.summarize = routerSourceSummaryGenerator(b.bundle.Router, lp.summarizeChain, lp.usage)
 	}

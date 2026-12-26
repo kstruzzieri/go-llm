@@ -377,8 +377,8 @@ func TestREPLEscalateCostReachesContext(t *testing.T) {
 	if !strings.Contains(out.String(), "est. cost: $0.0150") {
 		t.Errorf("escalation cost missing:\n%s", out.String())
 	}
-	if len(f.sess.prices) != 0 {
-		t.Errorf("primary prices changed: %v", f.sess.prices)
+	if len(f.sess.usage.rates()) != 0 {
+		t.Errorf("primary prices changed: %v", f.sess.usage.rates())
 	}
 }
 

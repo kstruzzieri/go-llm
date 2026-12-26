@@ -101,15 +101,65 @@ func costUSD(u modelUsage, p *config.ModelPrice) float64 {
 
 type sideKey struct{ task, model string }
 
-// usageLedger is the process-local usage record /context prints. byModel and
-// lastRun hold agent-run usage keyed by "provider/model", "unknown" or
-// "dispatch children"; side holds side-task usage per task and model. Every
-// method takes mu (background goroutines record into it) and is nil-safe.
+// A usageLedger binds callers to one profile's prices, including background
+// calls that finish during a switch. Only the process totals are shared.
 type usageLedger struct {
-	mu      sync.Mutex
-	byModel map[string]*modelUsage
-	side    map[sideKey]*modelUsage
-	lastRun map[string]*modelUsage
+	*usageTotals
+	prices map[string]*config.ModelPrice
+}
+
+func newUsageLedger(prices map[string]*config.ModelPrice) *usageLedger {
+	return &usageLedger{usageTotals: &usageTotals{}, prices: prices}
+}
+
+func (l *usageLedger) forProfile(prices map[string]*config.ModelPrice) *usageLedger {
+	if l == nil {
+		return nil
+	}
+	return &usageLedger{usageTotals: l.usageTotals, prices: prices}
+}
+
+func (l *usageLedger) rates() map[string]*config.ModelPrice {
+	if l == nil {
+		return nil
+	}
+	return l.prices
+}
+
+// usageTotals is the process-local record /context prints. A blank task in
+// costs identifies an agent run. All access is under mu.
+type usageTotals struct {
+	mu               sync.Mutex
+	byModel, lastRun map[string]*modelUsage
+	side             map[sideKey]*modelUsage
+	costs            map[sideKey]usageCost
+	hasPrices        bool
+}
+
+type usageCost struct {
+	usd                  float64
+	unpriced, unreliable bool
+}
+
+// addCost prices only the new usage. The same selector can have a different
+// rate or no rate in another profile. Keep one subtotal per model and task,
+// so an unreliable priced request can still exclude that whole subtotal.
+func (l *usageLedger) addCost(k sideKey, u modelUsage) {
+	if l.costs == nil {
+		l.costs = make(map[sideKey]usageCost)
+	}
+	l.hasPrices = l.hasPrices || len(l.prices) > 0
+	c := l.costs[k]
+	p := l.prices[k.model]
+	switch {
+	case p == nil:
+		c.unpriced = true
+	case u.UnreliableRequests > 0:
+		c.unreliable = true
+	default:
+		c.usd += costUSD(u, p)
+	}
+	l.costs[k] = c
 }
 
 func bucket[K comparable](m map[K]*modelUsage, k K) *modelUsage {
@@ -161,6 +211,7 @@ func (l *usageLedger) addRun(res agent.Result) {
 	}
 	for model, u := range run {
 		bucket(l.byModel, model).merge(*u)
+		l.addCost(sideKey{model: model}, *u)
 	}
 	l.lastRun = run
 }
@@ -180,7 +231,11 @@ func (l *usageLedger) addSide(task, model string, u provider.Usage) {
 	if l.side == nil {
 		l.side = make(map[sideKey]*modelUsage)
 	}
-	bucket(l.side, sideKey{task, model}).add(u, true)
+	k := sideKey{task, model}
+	var call modelUsage
+	call.add(u, true)
+	bucket(l.side, k).merge(call)
+	l.addCost(k, call)
 }
 
 func sumUsage(m map[string]*modelUsage) modelUsage {
@@ -225,9 +280,8 @@ func scopeUsage(scope map[string]*modelUsage) (total modelUsage, reported bool, 
 // line 3 prices agent runs and side tasks, each by its own model, and names
 // each excluded bucket: a run bucket by its model, a side-task bucket as
 // "model (task)" ("unknown" stays bare); one line per side task follows,
-// sorted by name, naming its unreliable calls (ruling P4-l). prices is keyed
-// "provider/model".
-func (l *usageLedger) render(prices map[string]*config.ModelPrice) []string {
+// sorted by name, naming its unreliable calls (ruling P4-l).
+func (l *usageLedger) render() []string {
 	if l == nil {
 		return nil
 	}
@@ -256,33 +310,24 @@ func (l *usageLedger) render(prices map[string]*config.ModelPrice) []string {
 		lines = append(lines, fmt.Sprintf("last run: input %d tok (%s), output %d tok", last.Prompt, cached, last.Completion)+suffix)
 	}
 
-	if len(prices) == 0 {
+	if !l.hasPrices && len(l.prices) == 0 {
 		lines = append(lines, "est. cost: unavailable (no prices set)")
 	} else {
 		var cost float64
 		var unpriced, unreliable []string
-		// Every bucket has input tokens or an unreliable request (a request
-		// without input is unreliable), so none is skipped as empty: a
-		// zero-usage request is named, never priced as free.
-		price := func(model, label string, u *modelUsage) {
-			switch p := prices[model]; {
-			case p == nil:
-				unpriced = append(unpriced, label)
-			case u.UnreliableRequests > 0:
-				unreliable = append(unreliable, label)
-			default:
-				cost += costUSD(*u, p)
-			}
-		}
-		for model, u := range l.byModel {
-			price(model, model, u)
-		}
-		for k, u := range l.side {
+		for k, c := range l.costs {
 			label := k.model
-			if label != unknownBucket {
+			if k.task != "" && label != unknownBucket {
 				label += " (" + k.task + ")"
 			}
-			price(k.model, label, u)
+			if c.unpriced {
+				unpriced = append(unpriced, label)
+			}
+			if c.unreliable {
+				unreliable = append(unreliable, label)
+			} else {
+				cost += c.usd
+			}
 		}
 		var clauses []string
 		for _, c := range []struct {

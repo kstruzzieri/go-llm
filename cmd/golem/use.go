@@ -644,6 +644,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		})
 	}
 	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, eff.Config(), backendRes.source == "discovered", sess.credentialStore)
+	var candidateUsage *usageLedger
 	candidateBundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
 		Config:                          bootCfg,
 		OllamaURLOverride:               mergedFlags.ollamaURL,
@@ -657,7 +658,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		ContentGuard:                    mergedFlags.interceptors,
 		AdditionalContentGuard:          sess.secretMatcher,
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
-			sess.usage.addSide("probe", k.String(), u)
+			candidateUsage.addSide("probe", k.String(), u)
 		},
 		SlotProbeGate:   sess.turnGate.TryAcquireProbe,
 		ConfigOrigin:    origin.Source,
@@ -667,6 +668,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "provider bootstrap failed", callerSwitchRefused, err))
 		return
 	}
+	candidateUsage = sess.usage.forProfile(priceLookup(candidateBundle.Prices))
 	evidenceCfgPtr.Store(candidateBundle.Config)
 	committed := false
 	defer func() {
@@ -728,7 +730,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	var nextSummarizer conversation.Summarizer
 	if !sess.noCompress {
 		nextSummarizer = agent.NewRouterSummarizerWithUsage(candidateBundle.Router, summarizeRoute.Chain, func(model string, u provider.Usage) {
-			sess.usage.addSide("summarize", model, u)
+			candidateUsage.addSide("summarize", model, u)
 		})
 	}
 	var candidateConfigured agent.Interceptor
@@ -744,7 +746,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	// Rebuild tools slice on a clone, keeping read/retrieve/memory/write/exec/MCP/agent-memory
 	// tools intact while replacing dispatch and delegate_code for the new profile.
 	nextTools, nextMountAt, err := rebuildProfileTools(
-		sess, mergedFlags, candidateBundle.Router, candidateObs, dchain, delegateChain, childCeiling, candidateChain,
+		sess, mergedFlags, candidateBundle.Router, candidateObs, candidateUsage, dchain, delegateChain, childCeiling, candidateChain,
 	)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "profile unchanged: "+describeFailure(err).line("tools could not be rebuilt for profile"))
@@ -847,9 +849,9 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 
 	// Before the revoke below: the old index job is joined first, so it never
 	// reports the closed gate as an indexing failure.
-	target := indexTarget{cfg: candidateBundle.Config, router: candidateBundle.Router, embChain: embChain}
+	target := indexTarget{cfg: candidateBundle.Config, router: candidateBundle.Router, embChain: embChain, usage: candidateUsage}
 	if mergedFlags.progressive && indexing {
-		target.summarize = routerSourceSummaryGenerator(candidateBundle.Router, summarizeRoute.Chain, sess.usage)
+		target.summarize = routerSourceSummaryGenerator(candidateBundle.Router, summarizeRoute.Chain, candidateUsage)
 	}
 	problems = append(problems, sess.rebindRetrieval(context.WithoutCancel(ctx), mergedFlags, target, indexing, repairs())...)
 
@@ -902,17 +904,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	sess.orch = nextOrch
 	sess.newOrchestrator = nextFactory
 	sess.secretMatcher = unionMatcher
-	// The usage ledger spans the session, so models only an earlier profile
-	// prices keep their price.
-	// ponytail: a model two profiles price differently takes the newest price
-	// for all its usage; price at record time if that ever matters.
-	prices := priceLookup(candidateBundle.Prices)
-	for model, p := range sess.prices {
-		if _, ok := prices[model]; !ok {
-			prices[model] = p
-		}
-	}
-	sess.prices = prices
+	sess.usage = candidateUsage
 	sess.thinkModels = candidateBundle.Models
 	sess.configOrigin = origin
 	sess.configLoaded = true
@@ -968,12 +960,13 @@ func (s *replSession) rebindRetrieval(ctx context.Context, f flags, t indexTarge
 	missing := ""
 	if f.grounding {
 		rec := newEvidenceRecorder(groundingEvidenceMaxBytes)
-		if s.grounding, missing = newGroundingService(t.cfg, t.router, rec, s.usage); s.grounding != nil {
+		if s.grounding, missing = newGroundingService(t.cfg, t.router, rec, t.usage); s.grounding != nil {
 			t.recorder = rec
 		}
 	}
 	opts := s.retrievalOpts
 	opts.recorder = t.recorder
+	opts.usage = t.usage
 	res := enableRetrieve(ctx, t.cfg, t.router, opts)
 	s.retrieval.retarget(res.reader, indexing)
 
@@ -1100,6 +1093,7 @@ func rebuildProfileTools(
 	mergedFlags flags,
 	router *provider.Router,
 	obs *observedEvidenceRecorder,
+	usage *usageLedger,
 	dchain []string,
 	delegateChain []string,
 	childCeiling int,
@@ -1151,7 +1145,7 @@ func rebuildProfileTools(
 	}
 
 	if mergedFlags.delegate {
-		dt, _, err := buildDelegateToolWithObserver(router, mergedFlags.delegateRole, delegateChain, nil, sess.usage, obs)
+		dt, _, err := buildDelegateToolWithObserver(router, mergedFlags.delegateRole, delegateChain, nil, usage, obs)
 		if err != nil {
 			return nil, 0, err
 		}

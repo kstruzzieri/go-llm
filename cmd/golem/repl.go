@@ -239,12 +239,9 @@ type replSession struct {
 	feedback     *feedbackService
 	pressureWarn bool             // enable the one-per-run context-pressure warning line
 	pressure     *pressureCapture // latest attempted Runtime turn; owned by the REPL loop
-	// usage is the process-local usage ledger /context prints, recorded on
-	// every turn whether or not observability is on; prices is its lookup
-	// keyed "provider/model". /model, /new, /clear and /resume never reset
-	// it. nil usage (narrow tests) records and prints nothing.
-	usage  *usageLedger
-	prices map[string]*config.ModelPrice
+	// usage binds the active profile's prices to the process totals. A nil
+	// ledger in narrow tests records and prints nothing.
+	usage *usageLedger
 	// mixed mirrors what newOrchestratorFactory puts in ContextManager.Mixed, so
 	// the renderer can tell whether a tool result's flat Content is what the
 	// model actually read. Same -progressive flag, one source.
@@ -287,9 +284,6 @@ type replSession struct {
 	// whole and in memory only, and the handoff screens it before bounding it.
 	// Cleared with recentFailures.
 	lastGoal string
-	// escalationPrices are the prices of the profiles /escalate ran, kept apart
-	// from prices, which the primary profile's cost guardrail reads.
-	escalationPrices map[string]*config.ModelPrice
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -971,11 +965,12 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		warnOut = renderOut
 	}
 	turnWarnTokens, turnWarnCostUSD := sess.warnTokens, sess.warnCostUSD
-	turnPrices := sess.prices
+	turnUsage := sess.usage
 	if esc != nil {
 		turnWarnTokens, turnWarnCostUSD = esc.warnTokens, esc.warnCostUSD
-		turnPrices = esc.prices
+		turnUsage = esc.usage
 	}
+	turnPrices := turnUsage.rates()
 	guardrail := newTurnUsageGuardrail(
 		turnWarnTokens, turnWarnCostUSD, turnPrices,
 		interactiveTTY, src, renderOut, warnOut, rend.breakLine,
@@ -1151,7 +1146,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	}
 	// Outside the obs block on purpose: ordinary sessions run with
 	// observability off. Every path after Run reaches here exactly once.
-	sess.usage.addRun(res)
+	turnUsage.addRun(res)
 	runDuration := rend.now().Sub(rend.runStart)
 
 	if !sensitiveBlock && !canaryBlock {
