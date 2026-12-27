@@ -15,7 +15,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3260,6 +3262,66 @@ func TestSeatbeltNetsrcRepairRefusesOnDoubt(t *testing.T) {
 			t.Fatalf("id resolutions = %d, want 1", calls)
 		}
 	})
+}
+
+// TestSeatbeltAuditConcurrentKernelControlIDNoDeadlock verifies that running
+// rejectInheritableFDs with netsrcControlSocket(kernelControlID, ...) while a
+// sibling goroutine contends on syscall.ForkLock.Lock cannot deadlock via
+// recursive ForkLock.RLock (#711).
+func TestSeatbeltAuditConcurrentKernelControlIDNoDeadlock(t *testing.T) {
+	fdDir := t.TempDir()
+	f := filepath.Join(t.TempDir(), "non-socket")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Open(f, syscall.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	if err := os.WriteFile(filepath.Join(fdDir, strconv.Itoa(fd)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				syscall.ForkLock.Lock()
+				runtime.Gosched()
+				syscall.ForkLock.Unlock()
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		for range 20 {
+			err := rejectInheritableFDs("seatbelt", fdDir, netsrcControlSocket(kernelControlID, unix.Getpeername))
+			if err == nil || !strings.Contains(err.Error(), "refuses to spawn with inheritable host fd") {
+				done <- fmt.Errorf("unexpected audit result: %v", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		close(stop)
+		<-writerDone
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(stop)
+		t.Fatal("deadlock in seatbelt FD audit under ForkLock contention")
+	}
 }
 
 // TestProbeSeatbeltUnavailableInsideASandbox runs the real probe in a child

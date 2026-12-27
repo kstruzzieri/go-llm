@@ -13,9 +13,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/kstruzzieri/go-llm/internal/testtemp"
 )
@@ -67,6 +70,283 @@ func TestInheritedFDAuditRejectsCloseOnExecFailure(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("audit accepted an allowed repair whose F_SETFD cannot succeed")
+	}
+}
+
+func TestInheritedFDAuditRejectsReusedDescriptor(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string) (fd int, replace func(targetFD int) func(), cleanup func())
+	}{
+		{
+			name: "file replaced by different file",
+			setup: func(t *testing.T, dir string) (int, func(int) func(), func()) {
+				a := filepath.Join(dir, "a")
+				b := filepath.Join(dir, "b")
+				if err := os.WriteFile(a, []byte("a"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(b, []byte("b"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fd, err := syscall.Open(a, syscall.O_RDONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replace := func(targetFD int) func() {
+					rep, err := syscall.Open(b, syscall.O_RDONLY, 0)
+					if err != nil {
+						t.Fatalf("open replacement file: %v", err)
+					}
+					// Dup2 atomically closes targetFD and installs rep at targetFD
+					// with FD_CLOEXEC clear, deterministically modeling close-and-reuse.
+					if err := unix.Dup2(rep, targetFD); err != nil {
+						_ = syscall.Close(rep)
+						t.Fatalf("dup2 replacement file: %v", err)
+					}
+					_ = syscall.Close(rep)
+					return func() {}
+				}
+				return fd, replace, func() { _ = syscall.Close(fd) }
+			},
+		},
+		{
+			name: "pipe replaced by new pipe",
+			setup: func(t *testing.T, _ string) (int, func(int) func(), func()) {
+				var p1 [2]int
+				if err := syscall.Pipe(p1[:]); err != nil {
+					t.Fatal(err)
+				}
+				replace := func(targetFD int) func() {
+					var p2 [2]int
+					if err := syscall.Pipe(p2[:]); err != nil {
+						t.Fatalf("replacement pipe: %v", err)
+					}
+					if err := unix.Dup2(p2[0], targetFD); err != nil {
+						_ = syscall.Close(p2[0])
+						_ = syscall.Close(p2[1])
+						t.Fatalf("dup2 replacement pipe: %v", err)
+					}
+					_ = syscall.Close(p2[0])
+					return func() { _ = syscall.Close(p2[1]) }
+				}
+				return p1[0], replace, func() {
+					_ = syscall.Close(p1[0])
+					_ = syscall.Close(p1[1])
+				}
+			},
+		},
+		{
+			name: "file reopened with different status flags",
+			setup: func(t *testing.T, dir string) (int, func(int) func(), func()) {
+				a := filepath.Join(dir, "same")
+				if err := os.WriteFile(a, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fd, err := syscall.Open(a, syscall.O_RDONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replace := func(targetFD int) func() {
+					rep, err := syscall.Open(a, syscall.O_RDWR, 0)
+					if err != nil {
+						t.Fatalf("reopen same file O_RDWR: %v", err)
+					}
+					if err := unix.Dup2(rep, targetFD); err != nil {
+						_ = syscall.Close(rep)
+						t.Fatalf("dup2 reopened file: %v", err)
+					}
+					_ = syscall.Close(rep)
+					return func() {}
+				}
+				return fd, replace, func() { _ = syscall.Close(fd) }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			fdDir := t.TempDir()
+			fd, replace, cleanup := tc.setup(t, workDir)
+			defer cleanup()
+
+			if err := os.WriteFile(filepath.Join(fdDir, strconv.Itoa(fd)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var extraCleanup func()
+			err := rejectInheritableFDs("test", fdDir, func(int) bool {
+				extraCleanup = replace(fd)
+				return true
+			})
+			if extraCleanup != nil {
+				defer extraCleanup()
+			}
+			if err == nil || !strings.Contains(err.Error(), "descriptor changed before repair") {
+				t.Fatalf("err = %v, want descriptor-changed refusal", err)
+			}
+			flags, ferr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+			if ferr != nil {
+				t.Fatalf("F_GETFD on replacement fd %d: %v", fd, ferr)
+			}
+			if flags&unix.FD_CLOEXEC != 0 {
+				t.Fatalf("replacement fd %d was mutated to FD_CLOEXEC (flags=%#x)", fd, flags)
+			}
+		})
+	}
+}
+
+func TestInheritedFDAuditRepairAndRefusalBehaviorUnchanged(t *testing.T) {
+	t.Run("allowed unchanged descriptor is repaired", func(t *testing.T) {
+		fdDir := t.TempDir()
+		f := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := syscall.Open(f, syscall.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = syscall.Close(fd) }()
+		if err := os.WriteFile(filepath.Join(fdDir, strconv.Itoa(fd)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := rejectInheritableFDs("test", fdDir, func(int) bool { return true }); err != nil {
+			t.Fatalf("unchanged allowed fd failed repair: %v", err)
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flags&unix.FD_CLOEXEC == 0 {
+			t.Fatalf("repaired fd %d missing FD_CLOEXEC", fd)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		may  func(int) bool
+	}{
+		{name: "nil callback (bwrap)", may: nil},
+		{name: "callback denies (seatbelt)", may: func(int) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fdDir := t.TempDir()
+			f := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fd, err := syscall.Open(f, syscall.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = syscall.Close(fd) }()
+			if err := os.WriteFile(filepath.Join(fdDir, strconv.Itoa(fd)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err = rejectInheritableFDs("test", fdDir, tc.may)
+			if err == nil || !strings.Contains(err.Error(), "refuses to spawn with inheritable host fd") {
+				t.Fatalf("err = %v, want standard refusal", err)
+			}
+			flags, ferr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+			if ferr != nil {
+				t.Fatal(ferr)
+			}
+			if flags&unix.FD_CLOEXEC != 0 {
+				t.Fatalf("refused fd %d was unexpectedly marked FD_CLOEXEC", fd)
+			}
+		})
+	}
+}
+
+// TestInheritedFDAuditConcurrentForkLockNoDeadlock proves that calling
+// maySetCloexec outside syscall.ForkLock (when maySetCloexec itself takes
+// ForkLock.RLock, as Darwin's kernelControlID does) cannot deadlock against
+// concurrent ForkLock.Lock writers (os/exec, nativeCmd.Start) or os.Pipe.
+func TestInheritedFDAuditConcurrentForkLockNoDeadlock(t *testing.T) {
+	fdDir := t.TempDir()
+	f := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Open(f, syscall.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	if err := os.WriteFile(filepath.Join(fdDir, strconv.Itoa(fd)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	// Writer contention on syscall.ForkLock.Lock (models concurrent spawn).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				syscall.ForkLock.Lock()
+				runtime.Gosched()
+				syscall.ForkLock.Unlock()
+			}
+		}
+	}()
+	// Concurrent os.Pipe (models ForkLock.RLock holders creating CLOEXEC fds).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				r, w, err := os.Pipe()
+				if err == nil {
+					_ = r.Close()
+					_ = w.Close()
+				}
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		for range 40 {
+			// Clear FD_CLOEXEC so each iteration exercises the slow path and
+			// invokes maySetCloexec (which takes ForkLock.RLock like kernelControlID).
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+				done <- err
+				return
+			}
+			err := rejectInheritableFDs("test", fdDir, func(int) bool {
+				syscall.ForkLock.RLock()
+				runtime.Gosched()
+				syscall.ForkLock.RUnlock()
+				return true
+			})
+			if err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("concurrent audit failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(stop)
+		t.Fatal("deadlock in rejectInheritableFDs under ForkLock contention")
 	}
 }
 

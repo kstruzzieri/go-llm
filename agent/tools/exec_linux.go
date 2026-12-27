@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -345,6 +347,25 @@ func bwrapRejectSymlinkedGitMetadata(root string, metadata []string) error {
 		}
 	}
 	return nil
+}
+
+type fdPeerIdentity struct{}
+
+func snapshotFDPeer(int, uint32) (fdPeerIdentity, bool, bool) {
+	return fdPeerIdentity{}, false, true
+}
+
+const kcmpFile = 0 // Linux KCMP_FILE (linux/kcmp.h)
+
+func sameOpenFileDescription(pin int, pinID openFDIdentity, hasPinID bool, fd int) bool {
+	pid := uintptr(os.Getpid())
+	res, _, errno := unix.Syscall6(unix.SYS_KCMP, pid, pid, kcmpFile, uintptr(pin), uintptr(fd), 0)
+	if errno == 0 {
+		return res == 0
+	}
+	// Restricted seccomp or container environments may block kcmp(2) with
+	// EPERM/ENOSYS; fall back to the pinned open-FD stat/flags check.
+	return hasPinID && matchesOpenFDIdentity(pinID, fd)
 }
 
 // bwrapRejectInheritableFDs is the shared descriptor audit over Linux's

@@ -200,6 +200,37 @@ func netsrcControlSocket(controlID func(string) (uint32, error), peer func(int) 
 	}
 }
 
+// fdPeerIdentity captures a Darwin kernel-control socket's connected peer
+// (control ID and kernel-unique unit number). While the audit holds its
+// private FD_CLOEXEC pin open, XNU cannot free the socket or assign the same
+// (ctlID, ctlUnit) pair to another descriptor (#711).
+type fdPeerIdentity struct {
+	isCtl   bool
+	ctlID   uint32
+	ctlUnit uint32
+}
+
+func snapshotFDPeer(fd int, mode uint32) (fdPeerIdentity, bool, bool) {
+	if mode&unix.S_IFMT != unix.S_IFSOCK {
+		return fdPeerIdentity{}, false, true
+	}
+	sa, err := unix.Getpeername(fd)
+	if err != nil {
+		if errors.Is(err, unix.ENOTCONN) || errors.Is(err, unix.EOPNOTSUPP) {
+			return fdPeerIdentity{}, false, true
+		}
+		return fdPeerIdentity{}, false, false
+	}
+	if ctl, ok := sa.(*unix.SockaddrCtl); ok && ctl.ID != 0 && ctl.Unit != 0 {
+		return fdPeerIdentity{isCtl: true, ctlID: ctl.ID, ctlUnit: ctl.Unit}, true, true
+	}
+	return fdPeerIdentity{}, false, true
+}
+
+func sameOpenFileDescription(_ int, pinID openFDIdentity, hasPinID bool, fd int) bool {
+	return hasPinID && matchesOpenFDIdentity(pinID, fd)
+}
+
 // kernelControlID resolves a kernel control's id (CTLIOCGINFO) through a
 // temporary control socket, marked close-on-exec under ForkLock so no
 // concurrent spawn inherits it, and closed before returning.
