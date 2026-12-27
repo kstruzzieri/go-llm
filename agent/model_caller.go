@@ -93,7 +93,17 @@ func (m *routerModelCaller) Chat(ctx context.Context, req provider.ChatRequest,
 		RequiredCaps:   ModelCallCapabilities(len(req.Tools) > 0),
 		SessionID:      req.SessionID,
 	}
-	if len(m.chain) > 0 {
+	if req.Provider != "" && req.Model != "" {
+		if strings.Contains(req.Provider, "/") {
+			return ModelResult{}, fmt.Errorf("agent: invalid pinned provider %q", req.Provider)
+		}
+		pinned := req.Provider + "/" + req.Model
+		if len(m.chain) > 0 && !chainAdmitsPin(m.chain, req.Provider, req.Model) {
+			return ModelResult{}, fmt.Errorf("agent: pinned model %q is not in preferred chain", pinned)
+		}
+		rr.PreferredChain = []string{pinned}
+		rr.StrictChain = true
+	} else if len(m.chain) > 0 {
 		rr.PreferredChain = append([]string(nil), m.chain...)
 		rr.StrictChain = true
 	}
@@ -117,6 +127,16 @@ func (m *routerModelCaller) Chat(ctx context.Context, req provider.ChatRequest,
 	final := getFinal()
 	final.RouteOutcome = outcome
 	return ModelResult{Response: final, RouteOutcome: outcome}, execErr
+}
+
+func chainAdmitsPin(chain []string, providerName, modelName string) bool {
+	qualified := providerName + "/" + modelName
+	for _, sel := range chain {
+		if sel == qualified || (!strings.Contains(sel, "/") && sel == modelName) {
+			return true
+		}
+	}
+	return false
 }
 
 type routerSummarizer struct {
