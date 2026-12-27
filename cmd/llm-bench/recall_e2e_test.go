@@ -316,6 +316,7 @@ func recallE2ECases(t *testing.T) (string, recallCases) {
 // TestRecallReportMetricsValues, TestRecallReportMissingArtifact,
 // TestEvaluateRecallG2, and TestRecallReportDeterminism.
 func TestRecallEndToEnd(t *testing.T) {
+	t.Parallel()
 	casesPath, cases := recallE2ECases(t)
 	builtDir := t.TempDir()
 	digest, err := buildRecallCorpusWith(context.Background(), casesPath, builtDir, "confirmatory", recallBuildOptions{})
