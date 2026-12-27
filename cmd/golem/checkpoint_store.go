@@ -126,7 +126,15 @@ func checkpointStepError(fact, format string, err error) error {
 
 // openCheckpointStoreAt is openCheckpointStore's work at the resolved path.
 func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointStore, error) {
-	if err := validatePathOutsideWorkspace(path, root); err != nil {
+	target, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("golem: resolve checkpoint db %q: %w", path, err)
+	}
+	disk := target.Disk
+	if disk == "" {
+		return nil, fmt.Errorf("golem: checkpoint db %q names no database file", path)
+	}
+	if err := validatePathOutsideWorkspace(disk, root); err != nil {
 		return nil, &dataPathError{path: path, err: err}
 	}
 	canonicalRoot, err := agenttools.CanonicalWorkspaceRoot(root)
@@ -135,36 +143,50 @@ func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointS
 	}
 	// Create and re-chmod the leaf directory only; existing parents may be
 	// shared/user-configured (mirrors memory.PrepareDBFile's stance).
-	dir := filepath.Dir(path)
+	dir := filepath.Dir(disk)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("golem: create checkpoint dir %q: %w", dir, err)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("golem: chmod checkpoint dir %q: %w", dir, err)
 	}
-	lease, err := acquireFlockLease(path + ".lock")
+	lockPath := disk + ".lock"
+	lease, err := acquireFlockLease(lockPath)
 	if err != nil {
 		if errors.Is(err, errIndexWriterLeaseHeld) {
 			// The line names golem's own lock file (#917).
-			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(path+".lock") + ")"},
-				"%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
+			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(lockPath) + ")"},
+				"%w (lock %s)", errCheckpointLeaseHeld, lockPath)
 		}
 		return nil, err
 	}
-	db, err := memory.OpenHardenedDB(ctx, path)
-	if err != nil {
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, errors.Join(err, lease.Close())
+	}
+	db, err := sql.Open("sqlite", target.DSN)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: open checkpoint db %q: %w", disk, err), lease.Close())
+	}
+	db.SetMaxOpenConns(1)
+	if err := sqlitedsn.CheckMainFile(ctx, db, disk); err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: open checkpoint db %q: %w", disk, err), db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
+	}
+	if err := sqlitedsn.EnableWAL(ctx, db); err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: checkpoint db PRAGMA journal_mode=WAL: %w", err), db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
+	}
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
+		return nil, errors.Join(err, db.Close(), lease.Close())
 	}
 	s := &checkpointStore{
 		db:             db,
-		dbPath:         path,
+		dbPath:         disk,
 		lease:          lease,
 		workspaceHash:  agenttools.ContentHash([]byte(canonicalRoot)),
 		maxCheckpoints: defaultMaxCheckpoints,
 		maxPriorBytes:  defaultMaxPriorBytes,
 	}
 	fail := func(err error) (*checkpointStore, error) {
-		return nil, errors.Join(err, db.Close(), memory.SecureDBFiles(path), lease.Close())
+		return nil, errors.Join(err, db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
 	}
 	// The single connection relies on ON DELETE CASCADE for checkpoint_files.
 	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
@@ -173,7 +195,7 @@ func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointS
 	if err := s.migrate(ctx); err != nil {
 		return fail(err)
 	}
-	if err := memory.SecureDBFiles(path); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		return nil, errors.Join(err, db.Close(), lease.Close())
 	}
 	return s, nil
@@ -277,7 +299,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 }
 
 // secure re-chmods the DB file and sidecars (the #237 per-write invariant).
-func (s *checkpointStore) secure() error { return memory.SecureDBFiles(s.dbPath) }
+func (s *checkpointStore) secure() error { return memory.SecureResolvedDBFiles(s.dbPath) }
 
 // Close releases the DB handle and the workspace lease, joining both errors.
 func (s *checkpointStore) Close() error {

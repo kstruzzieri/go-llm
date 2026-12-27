@@ -75,6 +75,31 @@ func sqliteUnixFullPath(name string) (string, error) {
 	return "/" + strings.Join(out, "/"), nil
 }
 
+// MainFile returns the filesystem path SQLite opened for db's main database
+// ("" for an in-memory or temporary database) via PRAGMA database_list.
+func MainFile(ctx context.Context, db *sql.DB) (string, error) {
+	// The table-valued form loads the schema and can be shadowed by a user table.
+	rows, err := db.QueryContext(ctx, "PRAGMA database_list")
+	if err != nil {
+		return "", fmt.Errorf("sqlitedsn: read main database file: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return "", fmt.Errorf("sqlitedsn: read main database file: %w", err)
+		}
+		if name == "main" {
+			return file, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("sqlitedsn: read main database file: %w", err)
+	}
+	return "", fmt.Errorf("sqlitedsn: read main database file: %w", sql.ErrNoRows)
+}
+
 // CheckMainFile returns an error unless db's main database is the file
 // diskPath names ("" for none), as SQLite reports it. Store openers call it on
 // their first connection before EnableWAL or migrations, so a ResolveTarget
@@ -83,27 +108,12 @@ func sqliteUnixFullPath(name string) (string, error) {
 // create or modify files. This compares names, not file identity, and does not detect
 // replacement at the same pathname or make concurrent path changes safe.
 func CheckMainFile(ctx context.Context, db *sql.DB, diskPath string) error {
-	// The table-valued form loads the schema and can be shadowed by a user table.
-	rows, err := db.QueryContext(ctx, "PRAGMA database_list")
+	file, err := MainFile(ctx, db)
 	if err != nil {
-		return fmt.Errorf("sqlitedsn: read main database file: %w", err)
+		return err
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var seq int
-		var name, file string
-		if err := rows.Scan(&seq, &name, &file); err != nil {
-			return fmt.Errorf("sqlitedsn: read main database file: %w", err)
-		}
-		if name == "main" {
-			if file != diskPath {
-				return fmt.Errorf("sqlitedsn: SQLite opened %q, not the hardened file %q", file, diskPath)
-			}
-			return nil
-		}
+	if file != diskPath {
+		return fmt.Errorf("sqlitedsn: SQLite opened %q, not the hardened file %q", file, diskPath)
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("sqlitedsn: read main database file: %w", err)
-	}
-	return fmt.Errorf("sqlitedsn: read main database file: %w", sql.ErrNoRows)
+	return nil
 }

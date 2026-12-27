@@ -2241,3 +2241,108 @@ func TestPeekCheckpointSummary(t *testing.T) {
 		}
 	})
 }
+
+// TestOpenCheckpointStoreSymlinkAliasSharesLeaseAndSecuresResolvedDisk verifies
+// that two path spellings reaching the same checkpoint DB (through a symlinked
+// parent directory or symlinked DB file) resolve once to the same canonical
+// target.Disk, contend on one .lock lease, and re-secure target.Disk (#931).
+func TestOpenCheckpointStoreSymlinkAliasSharesLeaseAndSecuresResolvedDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink and mode checks")
+	}
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) (aliasPath, realPath string)
+	}{
+		{
+			name: "symlinked parent directory",
+			setup: func(t *testing.T) (string, string) {
+				realDir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				linkParent := filepath.Join(t.TempDir(), "dot-checkpoints")
+				if err := os.Symlink(realDir, linkParent); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(linkParent, "ws.db"), filepath.Join(realDir, "ws.db")
+			},
+		},
+		{
+			name: "symlinked db file",
+			setup: func(t *testing.T) (string, string) {
+				realDir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				realDB := filepath.Join(realDir, "real-ws.db")
+				if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				aliasDir := t.TempDir()
+				aliasDB := filepath.Join(aliasDir, "alias-ws.db")
+				if err := os.Symlink(realDB, aliasDB); err != nil {
+					t.Fatal(err)
+				}
+				return aliasDB, realDB
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			aliasPath, realPath := tc.setup(t)
+
+			s, err := openCheckpointStoreAt(ctx, aliasPath, root)
+			if err != nil {
+				t.Fatalf("openCheckpointStoreAt(alias): %v", err)
+			}
+			defer func() { _ = s.Close() }()
+
+			if s.dbPath != realPath {
+				t.Fatalf("s.dbPath = %q, want canonical %q", s.dbPath, realPath)
+			}
+			if _, err := os.Stat(realPath + ".lock"); err != nil {
+				t.Fatalf("expected lock beside resolved DB %q: %v", realPath+".lock", err)
+			}
+
+			// A second opener using the canonical path must collide on the same lease.
+			second, err := openCheckpointStoreAt(ctx, realPath, root)
+			if second != nil {
+				_ = second.Close()
+			}
+			if !errors.Is(err, errCheckpointLeaseHeld) {
+				t.Fatalf("second open via canonical path = %v, want errCheckpointLeaseHeld", err)
+			}
+
+			// Loosened DB and sidecars beside target.Disk are re-secured by s.secure().
+			for _, p := range []string{realPath, realPath + "-wal", realPath + "-shm"} {
+				if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+					if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Chmod(p, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.secure(); err != nil {
+				t.Fatalf("s.secure(): %v", err)
+			}
+			for _, p := range []string{realPath, realPath + "-wal", realPath + "-shm"} {
+				info, err := os.Stat(p)
+				if err != nil {
+					t.Fatalf("stat %q: %v", p, err)
+				}
+				if info.Mode().Perm() != 0o600 {
+					t.Errorf("%q mode = %o, want 0600", p, info.Mode().Perm())
+				}
+			}
+		})
+	}
+}

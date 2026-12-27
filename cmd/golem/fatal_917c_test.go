@@ -742,7 +742,12 @@ func TestSetupRefusalFacts(t *testing.T) {
 		}
 		got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, append(liveArgs917c(t, tmp), "-allow-write")...)
 		wantC2(t, got, "golem: the checkpoint store at "+dataPathFact(path)+" could not be opened (not a directory)", 1)
-		if want := "golem: checkpoint store: pathguard: resolve data path: lstat " + path + ": not a directory"; got.err == nil || got.err.Error() != want || !errors.Is(got.err, syscall.ENOTDIR) {
+		resolvedData, err := filepath.EvalSymlinks(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDir := filepath.Join(resolvedData, "golem", "checkpoints")
+		if want := fmt.Sprintf("golem: checkpoint store: golem: resolve checkpoint db %q: sqlitedsn: resolve %q: lstat %s: not a directory", path, path, wantDir); got.err == nil || got.err.Error() != want || !errors.Is(got.err, syscall.ENOTDIR) {
 			t.Errorf("Error() = %v\nwant      %q", got.err, want)
 		}
 	})
