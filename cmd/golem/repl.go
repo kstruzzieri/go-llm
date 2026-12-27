@@ -1556,7 +1556,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		case len(fields) == 1:
 			entries := sess.grants.list()
 			_, _ = fmt.Fprintf(out, "session grants: %d\n", len(entries))
-			exposure, suspended := strictExposure(ctx, sess)
+			exposure, suspended, reason := strictExposureView(ctx, sess)
 			if exposure != "" {
 				_, _ = fmt.Fprintln(out, exposure)
 			}
@@ -1564,6 +1564,10 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 			}
 			for _, e := range entries {
+				if sess.strictApproval {
+					_, _ = fmt.Fprintf(out, "  %s  %-11s  %s  %s\n", e.id, grantDisplayScope(e.scope), grantStrictState(e.scope, suspended, reason), e.label)
+					continue
+				}
 				_, _ = fmt.Fprintf(out, "  %s  %-11s  %s\n", e.id, grantDisplayScope(e.scope), e.label)
 			}
 			if sess.destAdmission != nil {
@@ -2077,33 +2081,44 @@ func modeApprovalNote(sess *replSession) string {
 
 // strictExposure is the -strict-approval view of the active conversation
 // (#584): the /grants exposure line and whether reusable approvals are
-// suspended in it. Strict off returns "" and false; without a session each
-// turn starts clean. Neither reads the record. An unreadable record shows as
+// suspended in it.
+func strictExposure(ctx context.Context, sess *replSession) (line string, suspended bool) {
+	line, suspended, _ = strictExposureView(ctx, sess)
+	return line, suspended
+}
+
+// strictExposureView is the single-read -strict-approval view for /grants
+// (#584, #412): the top-level exposure line, whether tool/verifier grants are
+// suspended, and the bounded control-safe suspension reason for each suspended
+// grant row. Strict off returns "", false, ""; without a session each turn
+// starts clean. Neither reads the record. An unreadable record shows as
 // unknown, never as its error, and counts as suspended; a turn whose thread
 // fails to load aborts anyway.
-func strictExposure(ctx context.Context, sess *replSession) (line string, suspended bool) {
+func strictExposureView(ctx context.Context, sess *replSession) (line string, suspended bool, reason string) {
 	switch {
 	case !sess.strictApproval:
-		return "", false
+		return "", false, ""
 	case sess.session == nil:
-		return "exposure: clean (--no-session: each turn starts fresh)", false
+		return "exposure: clean (--no-session: each turn starts fresh)", false, ""
 	}
 	exp, err := sess.runtime.ThreadExposure(ctx, sess.session.id)
 	switch {
 	case err != nil:
-		return "exposure: unknown (could not read the record)", true
+		return "exposure: unknown (could not read the record)", true, "unknown: could not read the record"
 	case !exp.Exposed():
 		if sess.interceptorsOn {
-			return "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)", false
+			return "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)", false, ""
 		}
-		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false
+		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false, ""
 	}
 	kind, label := exposureSource(exp)
 	line = "exposure: " + kind
+	reason = kind
 	if label != "" {
 		line += " (" + label + ")"
+		reason = kind + ": " + label
 	}
-	return line, true
+	return line, true, reason
 }
 
 const golemHelp = `commands:

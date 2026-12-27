@@ -78,6 +78,37 @@ func grantDisplayScope(scope string) string {
 	}
 }
 
+// grantSuspendedByStrict reports whether -strict-approval suspends a held
+// grant in scope once the active conversation is exposed. Tool and post-write
+// verifier grants route through strictApprover.ApproveFresh and are never
+// consulted while exposed; project-context snapshot trust is not a tool
+// approval grant and remains active until explicitly revoked or changed.
+func grantSuspendedByStrict(scope string) bool {
+	switch scope {
+	case grantScopeExec, grantScopeExecPrefix, grantScopeFiles, grantScopeVerify:
+		return true
+	default:
+		return false
+	}
+}
+
+// grantStrictState renders the per-grant state column in /grants under
+// -strict-approval. Reason must already be bounded and single-line (from
+// exposureSource); any recognized credential span is redacted here before
+// display.
+func grantStrictState(scope string, suspended bool, reason string) string {
+	if !suspended || !grantSuspendedByStrict(scope) {
+		return "active"
+	}
+	if hits := secretscan.Scan(reason); len(hits) > 0 {
+		reason = secretscan.Redact(reason, hits)
+	}
+	if reason == "" {
+		return "suspended"
+	}
+	return "suspended (" + reason + ")"
+}
+
 func defaultGrantLabel(scope string) string {
 	switch scope {
 	case grantScopeExec:
