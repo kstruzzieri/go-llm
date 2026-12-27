@@ -311,7 +311,7 @@
 // AGENTS.override.md, CLAUDE.md, CLAUDE.local.md, GEMINI.md, .cursorrules,
 // .windsurfrules, .clinerules, .mcp.json, opencode.json, opencode.jsonc,
 // .golem.json, models.json, the folders .claude, .cursor, .windsurf, .gemini,
-// .codex, .opencode and .agent, and the paths
+// .codex, .opencode, .agent and .agents, and the paths
 // .github/copilot-instructions.md, .github/instructions, .github/prompts,
 // .github/agents, .github/hooks, .github/copilot, .vscode/mcp.json and
 // .vscode/settings.json. The answer a denies and grants nothing, /auto-edits

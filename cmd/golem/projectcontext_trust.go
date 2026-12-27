@@ -98,8 +98,8 @@ func preflightProjectContextDeferred(ctx context.Context, out io.Writer, root st
 	if f.noProjectContext {
 		return projectContextState{disabled: true}, false, nil, nil
 	}
-	docs, loadErr := loadProjectContextDocs(ctx, root, os.Getenv)
-	state := newProjectContextState(root, docs, false, nil)
+	snap, loadErr := loadProjectContextSnapshot(ctx, root, os.Getenv)
+	state := newProjectContextStateFromSnapshot(root, snap, false, nil)
 	state.unavailable = loadErr != nil
 	scripted := scriptedProjectContext(f)
 	if f.trustProjectContextSet && scripted {
@@ -110,7 +110,7 @@ func preflightProjectContextDeferred(ctx context.Context, out io.Writer, root st
 	var mismatchErr *projectContextTrustError
 	if f.trustProjectContextSet {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
-		pending = loadErr == nil && len(docs) > 0 && digest == state.digest
+		pending = loadErr == nil && state.hasContent() && digest == state.digest
 		if !pending {
 			mismatchErr = state.requirementError(digest, loadErr)
 		}
@@ -120,7 +120,7 @@ func preflightProjectContextDeferred(ctx context.Context, out io.Writer, root st
 			return state, true, nil, ctx.Err()
 		}
 		var deferred *deferredProjectContextReview
-		if loadErr != nil || len(docs) > 0 || mismatchErr != nil {
+		if loadErr != nil || state.hasContent() || mismatchErr != nil {
 			deferred = &deferredProjectContextReview{loadErr: loadErr}
 			if mismatchErr != nil {
 				deferred.mismatchLine = mismatchErr.human()
@@ -145,7 +145,7 @@ func (s projectContextState) requirementError(expected [32]byte, cause error) *p
 	actual := "no documents"
 	if cause != nil {
 		actual = "unavailable: " + gitContextText(cause.Error())
-	} else if len(s.docs) > 0 {
+	} else if s.hasContent() {
 		e.reason = "local approval required"
 		if s.digest == expected && s.lastApprovedGrantKey != "" && s.grantKey != s.lastApprovedGrantKey {
 			e.reason = "source identity changed; " + e.reason
@@ -169,10 +169,10 @@ func showProjectContext(out io.Writer, state projectContextState, cause error, s
 		_ = spacer.writeBlock(out, "project context unavailable: "+projectContextCauseText(cause)+"\n")
 		return false
 	}
-	if len(state.docs) == 0 {
+	if !state.hasContent() {
 		return false
 	}
-	return spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted)) == nil && out != io.Discard
+	return spacer.writeBlock(out, projectContextManifestWithSkills(state.docs, state.skills, state.digest, nil, false, scripted)) == nil && out != io.Discard
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
@@ -185,11 +185,11 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 	if s == nil || s.disabled {
 		return ctx.Err()
 	}
-	docs, err := loadProjectContextDocs(ctx, sess.root, os.Getenv)
+	snap, err := loadProjectContextSnapshot(ctx, sess.root, os.Getenv)
 	if err != nil {
-		docs = nil
+		snap = projectContextSnapshot{}
 	}
-	s.replace(sess.root, docs, sess.grants)
+	s.replaceSnapshot(sess.root, snap, sess.grants)
 	s.unavailable = err != nil
 	// K1: the untrusted manifest prints once per review of one grant key. A
 	// load error or trust ends the review, so the next untrusted sight prints.
@@ -214,8 +214,9 @@ func publishProjectContext(sess *replSession, snap gitContextSnapshot, trusted b
 			key = sess.projectContext.grantKey
 		}
 	}
+	wantProjectBlock := key != "" && len(docs) > 0
 	sameGit := (snap.Block != "") == (sess.gitSnapshot.Block != "") && reflect.DeepEqual(snap.State, sess.gitSnapshot.State)
-	if sameGit && (sess.sysInputs.gitContext != "") == (snap.Block != "") && key == sess.publishedProjectKey && (sess.sysInputs.projectContext != "") == (key != "") {
+	if sameGit && (sess.sysInputs.gitContext != "") == (snap.Block != "") && key == sess.publishedProjectKey && (sess.sysInputs.projectContext != "") == wantProjectBlock {
 		sess.gitSnapshot.Absence = snap.Absence
 		return nil
 	}
@@ -269,7 +270,7 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		var err error
 		if digest, err = parseProjectContextDigest(fields[1]); err != nil {
 			refusal = projectContextDigestFormat
-		} else if consent = cause == nil && len(s.docs) > 0 && digest == s.digest; !consent {
+		} else if consent = cause == nil && s.hasContent() && digest == s.digest; !consent {
 			refusal = s.requirementError(digest, cause).human()
 		}
 	default:
@@ -288,9 +289,9 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		}
 		s.approve(sess.grants, digest)
 	}
-	if cause == nil && len(s.docs) == 0 {
+	if cause == nil && !s.hasContent() {
 		// Asked for explicitly, so the empty result is shown.
-		_, _ = io.WriteString(out, projectContextManifest(nil, s.digest, nil, sess.projectContextScripted))
+		_, _ = io.WriteString(out, projectContextManifestWithSkills(nil, nil, s.digest, nil, false, sess.projectContextScripted))
 	} else {
 		showPublishedProjectContext(out, sess, cause, nil)
 	}
@@ -309,24 +310,32 @@ func showPublishedProjectContext(out io.Writer, sess *replSession, cause error, 
 		s.noteShown(showProjectContext(out, *s, cause, sess.projectContextScripted, spacer))
 		return
 	}
-	frame := sess.sysInputs.projectContext
-	opener := strings.Index(frame, "<<<PROJECT_CONTEXT ")
-	key := strings.Fields(frame[opener:])[1]
-	statuses := make([]projectContextRetention, len(s.docs))
-	for i, doc := range s.docs {
-		statuses[i] = projectContextOmitted
-		header := strings.Index(sess.sysInputs.projectContext, fmt.Sprintf("\n[%s P%d] source=", key, i+1))
-		if header < 0 {
-			continue
+	var statuses []projectContextRetention
+	if len(s.docs) > 0 {
+		statuses = make([]projectContextRetention, len(s.docs))
+		for i := range statuses {
+			statuses[i] = projectContextOmitted
 		}
-		start := header + strings.IndexByte(frame[header+1:], '\n') + 2
-		statuses[i] = projectContextTruncated
-		content := neutralizeFence(strings.ToValidUTF8(doc.Content, "�")) + "\n"
-		if !doc.Truncated && strings.HasPrefix(sess.sysInputs.projectContext[start:], content) {
-			statuses[i] = projectContextRetained
+		frame := sess.sysInputs.projectContext
+		if opener := strings.Index(frame, "<<<PROJECT_CONTEXT "); opener >= 0 {
+			if fields := strings.Fields(frame[opener:]); len(fields) >= 2 {
+				key := fields[1]
+				for i, doc := range s.docs {
+					header := strings.Index(frame, fmt.Sprintf("\n[%s P%d] source=", key, i+1))
+					if header < 0 {
+						continue
+					}
+					start := header + strings.IndexByte(frame[header+1:], '\n') + 2
+					statuses[i] = projectContextTruncated
+					content := neutralizeFence(strings.ToValidUTF8(doc.Content, "�")) + "\n"
+					if !doc.Truncated && strings.HasPrefix(frame[start:], content) {
+						statuses[i] = projectContextRetained
+					}
+				}
+			}
 		}
 	}
-	manifest := projectContextManifest(s.docs, s.digest, statuses, sess.projectContextScripted)
+	manifest := projectContextManifestWithSkills(s.docs, s.skills, s.digest, statuses, true, sess.projectContextScripted)
 	_ = spacer.writeBlock(out, manifest+"project context approved: "+formatProjectContextDigest(s.digest)+"\n")
 }
 
@@ -346,12 +355,18 @@ const (
 )
 
 type projectContextState struct {
-	docs           []projectcontext.Document
-	digest         [32]byte
-	grantKey       string
-	disabled       bool
-	unavailable    bool // the last discovery failed: "no documents" is never inferred from an error
-	requiredDigest *[32]byte
+	docs            []projectcontext.Document
+	skills          []projectcontext.Skill
+	skillsByName    map[string]projectcontext.Skill
+	invalidSkills   map[string]skillIssue
+	skillsRootIssue *skillIssue
+	skillCollisions []skillCollision
+	skillIssues     []skillIssue
+	digest          [32]byte
+	grantKey        string
+	disabled        bool
+	unavailable     bool // the last discovery failed: "no documents" is never inferred from an error
+	requiredDigest  *[32]byte
 	// Diagnostic history only; live authority always comes from approvalGrants.
 	lastApprovedGrantKey string
 	// shown marks that the untrusted manifest for grantKey reached a visible
@@ -366,11 +381,41 @@ type projectContextState struct {
 }
 
 func newProjectContextState(root string, docs []projectcontext.Document, disabled bool, requiredDigest *[32]byte) projectContextState {
+	return newProjectContextStateFromSnapshot(root, projectContextSnapshot{docs: docs}, disabled, requiredDigest)
+}
+
+func newProjectContextStateFromSnapshot(root string, snap projectContextSnapshot, disabled bool, requiredDigest *[32]byte) projectContextState {
+	skills := slices.Clone(snap.skills)
+	var skillsByName map[string]projectcontext.Skill
+	if len(skills) > 0 {
+		skillsByName = make(map[string]projectcontext.Skill, len(skills))
+		for _, sk := range skills {
+			skillsByName[sk.Name] = sk
+		}
+	}
+	var invalid map[string]skillIssue
+	if len(snap.invalidSkills) > 0 {
+		invalid = make(map[string]skillIssue, len(snap.invalidSkills))
+		for k, v := range snap.invalidSkills {
+			invalid[k] = v
+		}
+	}
+	var rootIssue *skillIssue
+	if snap.skillsRootIssue != nil {
+		cp := *snap.skillsRootIssue
+		rootIssue = &cp
+	}
 	state := projectContextState{
-		docs:     slices.Clone(docs),
-		digest:   projectContextDigest(docs),
-		grantKey: projectContextGrantKey(root, docs),
-		disabled: disabled,
+		docs:            slices.Clone(snap.docs),
+		skills:          skills,
+		skillsByName:    skillsByName,
+		invalidSkills:   invalid,
+		skillsRootIssue: rootIssue,
+		skillCollisions: slices.Clone(snap.skillCollisions),
+		skillIssues:     slices.Clone(snap.skillIssues),
+		digest:          projectContextDigestWithSkills(snap.docs, skills),
+		grantKey:        projectContextGrantKeyWithSkills(root, snap.docs, skills),
+		disabled:        disabled,
 	}
 	if requiredDigest != nil {
 		required := *requiredDigest
@@ -379,12 +424,24 @@ func newProjectContextState(root string, docs []projectcontext.Document, disable
 	return state
 }
 
+func (s projectContextState) hasContent() bool {
+	return len(s.docs)+len(s.skills) > 0
+}
+
+func (s projectContextState) matchesKnownOrInvalidSkill(name string) bool {
+	if _, ok := s.skillsByName[name]; ok {
+		return true
+	}
+	_, bad := s.invalidSkills[name]
+	return bad
+}
+
 func (s projectContextState) trusted(grants *approvalGrants) bool {
-	return !s.disabled && len(s.docs) > 0 && grants.granted(grantScopeProjectContext, s.grantKey)
+	return !s.disabled && s.hasContent() && grants.granted(grantScopeProjectContext, s.grantKey)
 }
 
 func (s *projectContextState) approve(grants *approvalGrants, digest [32]byte) bool {
-	if s.disabled || len(s.docs) == 0 || digest != s.digest || grants == nil {
+	if s.disabled || !s.hasContent() || digest != s.digest || grants == nil {
 		return false
 	}
 	grants.grant(grantScopeProjectContext, s.grantKey)
@@ -406,8 +463,16 @@ func (s *projectContextState) noteShown(wrote bool) {
 // replace keeps the state, shown mark included, when the grant key is unchanged;
 // a changed key (a move, an edit, or no documents) starts with no mark.
 func (s *projectContextState) replace(root string, docs []projectcontext.Document, grants *approvalGrants) bool {
-	next := newProjectContextState(root, docs, s.disabled, s.requiredDigest)
+	return s.replaceSnapshot(root, projectContextSnapshot{docs: docs}, grants)
+}
+
+func (s *projectContextState) replaceSnapshot(root string, snap projectContextSnapshot, grants *approvalGrants) bool {
+	next := newProjectContextStateFromSnapshot(root, snap, s.disabled, s.requiredDigest)
 	if next.grantKey == s.grantKey {
+		s.invalidSkills = next.invalidSkills
+		s.skillsRootIssue = next.skillsRootIssue
+		s.skillCollisions = next.skillCollisions
+		s.skillIssues = next.skillIssues
 		return false
 	}
 	grants.revoke(grantScopeProjectContext, s.grantKey)
@@ -573,7 +638,11 @@ func projectContextOmissionCost(n int) int {
 }
 
 func projectContextManifest(docs []projectcontext.Document, digest [32]byte, statuses []projectContextRetention, scripted bool) string {
-	if len(docs) == 0 {
+	return projectContextManifestWithSkills(docs, nil, digest, statuses, false, scripted)
+}
+
+func projectContextManifestWithSkills(docs []projectcontext.Document, skills []projectcontext.Skill, digest [32]byte, statuses []projectContextRetention, approved, scripted bool) string {
+	if len(docs) == 0 && len(skills) == 0 {
 		return "project context: no documents\n"
 	}
 	displayDigest := formatProjectContextDigest(digest)
@@ -587,6 +656,14 @@ func projectContextManifest(docs []projectcontext.Document, digest [32]byte, sta
 		_, _ = fmt.Fprintf(&b, "%s %s: %d bytes, sha256:%x, %s\n",
 			gitContextText(doc.Source), strconv.QuoteToGraphic(strings.ToValidUTF8(doc.Path, "�")), doc.Size, doc.Hash, status)
 	}
+	for _, sk := range skills {
+		status := "not injected"
+		if approved {
+			status = "on /" + sk.Name
+		}
+		_, _ = fmt.Fprintf(&b, "workspace skill /%s %s: %d bytes, sha256:%x, %s\n",
+			sk.Name, strconv.QuoteToGraphic(strings.ToValidUTF8(sk.Path, "\ufffd")), sk.Size, sk.Hash, status)
+	}
 	command := "/trust"
 	if scripted {
 		command = "-trust-project-context"
@@ -597,10 +674,18 @@ func projectContextManifest(docs []projectcontext.Document, digest [32]byte, sta
 }
 
 func projectContextDigest(docs []projectcontext.Document) [32]byte {
-	return sha256.Sum256(projectContextDigestPreimage(docs))
+	return projectContextDigestWithSkills(docs, nil)
+}
+
+func projectContextDigestWithSkills(docs []projectcontext.Document, skills []projectcontext.Skill) [32]byte {
+	return sha256.Sum256(projectContextDigestPreimageWithSkills(docs, skills))
 }
 
 func projectContextDigestPreimage(docs []projectcontext.Document) []byte {
+	return projectContextDigestPreimageWithSkills(docs, nil)
+}
+
+func projectContextDigestPreimageWithSkills(docs []projectcontext.Document, skills []projectcontext.Skill) []byte {
 	var h bytes.Buffer
 	_, _ = h.Write([]byte(projectContextContentDomain))
 	writeUint64(&h, uint64(len(docs)))
@@ -609,15 +694,35 @@ func projectContextDigestPreimage(docs []projectcontext.Document) []byte {
 		writeBytes(&h, []byte(filepath.Base(doc.Path)))
 		_, _ = h.Write(doc.Hash[:])
 	}
+	// Keep zero-skill repos byte-identical to v0.10.0. Because the docs prefix
+	// is length-delimited, appending a non-zero skill count cannot collide with
+	// a zero-skill preimage. Hash workspace-relative slash path, raw size, and
+	// raw SHA-256 (never filepath.Base, which is always "SKILL.md").
+	if len(skills) > 0 {
+		writeUint64(&h, uint64(len(skills)))
+		for _, sk := range skills {
+			writeBytes(&h, []byte(sk.RelPath))
+			writeUint64(&h, uint64(sk.Size))
+			_, _ = h.Write(sk.Hash[:])
+		}
+	}
 	return h.Bytes()
 }
 
 func projectContextGrantKey(root string, docs []projectcontext.Document) string {
-	sum := sha256.Sum256(projectContextGrantPreimage(root, docs))
+	return projectContextGrantKeyWithSkills(root, docs, nil)
+}
+
+func projectContextGrantKeyWithSkills(root string, docs []projectcontext.Document, skills []projectcontext.Skill) string {
+	sum := sha256.Sum256(projectContextGrantPreimageWithSkills(root, docs, skills))
 	return hex.EncodeToString(sum[:])
 }
 
 func projectContextGrantPreimage(root string, docs []projectcontext.Document) []byte {
+	return projectContextGrantPreimageWithSkills(root, docs, nil)
+}
+
+func projectContextGrantPreimageWithSkills(root string, docs []projectcontext.Document, skills []projectcontext.Skill) []byte {
 	var h bytes.Buffer
 	_, _ = h.Write([]byte(projectContextGrantDomain))
 	writeBytes(&h, []byte(root))
@@ -626,6 +731,15 @@ func projectContextGrantPreimage(root string, docs []projectcontext.Document) []
 		writeBytes(&h, []byte(doc.Source))
 		writeBytes(&h, []byte(doc.Path))
 		_, _ = h.Write(doc.Hash[:])
+	}
+	if len(skills) > 0 {
+		writeUint64(&h, uint64(len(skills)))
+		for _, sk := range skills {
+			writeBytes(&h, []byte(sk.RelPath))
+			writeBytes(&h, []byte(sk.Path))
+			writeUint64(&h, uint64(sk.Size))
+			_, _ = h.Write(sk.Hash[:])
+		}
 	}
 	return h.Bytes()
 }

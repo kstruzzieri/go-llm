@@ -66,7 +66,9 @@ func TestIsHarnessPathWindows(t *testing.T) {
 		{`.github\hooks\x.json`, true},
 		{`C:\repo\CLAUDE.md::$DATA`, true},
 		{`sub\.Claude\settings.json`, true},
+		{`sub\.Agents\skills\review\SKILL.md`, true},
 		{`notes\claude-old\x`, false},
+		{`notes\agents-old\x`, false},
 	} {
 		if got := IsHarnessPath(tc.in); got != tc.want {
 			t.Errorf("IsHarnessPath(%q) = %v, want %v", tc.in, got, tc.want)
