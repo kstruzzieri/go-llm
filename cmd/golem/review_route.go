@@ -298,11 +298,13 @@ func captureGitDirtySnapshot(ctx context.Context, root string) (snapshot map[str
 		}
 		return nil, true, err
 	}
+	// A directory's mtime does not change when an existing child is edited.
+	// Ask Git for each untracked file, preserving its ignore rules.
 	out, err := hostgit.Run(
 		ctx,
 		opts,
 		reviewGitStatusMaxBytes,
-		"status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty",
+		"status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty",
 	)
 	if err != nil {
 		if hostgit.IsNotRepository(err) {
@@ -325,7 +327,14 @@ func captureGitDirtySnapshot(ctx context.Context, root string) (snapshot map[str
 
 	snapshot = make(map[string]string, len(entries))
 	for relPath, code := range entries {
-		snapshot[relPath] = hashDirtyWorkspaceEntry(rootFS, relPath, code)
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		digest, err := hashDirtyWorkspaceEntry(rootFS, relPath, code)
+		if err != nil {
+			return nil, true, err
+		}
+		snapshot[relPath] = digest
 	}
 	return snapshot, true, nil
 }
@@ -393,7 +402,7 @@ func parsePorcelainV2Status(raw []byte, workspacePrefix string) map[string]strin
 	return entries
 }
 
-func hashDirtyWorkspaceEntry(rootFS *os.Root, relPath, statusCode string) string {
+func hashDirtyWorkspaceEntry(rootFS *os.Root, relPath, statusCode string) (string, error) {
 	native := filepath.FromSlash(relPath)
 	h := sha256.New()
 	_, _ = io.WriteString(h, statusCode)
@@ -401,37 +410,41 @@ func hashDirtyWorkspaceEntry(rootFS *os.Root, relPath, statusCode string) string
 	_, _ = io.WriteString(h, relPath)
 	_, _ = io.WriteString(h, "\x00")
 
+	info, err := rootFS.Lstat(native)
+	if errors.Is(err, os.ErrNotExist) {
+		_, _ = io.WriteString(h, "missing")
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("golem: stat dirty entry: %w", err)
+	}
+	// Git can still collapse embedded repositories to a single directory.
+	// An incomplete snapshot cannot establish authorship.
+	if info.IsDir() {
+		return "", errors.New("golem: dirty directory contents unknown")
+	}
 	// Never read bytes from credential-shaped paths; hash stat metadata only.
 	if interceptor.IsCredentialPath(relPath) {
-		_, _ = io.WriteString(h, "cred\x00")
-		if info, err := rootFS.Lstat(native); err == nil {
-			_, _ = fmt.Fprintf(h, "%d:%d:%s", info.Size(), info.ModTime().UnixNano(), info.Mode())
-		}
-		return hex.EncodeToString(h.Sum(nil))
-	}
-
-	info, err := rootFS.Lstat(native)
-	if err != nil {
-		_, _ = io.WriteString(h, "missing")
-		return hex.EncodeToString(h.Sum(nil))
+		_, _ = fmt.Fprintf(h, "cred\x00%d:%d:%s", info.Size(), info.ModTime().UnixNano(), info.Mode())
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		_, _ = fmt.Fprintf(h, "symlink:%d:%d", info.Size(), info.ModTime().UnixNano())
-		return hex.EncodeToString(h.Sum(nil))
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
-	if info.IsDir() {
-		_, _ = fmt.Fprintf(h, "dir:%d", info.ModTime().UnixNano())
-		return hex.EncodeToString(h.Sum(nil))
+	if !info.Mode().IsRegular() || info.Size() > reviewDirtyHashMaxBytes {
+		return "", errors.New("golem: dirty file cannot be fully fingerprinted")
 	}
 	f, err := rootFS.Open(native)
 	if err != nil {
-		_, _ = fmt.Fprintf(h, "unreadable:%d:%d", info.Size(), info.ModTime().UnixNano())
-		return hex.EncodeToString(h.Sum(nil))
+		return "", fmt.Errorf("golem: open dirty file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	_, _ = io.CopyN(h, f, reviewDirtyHashMaxBytes)
+	if _, err := io.CopyN(h, f, info.Size()); err != nil {
+		return "", fmt.Errorf("golem: hash dirty file: %w", err)
+	}
 	_, _ = fmt.Fprintf(h, "\x00%d", info.Size())
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // planCodeReviewRoute resolves the lazy "code-review" side-task route using

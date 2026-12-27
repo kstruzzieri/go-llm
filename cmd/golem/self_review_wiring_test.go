@@ -817,6 +817,14 @@ func TestSelfReviewWiring_PlanAndExecutionFallbackToAuthor(t *testing.T) {
 // Scenario 6: Unknown authorship (empty author set & real temp git repo with
 // external dirty edits, while co-edited self-review remains self_review).
 func TestSelfReviewWiring_UnknownAuthorshipAndExternalGitEdits(t *testing.T) {
+	for _, path := range []string{"app.go", "internal/newpkg/app.go"} {
+		t.Run(path, func(t *testing.T) {
+			testExternalGitEdit(t, path)
+		})
+	}
+}
+
+func testExternalGitEdit(t *testing.T, path string) {
 	ctx := context.Background()
 	repo := t.TempDir()
 	runGit := func(args ...string) {
@@ -869,12 +877,16 @@ func TestSelfReviewWiring_UnknownAuthorshipAndExternalGitEdits(t *testing.T) {
 		t.Fatalf("empty author review = (%q, out=%q), want authorship unknown", emptyRes.Authorship, emptyOut.String())
 	}
 
-	// 2. Authoring turn edits app.go -> attributed to session; different reviewer stays quiet.
+	// 2. The author edits a tracked file or creates a new untracked package.
 	preDirty, preOK := sess.capturePreTurnGitBaseline(ctx)
 	if !preOK {
 		t.Fatal("capturePreTurnGitBaseline failed in real git repo")
 	}
-	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// authored by model\n"), 0o600); err != nil {
+	file := filepath.Join(repo, path)
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("package app\n// model\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sess.recordTurnAuthors(ctx, agent.Result{
@@ -897,9 +909,9 @@ func TestSelfReviewWiring_UnknownAuthorshipAndExternalGitEdits(t *testing.T) {
 			cleanRes.Authorship, cleanRes.ExternalDirty, cleanOut.String())
 	}
 
-	// 3. External edit modifies app.go outside Golem -> different reviewer is AuthorshipUnknown,
-	//    while the authoring model itself STILL reports AuthorshipSelfReview.
-	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// human edited externally\n"), 0o600); err != nil {
+	// 3. Overwrite in place without changing the file size or directory entries.
+	// A different reviewer must see unknown authorship, the author still sees self-review.
+	if err := os.WriteFile(file, []byte("package app\n// human\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var extOut bytes.Buffer
@@ -927,6 +939,40 @@ func TestSelfReviewWiring_UnknownAuthorshipAndExternalGitEdits(t *testing.T) {
 	}
 	if coEditSelfRes.Authorship != provider.AuthorshipSelfReview {
 		t.Fatalf("co-edited same model = %q, want self_review (must never hide behind unknown)", coEditSelfRes.Authorship)
+	}
+}
+
+func TestDirtySnapshotUnverifiableEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create func(*testing.T, string)
+	}{
+		{"embedded repository", func(t *testing.T, repo string) {
+			runTestGit(t, repo, "init", "embedded")
+		}},
+		{"file larger than hash limit", func(t *testing.T, repo string) {
+			file := filepath.Join(repo, "large.txt")
+			writeTestFile(t, file, "start", 0o600)
+			if err := os.Truncate(file, reviewDirtyHashMaxBytes+1); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := t.TempDir()
+			runTestGit(t, repo, "init")
+			sess := &replSession{root: repo}
+			pre, ok := sess.capturePreTurnGitBaseline(ctx)
+			if !ok {
+				t.Fatal("missing Git baseline")
+			}
+			tc.create(t, repo)
+			sess.updateAttributedGitDirty(ctx, pre, ok)
+			if !sess.hasExternalDirtyEdits(ctx) {
+				t.Fatal("an incomplete snapshot cannot establish authorship")
+			}
+		})
 	}
 }
 
