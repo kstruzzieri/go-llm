@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/internal/modeltext"
@@ -102,6 +103,7 @@ func (v ReviewVerdict) Valid() bool {
 
 // ObservedRun records one host-executed command or check (labeled O1..On) that
 // a structured review is allowed to cite for EvidenceObserved findings.
+// Runs without a nonblank Summary are ignored.
 type ObservedRun struct {
 	ID      string `json:"id"`
 	Summary string `json:"summary"`
@@ -114,6 +116,9 @@ type ReviewRequest struct {
 	Code   string `json:"code,omitempty"`
 	Diff   string `json:"diff,omitempty"`
 	Intent string `json:"intent,omitempty"`
+	// Target identifies the reviewed revision for the report header only.
+	// It is not sent to the model or retriever.
+	Target string `json:"target,omitempty"`
 }
 
 // ReviewFinding represents one actionable defect or risk identified during a
@@ -133,6 +138,10 @@ type ReviewFinding struct {
 // ReviewReport is the structured result of a code review, pairing typed
 // findings and declared missing context with a Go-derived gate verdict.
 type ReviewReport struct {
+	// Target and GeneratedAt are host metadata. ParseReviewReport leaves them
+	// unset, and ReviewStructured fills them from the request and completion time.
+	Target          string                 `json:"target,omitempty"`
+	GeneratedAt     time.Time              `json:"generated_at,omitzero"`
 	Verdict         ReviewVerdict          `json:"verdict"`
 	StatedVerdict   ReviewVerdict          `json:"stated_verdict"`
 	VerdictMismatch bool                   `json:"verdict_mismatch"`
@@ -163,16 +172,16 @@ type wireReviewFinding struct {
 	WitnessIDs   []*string `json:"witness_ids"`
 }
 
-func rejectDuplicateJSONKeys(data []byte) error {
+func validateReviewKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil {
 		return err
 	}
-	return walkJSONForDuplicateKeys(dec, tok)
+	return walkReviewKeys(dec, tok)
 }
 
-func walkJSONForDuplicateKeys(dec *json.Decoder, tok json.Token) error {
+func walkReviewKeys(dec *json.Decoder, tok json.Token) error {
 	delim, ok := tok.(json.Delim)
 	if !ok {
 		return nil
@@ -189,17 +198,24 @@ func walkJSONForDuplicateKeys(dec *json.Decoder, tok json.Token) error {
 			if !ok {
 				return fmt.Errorf("expected object key, got %T", keyTok)
 			}
-			folded := strings.ToLower(key)
-			if seen[folded] {
+			// encoding/json also matches struct tags by Unicode case folding.
+			// Restrict names to the schema's lowercase ASCII alphabet so that
+			// DisallowUnknownFields and this duplicate check agree on identity.
+			for _, r := range key {
+				if r != '_' && (r < 'a' || r > 'z') {
+					return fmt.Errorf("noncanonical JSON key %q", key)
+				}
+			}
+			if seen[key] {
 				return fmt.Errorf("duplicate JSON key %q", key)
 			}
-			seen[folded] = true
+			seen[key] = true
 
 			valTok, err := dec.Token()
 			if err != nil {
 				return err
 			}
-			if err := walkJSONForDuplicateKeys(dec, valTok); err != nil {
+			if err := walkReviewKeys(dec, valTok); err != nil {
 				return err
 			}
 		}
@@ -211,7 +227,7 @@ func walkJSONForDuplicateKeys(dec *json.Decoder, tok json.Token) error {
 			if err != nil {
 				return err
 			}
-			if err := walkJSONForDuplicateKeys(dec, elemTok); err != nil {
+			if err := walkReviewKeys(dec, elemTok); err != nil {
 				return err
 			}
 		}
@@ -359,6 +375,9 @@ func normalizeObservedRuns(runs []ObservedRun) []ObservedRun {
 	seenOut := make(map[string]bool, len(runs))
 	nextNum := 0
 	for _, r := range runs {
+		if strings.TrimSpace(r.Summary) == "" {
+			continue
+		}
 		id := strings.TrimSpace(r.ID)
 		if id == "" {
 			for {
@@ -522,6 +541,8 @@ func (cr *CodeReviewer) ReviewStructured(ctx context.Context, req ReviewRequest,
 	if err != nil {
 		return nil, fmt.Errorf("analysis: review structured: %w", err)
 	}
+	report.Target = req.Target
+	report.GeneratedAt = time.Now().UTC()
 	report.Model = resp.Model
 	report.Provider = resp.Provider
 	report.RouteOutcome = resp.RouteOutcome
@@ -547,7 +568,9 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("%w: trailing content after JSON object", ErrReviewMalformed)
 	}
-	if err := rejectDuplicateJSONKeys([]byte(unwrapped)); err != nil {
+	// Let Decode enforce JSON syntax and nesting limits before walking tokens.
+	// Do not use any decoded field until the original keys have been checked.
+	if err := validateReviewKeys([]byte(unwrapped)); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrReviewMalformed, err)
 	}
 
@@ -597,7 +620,7 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 	var keptWitnesses []ObservedRun
 	for _, w := range witnessed {
 		id := strings.TrimSpace(w.ID)
-		if id == "" || validWitness[id] {
+		if id == "" || strings.TrimSpace(w.Summary) == "" || validWitness[id] {
 			continue
 		}
 		validWitness[id] = true
@@ -758,7 +781,8 @@ func formatEvidenceLabel(f ReviewFinding) string {
 }
 
 // FormatReviewReport renders report as a deterministic, line-oriented report
-// record compatible with the ai-toolkit report grammar. Returns "" for nil.
+// record compatible with the ai-toolkit report grammar. Absent host metadata
+// is labeled "unknown". Returns "" for nil.
 func FormatReviewReport(report *ReviewReport) string {
 	if report == nil {
 		return ""
@@ -767,6 +791,15 @@ func FormatReviewReport(report *ReviewReport) string {
 	title := strings.TrimSpace(promptfence.FlattenLine(report.Summary))
 	if title == "" {
 		title = "Structured code review"
+	}
+
+	target := strings.TrimSpace(promptfence.FlattenLine(report.Target))
+	if target == "" {
+		target = "unknown"
+	}
+	generated := "unknown"
+	if !report.GeneratedAt.IsZero() {
+		generated = report.GeneratedAt.UTC().Format(time.RFC3339)
 	}
 
 	assistant := "unknown"
@@ -782,7 +815,10 @@ func FormatReviewReport(report *ReviewReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Report: %s\n\n", title)
 	b.WriteString("workflow: go-llm/analysis\n")
+	b.WriteString("pack: analysis/review_structured.go\n")
+	fmt.Fprintf(&b, "target: %s\n", target)
 	fmt.Fprintf(&b, "assistant: %s\n", assistant)
+	fmt.Fprintf(&b, "generated: %s\n", generated)
 	fmt.Fprintf(&b, "ai_stated_verdict: %s\n\n", formatStatedVerdictLabel(report.StatedVerdict))
 
 	b.WriteString("## Context\n\n")

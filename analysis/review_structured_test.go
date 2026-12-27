@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -176,6 +177,8 @@ func TestParseReviewReport_Malformed(t *testing.T) {
 		{name: "null stated_verdict", raw: `{"findings":[],"missing_context":[],"stated_verdict":null}`},
 		{name: "non-string stated_verdict", raw: `{"findings":[],"missing_context":[],"stated_verdict":123}`},
 		{name: "unknown top-level key verdict", raw: `{"findings":[],"missing_context":[],"stated_verdict":"approve","verdict":"approve"}`},
+		{name: "model cannot set target", raw: `{"findings":[],"missing_context":[],"stated_verdict":"approve","target":"wrong revision"}`},
+		{name: "model cannot set timestamp", raw: `{"findings":[],"missing_context":[],"stated_verdict":"approve","generated_at":"2026-01-02T03:04:05Z"}`},
 		{name: "unknown finding key evidence_downgraded", raw: `{"findings":[{"severity":"low","location":"a.go:1","why_it_matters":"x","suggested_fix":"y","evidence":"cited","evidence_downgraded":false}],"missing_context":[],"stated_verdict":"approve"}`},
 		{name: "unknown finding key witness_id singular", raw: `{"findings":[{"severity":"low","location":"a.go:1","why_it_matters":"x","suggested_fix":"y","evidence":"observed","witness_id":"O1"}],"missing_context":[],"stated_verdict":"approve"}`},
 		{name: "empty finding location", raw: `{"findings":[{"severity":"low","location":"   ","why_it_matters":"x","suggested_fix":"y","evidence":"cited"}],"missing_context":[],"stated_verdict":"approve"}`},
@@ -190,6 +193,10 @@ func TestParseReviewReport_Malformed(t *testing.T) {
 		{name: "empty stated_verdict enum", raw: `{"findings":[],"missing_context":[],"stated_verdict":""}`},
 		{name: "duplicate top-level findings key", raw: `{"findings":[{"severity":"critical","location":"a.go:1","why_it_matters":"rce","suggested_fix":"fix","evidence":"cited"}],"findings":[],"missing_context":[],"stated_verdict":"approve"}`},
 		{name: "case-folded duplicate findings key", raw: `{"Findings":[{"severity":"critical","location":"a.go:1","why_it_matters":"rce","suggested_fix":"fix","evidence":"cited"}],"findings":[],"missing_context":[],"stated_verdict":"approve"}`},
+		{name: "noncanonical key without duplicate", raw: `{"Findings":[],"missing_context":[],"stated_verdict":"approve"}`},
+		{name: "unicode alias cannot replace findings", raw: `{"findings":[{"severity":"high","location":"a.go:1","why_it_matters":"bug","suggested_fix":"fix","evidence":"cited"}],"finding\u017f":[],"missing_context":[],"stated_verdict":"block"}`},
+		{name: "unicode alias cannot replace severity", raw: `{"findings":[{"severity":"high","\u017feverity":"low","location":"a.go:1","why_it_matters":"bug","suggested_fix":"fix","evidence":"inferred"}],"missing_context":[],"stated_verdict":"block"}`},
+		{name: "escaped exact key still duplicates", raw: `{"findings":[],"finding\u0073":[],"missing_context":[],"stated_verdict":"approve"}`},
 		{name: "duplicate finding severity key", raw: `{"findings":[{"severity":"critical","severity":"low","location":"a.go:1","why_it_matters":"rce","suggested_fix":"fix","evidence":"cited"}],"missing_context":[],"stated_verdict":"approve"}`},
 	}
 
@@ -259,6 +266,14 @@ func TestParseReviewReport_EvidenceObservedClamping(t *testing.T) {
 			wantDowngraded: true,
 			wantWitnessIDs: nil,
 			wantRuns:       0,
+		},
+		{
+			name:           "blank summary cannot validate observed evidence",
+			raw:            `{"findings":[{"severity":"high","location":"a.go:1","why_it_matters":"Fails test","suggested_fix":"Fix bug","evidence":"observed","witness_ids":["O1","O2"]}],"missing_context":[],"stated_verdict":"block"}`,
+			witnessed:      []ObservedRun{{ID: "O1"}, {ID: "O2", Summary: " \t\n"}},
+			wantSeverity:   SeverityHigh,
+			wantEvidence:   EvidenceInferred,
+			wantDowngraded: true,
 		},
 		{
 			name:           "observed with valid host witness accepted",
@@ -543,6 +558,8 @@ func TestBuildStructuredReviewPrompt_AutoAssignsObservedRunIDs(t *testing.T) {
 		ReviewRequest{Diff: "+return nil"},
 		"",
 		WithObservedRuns([]ObservedRun{
+			{},
+			{ID: "O3", Summary: " \n\t "},
 			{ID: "O1", Summary: "explicit first"},
 			{ID: "", Summary: "auto assigned"},
 		}),
@@ -556,6 +573,16 @@ func TestBuildStructuredReviewPrompt_AutoAssignsObservedRunIDs(t *testing.T) {
 	obsID := reviewFenceID(t, prompt, "OBSERVED_RUNS")
 	if !strings.Contains(prompt, "["+obsID+" O1]") || !strings.Contains(prompt, "["+obsID+" O2]") {
 		t.Errorf("prompt missing authentic O1/O2 leads:\n%s", prompt)
+	}
+}
+
+func TestBuildStructuredReviewPrompt_EmptyWitnesses(t *testing.T) {
+	prompt, runs, err := BuildStructuredReviewPrompt(ReviewRequest{Code: "package p"}, "", WithObservedRuns([]ObservedRun{{}, {Summary: "  "}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 || strings.Contains(prompt, "<<<OBSERVED_RUNS ") || !strings.Contains(prompt, "Observed runs: none supplied") {
+		t.Errorf("empty witnesses produced runs %v or an incorrect prompt: %s", runs, prompt)
 	}
 }
 
@@ -605,9 +632,11 @@ func TestReviewStructured_EndToEnd_RAG_Witness_And_RouteOutcome(t *testing.T) {
 		t.Fatalf("NewCodeReviewerWithChat: %v", err)
 	}
 
+	const target = "demo@abc123"
 	rep, err := cr.ReviewStructured(
 		context.Background(),
 		ReviewRequest{
+			Target: target,
 			Diff:   "+func parse(tok string) bool { return true }",
 			Intent: "Harden JWT verification",
 		},
@@ -632,6 +661,12 @@ func TestReviewStructured_EndToEnd_RAG_Witness_And_RouteOutcome(t *testing.T) {
 		t.Fatalf("unexpected system message: %+v", gotReq.Messages)
 	}
 	userPrompt := gotReq.Messages[1].Content
+	if strings.Contains(userPrompt, target) || strings.Contains(retriever.lastQuery, target) {
+		t.Error("report target leaked into the model prompt or retrieval query")
+	}
+	if rep.Target != target || rep.GeneratedAt.IsZero() || rep.GeneratedAt.Location() != time.UTC {
+		t.Errorf("unexpected host metadata: target=%q generated=%v", rep.Target, rep.GeneratedAt)
+	}
 	if !strings.Contains(userPrompt, "<<<CODEBASE_CONTEXT ") || !strings.Contains(userPrompt, retriever.contextStr) {
 		t.Errorf("RAG context missing or unfenced in prompt:\n%s", userPrompt)
 	}
@@ -775,6 +810,26 @@ func TestReviewStructured_CompatOllamaHTTPMock(t *testing.T) {
 }
 
 func TestFormatReviewReport(t *testing.T) {
+	t.Run("toolkit record header", func(t *testing.T) {
+		rep, err := ParseReviewReport(`{"findings":[],"missing_context":[],"stated_verdict":"approve"}`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep.Target = "demo@abc123\nsecond line"
+		rep.GeneratedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("UTC+1", 3600))
+		// Match the toolkit renderer's REQUIRED_META before the first section.
+		const want = "# Report: Structured code review\n\n" +
+			"workflow: go-llm/analysis\n" +
+			"pack: analysis/review_structured.go\n" +
+			"target: demo@abc123 second line\n" +
+			"assistant: unknown\n" +
+			"generated: 2026-01-02T02:04:05Z\n" +
+			"ai_stated_verdict: APPROVE\n\n## Context\n"
+		if got := FormatReviewReport(rep); !strings.HasPrefix(got, want) {
+			t.Errorf("expected header %q, got %q", want, got)
+		}
+	})
+
 	t.Run("nil report returns empty string", func(t *testing.T) {
 		if got := FormatReviewReport(nil); got != "" {
 			t.Errorf("FormatReviewReport(nil) = %q, want empty", got)
@@ -795,6 +850,9 @@ func TestFormatReviewReport(t *testing.T) {
 		for _, want := range []string{
 			"# Report: Structured code review\n",
 			"workflow: go-llm/analysis\n",
+			"pack: analysis/review_structured.go\n",
+			"target: unknown\n",
+			"generated: unknown\n",
 			"assistant: llamacpp/gemma4:31b\n",
 			"ai_stated_verdict: APPROVE\n",
 			"## Context\n\nloaded: reviewed change\n",
