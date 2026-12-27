@@ -932,6 +932,7 @@ func TestLedgerRecordsAutoIndexSideTasks(t *testing.T) {
 	var got string
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory",
 		"-no-project-context", "-no-git-context", "-no-editor", "-progressive"}, stdin, stdout, stderr, runHooks{
+		turnGateOptions:   []turnGateOption{withTurnGateQuietWindow(0)},
 		afterSessionReady: func(s *replSession) error { sess = s; return nil },
 		afterAutoIndexStart: func(_ lineSourceMode, ready *readyRetrieve, _ *feedbackService) error {
 			if ready == nil {
