@@ -431,6 +431,7 @@ trap 'finish_phase; cleanup_smoke_tmp' EXIT
 # Linked worktrees share this Docker volume. Lock the directory itself so
 # interrupted containers leave no stale lock file and every tree still runs.
 if [ "${CI_LOCAL_DOCKER-}" = 1 ]; then
+  require_cmd flock
   exec 9<"${GOCACHE:?missing Docker build cache}"
   if ! flock -n 9; then
     section "waiting for another Docker CI run"
@@ -529,6 +530,9 @@ stop_full() {
   for pid in "$race_pid" "$compile_pid"; do
     [ -n "$pid" ] || continue
     kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "$race_pid" "$compile_pid"; do
+    [ -n "$pid" ] || continue
     wait "$pid" 2>/dev/null || true
   done
   exit "$code"

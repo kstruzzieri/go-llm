@@ -1309,6 +1309,14 @@ diff -u "$tmp/expected-security" "$tmp/missing-lint-security.log"
 run_ci missing-lint-docs --mode docs
 assert_status missing-lint-docs 0
 diff -u "$tmp/expected-docs" "$tmp/missing-lint-docs.log"
+CI_LOCAL_DOCKER=1 GOCACHE="$tmp" run_ci missing-flock --mode security
+assert_status missing-flock 127
+cat >"$tmp/expected-missing-flock" <<'EOF'
+missing required command: flock
+hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
+EOF
+diff -u "$tmp/expected-missing-flock" "$tmp/missing-flock.out"
+test ! -s "$tmp/missing-flock.log"
 cat >"$tmp/expected-missing-lint" <<'EOF'
 missing required command: golangci-lint
 hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
