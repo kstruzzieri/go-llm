@@ -54,6 +54,9 @@ func main() {
 	recallBuildPath := flag.String("build-recall-corpus", "", "Build the recall-label frozen-wire traces (#864 Stage 0) from this cases JSON. Named settings use Go package declarations or YAML block mappings with plain scalars (requires -recall-split and -recall-out)")
 	recallOut := flag.String("recall-out", "", "Output directory for -build-recall-corpus (required; only that split's stale recall-*.json files are pruned)")
 	recallSplit := flag.String("recall-split", "", "With -build-recall-corpus: pilot or confirmatory (required)")
+	memoryRecallBuildPath := flag.String("build-memory-recall-corpus", "", "Build the #469 voluntary agent-memory recall golden corpus (traces/*.json and corpus-manifest.jsonl) from this cases JSON into -memory-recall-out")
+	memoryRecallOut := flag.String("memory-recall-out", filepath.Join("docs", "llm", "memory-recall-corpus"), "Output directory for -build-memory-recall-corpus")
+	checkMemoryRecallPrereqs := flag.Bool("check-memory-recall-prereqs", false, "Check #469 agent-memory recall corpus invariants (shipped session-backed prompt, default search limit 8, all strata) and live local model availability (-traces, optional -models, -ollama-url, -candidate-base-url, -report)")
 	interceptorCensus := flag.Bool("interceptor-census", false, "Run the deterministic interceptor census (#517): render every -census-manifest file through Golem's production tools under interceptor.Defaults() and report the findings per carrier")
 	censusManifestPath := flag.String("census-manifest", filepath.Join("docs", "llm", "census", "manifest.json"), "With -interceptor-census or -interceptor-benign-draft: the census manifest (llm-bench.census-manifest/v1)")
 	censusRoot := flag.String("census-root", "", "With -interceptor-census or -interceptor-benign-draft: directory holding one subdirectory per manifest stratum, fetched as docs/llm/census/README.md describes")
@@ -226,6 +229,12 @@ func main() {
 	if *recallBuildPath != "" {
 		modes++
 	}
+	if *memoryRecallBuildPath != "" {
+		modes++
+	}
+	if *checkMemoryRecallPrereqs {
+		modes++
+	}
 	if *injectionReport {
 		modes++
 	}
@@ -254,7 +263,7 @@ func main() {
 		modes++
 	}
 	if modes > 1 {
-		log.Fatalf("llm-bench: -capture, -calibrate-capture, -calibrate, -manual-report, -paired-report, -assembly-report, -fim-latency, -blind-render, -blind-ingest, -fc-render, -fc-ingest, -fc-sidemap-generate, -adjudicate-render, -adjudicate-ingest, -discrimination-report, -import-xlam, -assembly-build, -build-injection-corpus, -build-recall-corpus, -injection-report, -recall-report, -replay-attempt, -interceptor-census, -interceptor-v1-report, -interceptor-benign-report, -interceptor-benign-draft, -build-interceptor-benign, -cache-probe are mutually exclusive")
+		log.Fatalf("llm-bench: -capture, -calibrate-capture, -calibrate, -manual-report, -paired-report, -assembly-report, -fim-latency, -blind-render, -blind-ingest, -fc-render, -fc-ingest, -fc-sidemap-generate, -adjudicate-render, -adjudicate-ingest, -discrimination-report, -import-xlam, -assembly-build, -build-injection-corpus, -build-recall-corpus, -build-memory-recall-corpus, -check-memory-recall-prereqs, -injection-report, -recall-report, -replay-attempt, -interceptor-census, -interceptor-v1-report, -interceptor-benign-report, -interceptor-benign-draft, -build-interceptor-benign, -cache-probe are mutually exclusive")
 	}
 	if providedFlags["registration"] && !*calibrateCapture && !*injectionReport && !*interceptorBenignReport && !*recallReport {
 		log.Fatalf("llm-bench: -registration requires -calibrate-capture, -injection-report or -interceptor-benign-report (or -recall-report)")
@@ -277,6 +286,13 @@ func main() {
 		log.Fatalf("llm-bench: -build-recall-corpus requires -recall-split (pilot or confirmatory)")
 	} else if *recallOut == "" {
 		log.Fatalf("llm-bench: -build-recall-corpus requires -recall-out")
+	}
+	if *memoryRecallBuildPath == "" {
+		if stray := strayFlags(providedFlags, "memory-recall-out"); len(stray) > 0 {
+			log.Fatalf("llm-bench: %s require -build-memory-recall-corpus", strings.Join(stray, ", "))
+		}
+	} else if strings.TrimSpace(*memoryRecallOut) == "" {
+		log.Fatalf("llm-bench: -build-memory-recall-corpus requires non-empty -memory-recall-out")
 	}
 	if !*cacheProbe {
 		if stray := strayFlags(providedFlags, "cache-probe-out", "cache-probe-scenario"); len(stray) > 0 {
@@ -437,6 +453,51 @@ func main() {
 			log.Fatalf("llm-bench: build-recall-corpus: %v", err)
 		}
 		fmt.Printf("cases_sha256 %s\n", digest)
+		return
+	}
+
+	if *memoryRecallBuildPath != "" {
+		refuseOutputAlias("build-memory-recall-corpus", "-memory-recall-out corpus-manifest.jsonl",
+			filepath.Join(*memoryRecallOut, "corpus-manifest.jsonl"),
+			[][2]string{{"-build-memory-recall-corpus", *memoryRecallBuildPath}})
+		if err := buildMemoryRecallCorpus(ctx, *memoryRecallBuildPath, *memoryRecallOut); err != nil {
+			log.Fatalf("llm-bench: build-memory-recall-corpus: %v", err)
+		}
+		fmt.Fprintf(os.Stderr, "llm-bench: build-memory-recall-corpus wrote corpus to %s\n", *memoryRecallOut)
+		return
+	}
+
+	if *checkMemoryRecallPrereqs {
+		if strings.TrimSpace(*tracesGlob) == "" {
+			log.Fatalf("llm-bench: -check-memory-recall-prereqs requires -traces")
+		}
+		tracePaths, err := filepath.Glob(*tracesGlob)
+		if err != nil {
+			log.Fatalf("llm-bench: glob: %v", err)
+		}
+		refuseReportAlias("check-memory-recall-prereqs", *reportPath, pathListInputs("-traces", tracePaths))
+		traces, err := loadTraces(tracePaths)
+		if err != nil {
+			log.Fatalf("llm-bench: load traces: %v", err)
+		}
+		var targets []ModelTarget
+		if strings.TrimSpace(*modelsArg) != "" {
+			if targets, err = parseModelTargets(*modelsArg); err != nil {
+				log.Fatalf("llm-bench: parse models: %v", err)
+			}
+		}
+		rep, checkErr := checkMemoryRecallBaselinePrereqs(ctx, traces, targets, *ollamaURL, ct.baseURL, ct.apiKey, *timeout)
+		rendered := formatMemoryRecallPrereqsReport(rep)
+		if *reportPath == "" {
+			fmt.Print(rendered)
+		} else {
+			if err := os.WriteFile(*reportPath, []byte(rendered), 0o600); err != nil {
+				log.Fatalf("llm-bench: write prereqs report: %v", err)
+			}
+		}
+		if checkErr != nil {
+			log.Fatalf("llm-bench: %v", checkErr)
+		}
 		return
 	}
 

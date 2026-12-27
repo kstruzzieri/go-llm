@@ -326,6 +326,8 @@ func TestMainOutputAliasGuardsAllModes(t *testing.T) {
 		// OPEN -judge-cache SQLite file; the cache belongs in the guard set.
 		{"run report aliasing the judge cache", "-report must differ from -judge-cache",
 			[]string{"-traces", trace, "-models", "m", "-judge-cache", labels, "-report", labels}},
+		{"check-memory-recall-prereqs report aliasing a trace", "-report must differ from -traces",
+			[]string{"-check-memory-recall-prereqs", "-traces", trace, "-report", trace}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
