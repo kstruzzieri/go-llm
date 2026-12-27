@@ -519,3 +519,89 @@ func TestSessionRevisionLifecycle(t *testing.T) {
 		t.Fatalf("renew = %+v; want fresh ID, revision 0", s)
 	}
 }
+
+func TestSessionAuthorStatePersistenceLifecycle(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTempSession(t, "user:author-persist")
+
+	if err := s.record(ctx, "write foo", "wrote foo"); err != nil {
+		t.Fatal(err)
+	}
+	wantAuthors := []provider.ModelIdentity{
+		{
+			Key:      provider.ModelKey{Provider: "ollama", Model: "gemma4:31b"},
+			Endpoint: "http://127.0.0.1:11434",
+			Adapter:  "ollama",
+			Model:    "gemma4:31b",
+			Digest:   "sha256:aaa",
+		},
+		{
+			Key:      provider.ModelKey{Provider: "delegate", Model: "coder-x"},
+			Endpoint: "http://127.0.0.1:8080",
+			Adapter:  "openai-compat",
+			Model:    "coder-x",
+		},
+	}
+	wantAttr := map[string]string{"foo.go": "hash1"}
+	wantUnattr := map[string]bool{"preexisting.go": true}
+	if err := s.saveAuthorState(ctx, wantAuthors, wantAttr, wantUnattr); err != nil {
+		t.Fatalf("saveAuthorState: %v", err)
+	}
+
+	// Reopening via openSession restores authors and dirty attribution maps.
+	reopened, _, err := openSession(ctx, s.dbPath, s.id)
+	if err != nil {
+		t.Fatalf("openSession: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if !reflect.DeepEqual(reopened.authors, wantAuthors) {
+		t.Fatalf("reopened.authors = %+v, want %+v", reopened.authors, wantAuthors)
+	}
+	if !reflect.DeepEqual(reopened.attributedDirty, wantAttr) {
+		t.Fatalf("reopened.attributedDirty = %+v, want %+v", reopened.attributedDirty, wantAttr)
+	}
+	if !reflect.DeepEqual(reopened.unattributedDirty, wantUnattr) {
+		t.Fatalf("reopened.unattributedDirty = %+v, want %+v", reopened.unattributedDirty, wantUnattr)
+	}
+
+	// Renew zeroes in-memory state; switchTo restores persisted author state.
+	origID := s.id
+	s.renew()
+	if s.authors != nil || s.attributedDirty != nil || s.unattributedDirty != nil {
+		t.Fatalf("renew did not zero author state: %+v %+v %+v", s.authors, s.attributedDirty, s.unattributedDirty)
+	}
+	if _, err := s.switchTo(ctx, origID); err != nil {
+		t.Fatalf("switchTo(%s): %v", origID, err)
+	}
+	if !reflect.DeepEqual(s.authors, wantAuthors) {
+		t.Fatalf("switchTo authors = %+v, want %+v", s.authors, wantAuthors)
+	}
+
+	// Failed clear leaves author state intact in memory and SQLite.
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER refuse_delete_author BEFORE DELETE ON conversations BEGIN SELECT RAISE(FAIL, 'disk failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := *s
+	if err := s.clear(ctx); err == nil || !reflect.DeepEqual(*s, before) {
+		t.Fatalf("failed clear = %v, state changed", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER refuse_delete_author`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Successful clear deletes persisted author state as well.
+	if err := s.clear(ctx); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if s.authors != nil || s.attributedDirty != nil || s.unattributedDirty != nil {
+		t.Fatalf("clear did not zero author state: %+v %+v %+v", s.authors, s.attributedDirty, s.unattributedDirty)
+	}
+	reopenedAfterClear, _, err := openSession(ctx, s.dbPath, origID)
+	if err != nil {
+		t.Fatalf("openSession after clear: %v", err)
+	}
+	defer func() { _ = reopenedAfterClear.Close() }()
+	if reopenedAfterClear.authors != nil || reopenedAfterClear.attributedDirty != nil || reopenedAfterClear.unattributedDirty != nil {
+		t.Fatalf("persisted author state survived clear: %+v", reopenedAfterClear.authors)
+	}
+}

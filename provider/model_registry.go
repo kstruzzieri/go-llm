@@ -454,16 +454,161 @@ func (e *ModelDetailError) Unwrap() error { return e.Err }
 // A cached profile whose deadline has arrived (see WithEvidenceLog) is not
 // returned: it is rebuilt, and publishing the rebuild replaces it and its deadline.
 func (r *ModelRegistry) Lookup(ctx context.Context, key ModelKey) (*ModelProfile, error) {
-	// Check cache first.
+	if cached, ok := r.cachedProfile(key); ok {
+		return cached, nil
+	}
+
+	return r.buildProfile(ctx, key)
+}
+
+// cachedProfile returns a valid in-memory cached profile for key without
+// performing any network or store I/O.
+func (r *ModelRegistry) cachedProfile(key ModelKey) (*ModelProfile, bool) {
+	if r == nil {
+		return nil, false
+	}
 	r.mu.RLock()
 	cached, ok := r.profiles[key]
 	deadline := r.profileDeadlines[key]
 	r.mu.RUnlock()
 	if ok && (deadline.IsZero() || r.now().Before(deadline)) {
-		return cached, nil
+		return cached, true
+	}
+	return nil, false
+}
+
+// toolCallSettledNoWithoutProbe reports whether tool_call for key is already
+// definitively ruled out (or in an active cooldown) without sending any network
+// probe (#847). It reads only explicit overrides and local evidence/probe state.
+func (r *ModelRegistry) toolCallSettledNoWithoutProbe(ctx context.Context, key ModelKey, digest string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	override := r.capOverride
+	r.mu.RUnlock()
+	if override != nil {
+		if tokens := override(key); len(tokens) > 0 {
+			if caps, err := ParseCapsStrict(tokens); err == nil && caps != 0 {
+				return !caps.Has(CapToolCall)
+			}
+		}
+	}
+	if r.evidenceStore != nil {
+		view := r.readEvidence(ctx, key.Provider, []string{key.Model})
+		if view == nil || view.unbound || view.failed {
+			return false
+		}
+		reading := view.readings(key.Model, digest)[capabilityToolCall]
+		if answer := readingAnswer(reading); answer != nil {
+			return answer.State == fingerprint.CapProbeNo
+		}
+		if attemptHolds(reading.Attempt, view.now) {
+			return true
+		}
+		if log, ok := r.evidenceStore.(automaticBackoff); ok && view.adapter == fingerprint.AdapterOpenAICompat {
+			if until, err := log.ProbeRetryAt(ctx, key.Provider, view.endpoint, key.Model, view.now); err == nil && !until.IsZero() {
+				return true
+			}
+		}
+		return false
+	}
+	if r.capProbeStore != nil {
+		row := r.capProbeRow(ctx, key)
+		if row == nil {
+			return false
+		}
+		probeDigest := digest
+		if probeDigest == "" {
+			probeDigest = key.String()
+		}
+		if row.Valid(probeDigest, r.now()) {
+			return row.State == fingerprint.CapProbeNo || row.State == fingerprint.CapProbeInconclusive
+		}
+	}
+	return false
+}
+
+// canEliminateAuthorStatically reports whether a qualified authoring candidate
+// can already be proven unviable for req using only in-memory and local store
+// state, with zero network requests (#847). Returning false is conservative:
+// under SelfReviewRefuse, a candidate that cannot be eliminated locally is
+// refused immediately rather than probed or downgraded.
+func (r *ModelRegistry) canEliminateAuthorStatically(
+	ctx context.Context,
+	key ModelKey,
+	req RoutingRequest,
+	availableRAM float64,
+	budget *TokenBudgetValidator,
+	breakerOpen bool,
+) bool {
+	if breakerOpen {
+		return true
+	}
+	if r == nil || r.providers == nil {
+		return true
+	}
+	if _, err := r.providers.Resolve(key); err != nil {
+		return true
+	}
+	if cached, ok := r.cachedProfile(key); ok {
+		if availableRAM > 0 && cached.Resources.RAMRequired > availableRAM {
+			return true
+		}
+		if req.RequiredCaps != 0 && !profileSatisfiesRequiredCaps(cached, req.RequiredCaps) {
+			missing := req.RequiredCaps &^ cached.Caps
+			if req.RequiredCaps.Has(CapInsert) && cached.SupportsFIM() {
+				missing &^= CapInsert
+			}
+			if missing != CapToolCall || !r.canResolveToolCall() || r.toolCallSettledNoWithoutProbe(ctx, key, cached.Digest) {
+				return true
+			}
+		}
+		if budget != nil && budget.Validate(req, cached).Decision != BudgetOK {
+			return true
+		}
+		return false
 	}
 
-	return r.buildProfile(ctx, key)
+	r.mu.RLock()
+	override := r.capOverride
+	contextOverride := r.contextOverride
+	qualityCeilingOverride := r.qualityCeilingOverride
+	r.mu.RUnlock()
+
+	if override != nil {
+		if tokens := override(key); len(tokens) > 0 {
+			if caps, err := ParseCapsStrict(tokens); err == nil && caps != 0 {
+				if req.RequiredCaps != 0 && !caps.Has(req.RequiredCaps) {
+					return true
+				}
+			}
+		}
+	}
+	if req.RequiredCaps.Has(CapToolCall) && r.toolCallSettledNoWithoutProbe(ctx, key, "") {
+		return true
+	}
+	static := r.catalogProfileFor(ParseModelName(key.Model), nil)
+	if static != nil && availableRAM > 0 && static.Resources.RAMRequired > availableRAM {
+		return true
+	}
+	if contextOverride != nil {
+		if ctxWin := contextOverride(key); ctxWin > 0 && budget != nil {
+			synth := &ModelProfile{ContextWindow: ctxWin}
+			if static != nil {
+				synth.QualityCtxCeiling = static.QualityCtxCeiling
+			}
+			if qualityCeilingOverride != nil {
+				if ceiling := qualityCeilingOverride(key); ceiling > 0 {
+					synth.QualityCtxCeiling = ceiling
+				}
+			}
+			if budget.Validate(req, synth).Decision != BudgetOK {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Refresh forces a re-merge for the given model key, bypassing the cache.
@@ -851,6 +996,19 @@ func (r *ModelRegistry) EnsureToolCallResolved(ctx context.Context, profiles []*
 // so it is not the route score. On the log path a yes is applied only through
 // the refreshed profile; there is no patch.
 func (r *ModelRegistry) ensureToolCallResolvedIndexed(ctx context.Context, profiles []*ModelProfile, required Capability) ([]*ModelProfile, []error) {
+	return r.ensureToolCallResolvedSkipping(ctx, profiles, required, nil)
+}
+
+// ensureToolCallResolvedSkipping is ensureToolCallResolvedIndexed with an
+// optional predicate that skips live capability probes for matching profiles
+// (used under SelfReviewRefuse so authoring models are never probed before
+// refusal).
+func (r *ModelRegistry) ensureToolCallResolvedSkipping(
+	ctx context.Context,
+	profiles []*ModelProfile,
+	required Capability,
+	skip func(*ModelProfile) bool,
+) ([]*ModelProfile, []error) {
 	if !r.canResolveToolCall() || !required.Has(CapToolCall) {
 		return profiles, nil
 	}
@@ -867,6 +1025,9 @@ func (r *ModelRegistry) ensureToolCallResolvedIndexed(ctx context.Context, profi
 	results := make(map[ModelKey]*capResolution)
 	for _, p := range out {
 		if p == nil || p.Caps.Has(CapToolCall) {
+			continue
+		}
+		if skip != nil && skip(p) {
 			continue
 		}
 		if _, seen := results[p.Key]; seen {
@@ -912,7 +1073,10 @@ func (r *ModelRegistry) ensureToolCallResolvedIndexed(ctx context.Context, profi
 		if p == nil || p.Caps.Has(CapToolCall) {
 			continue
 		}
-		res := results[p.Key]
+		res, ok := results[p.Key]
+		if !ok {
+			continue
+		}
 		if res.err != nil {
 			diagAt[i] = fmt.Errorf("resolve tool_call %s: %w", p.Key, res.err)
 			continue

@@ -185,6 +185,13 @@ type replSession struct {
 	records *memory.MemoryRecordStore // nil => agent memory disabled (-agent-memory absent or open failed)
 
 	lastModel string // last routed ActualModel for /model
+	// Multi-author tracking and git dirty attribution for self-review
+	// visibility and refusal (#847). Retained across /model set and /use;
+	// reset on /new and /clear; reloaded on /resume.
+	authorModels          []provider.ModelIdentity
+	dirtyBaselineCaptured bool
+	attributedDirty       map[string]string
+	unattributedDirty     map[string]bool
 	// consultants is the loaded consultants.json, nil when /consult is
 	// disabled; advisory is the single staged consult receipt for the next
 	// goal only (#382).
@@ -725,6 +732,7 @@ type turnRunOptions struct {
 	historyProjection     *golemruntime.HistoryProjection
 	turnContext           []golemruntime.ContextItem
 	escalation            *escalationTurnOptions
+	reviewRun             bool
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -1027,6 +1035,11 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if tj := sess.turnJournal(); tj != nil {
 		wasAcquired = tj.acquired()
 	}
+	var preDirty map[string]string
+	var preDirtyOK bool
+	if !opts.reviewRun {
+		preDirty, preDirtyOK = sess.capturePreTurnGitBaseline(runCtx)
+	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
@@ -1226,8 +1239,21 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors := func() {
+		if opts.reviewRun || sensitiveBlock || canaryBlock {
+			return
+		}
+		var turnModels modelIdentityResolver
+		if esc != nil && esc.models != nil {
+			turnModels = esc.models
+		} else if resolver, ok := sess.selection.models.(modelIdentityResolver); ok {
+			turnModels = resolver
+		}
+		sess.recordTurnAuthors(context.WithoutCancel(ctx), res, turnModels, preDirty, preDirtyOK)
+	}
 	if runErr != nil {
 		reloadRetained()
+		recordTurnAuthors()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
 			rend.checkpointHint(savedCP)
@@ -1252,6 +1278,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors()
 	rend.finalFooter(res, runDuration, turnPrices, savedCP)
 	return res, nil
 }
@@ -1367,10 +1394,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
 			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
+			sess.resetAuthorState()
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
 			// Conversation deletion deliberately does not cascade into agent
@@ -1389,6 +1418,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
 			candidate := *sess.session
@@ -1397,6 +1427,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
+				sess.resetAuthorState()
 				sess.pressure = nil
 				_, _ = fmt.Fprintf(out, "session: %s (new)\n", sess.session.id)
 			}
@@ -1445,6 +1476,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			sess.pressure = nil
 			sess.advisory = nil
 			sess.recentFailures, sess.lastGoal = nil, ""
+			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":
