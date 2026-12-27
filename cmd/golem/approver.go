@@ -67,9 +67,11 @@ func (a *replApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall,
 }
 
 // ApproveWithRisk is the ordinary entry to ask, the one prompt body (#514
-// D3). It shows the preview and reads one line. "y"/"yes" (case-insensitive)
-// approves. "n", empty, and EOF deny with a nil error. A canceled context
-// (Ctrl-C) denies and returns the context error so the run aborts.
+// D3). It shows the preview and reads an answer. "y"/"yes" (case-insensitive)
+// approves. "n", "no", empty Enter, and EOF deny with a nil error. Unrecognized
+// or unavailable non-empty choices re-prompt with only the valid choices for
+// that prompt up to maxApprovalRetries times before failing closed. A canceled
+// context (Ctrl-C) denies and returns the context error so the run aborts.
 // The prompt and rendering are action-neutral: run_command and MCP calls get a
 // plain preview and run prompt; the agent-memory writes show their arguments;
 // all other calls get the diff rendering and "Apply this change?" prompt, with
@@ -107,7 +109,8 @@ func (a *replApprover) ApproveWithPrefix(ctx context.Context, call provider.Tool
 // command, background start or verifier, then runs the one prompt body with
 // the empty key, no prefix candidate, and fresh=true, so neither session
 // grants (exact or prefix) nor Permission Mode auto-approval are consulted or
-// stored, the question is [y/N], and "a", "s", and "p" deny. keyed decides
+// stored, the question is [y/N], and "a", "s", and "p" are refused (re-prompting
+// with [y/N] choices only and failing closed on empty/n/no/EOF/retry cap). keyed decides
 // only the #725 harness notice: a file-tool call that planned without a key
 // keeps it, by the same conservative rule as harnessFileCall.
 func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall, preview string, keyed bool, risk agent.RiskReport, exposure agent.Exposure) (bool, error) {
@@ -284,53 +287,72 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		_, _ = fmt.Fprintf(a.out, "auto-approved (mode: %s)\n", a.mode)
 		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
-	line, ok, err := a.src.ReadAnswer(ctx, question)
-	if errors.Is(err, errInterrupted) {
-		_, _ = fmt.Fprintln(a.out)
-		// Normalized here, at the approval boundary, so runOnce and the
-		// Agentflow author classify one shared error: an interrupted approval
-		// IS a cancellation, and the editor-local sentinel must not leak into
-		// either caller's error taxonomy.
-		return agent.ApprovalDecision{}, context.Canceled
-	}
-	if err != nil {
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, err // ctx canceled: abort the run
-	}
-	if !ok {
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, nil // EOF: deny
-	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		return agent.ApprovalDecision{Approved: true}, nil
-	case "s", "session":
-		if grantable && prefixGrantable {
-			a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
-			return agent.ApprovalDecision{Approved: true}, nil
+	prompt := question
+	for attempt := 0; ; attempt++ {
+		line, ok, err := a.src.ReadAnswer(ctx, prompt)
+		if errors.Is(err, errInterrupted) {
+			_, _ = fmt.Fprintln(a.out)
+			// Normalized here, at the approval boundary, so runOnce and the
+			// Agentflow author classify one shared error: an interrupted approval
+			// IS a cancellation, and the editor-local sentinel must not leak into
+			// either caller's error taxonomy.
+			return agent.ApprovalDecision{}, context.Canceled
 		}
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, nil
-	case "a", "always":
-		// Compatibility alias: even on [y/s/p/N] prompts, "a"/"always" grants
-		// ONLY the exact session key so operator muscle memory never widens
-		// scope to a prefix (ADR 0004).
-		if grantable {
-			a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
-			return agent.ApprovalDecision{Approved: true}, nil
+		if err != nil {
+			_, _ = fmt.Fprintln(a.out)
+			return agent.ApprovalDecision{}, err // ctx canceled: abort the run
 		}
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, nil
-	case "p", "prefix":
-		if prefixGrantable {
-			a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
-			return agent.ApprovalDecision{Approved: true}, nil
+		if !ok {
+			_, _ = fmt.Fprintln(a.out)
+			return agent.ApprovalDecision{}, nil // EOF: deny
 		}
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, nil
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			return agent.ApprovalDecision{Approved: true}, nil
+		case "", "n", "no":
+			_, _ = fmt.Fprintln(a.out)
+			return agent.ApprovalDecision{}, nil
+		case "s", "session":
+			if grantable && prefixGrantable {
+				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				return agent.ApprovalDecision{Approved: true}, nil
+			}
+		case "a", "always":
+			// Compatibility alias: even on [y/s/p/N] prompts, "a"/"always" grants
+			// ONLY the exact session key so operator muscle memory never widens
+			// scope to a prefix (ADR 0004).
+			if grantable {
+				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				return agent.ApprovalDecision{Approved: true}, nil
+			}
+		case "p", "prefix":
+			if prefixGrantable {
+				a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
+				return agent.ApprovalDecision{Approved: true}, nil
+			}
+		}
+		if attempt >= maxApprovalRetries {
+			_, _ = fmt.Fprintln(a.out, "too many unrecognized responses; denied")
+			return agent.ApprovalDecision{}, nil
+		}
+		prompt = approvalRetryQuestion(grantable, prefixGrantable)
+	}
+}
+
+// maxApprovalRetries bounds consecutive unrecognized non-empty responses on one
+// approval prompt before failing closed (1 initial prompt + up to 3 retries).
+const maxApprovalRetries = 3
+
+// approvalRetryQuestion returns a concise re-prompt listing only the choices
+// valid for this prompt's grantability.
+func approvalRetryQuestion(grantable, prefixGrantable bool) string {
+	switch {
+	case grantable && prefixGrantable:
+		return "Please answer y, s, p, or n (Enter denies): "
+	case grantable:
+		return "Please answer y, a, or n (Enter denies): "
 	default:
-		_, _ = fmt.Fprintln(a.out)
-		return agent.ApprovalDecision{}, nil
+		return "Please answer y or n (Enter denies): "
 	}
 }
 

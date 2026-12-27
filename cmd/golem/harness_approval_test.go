@@ -59,8 +59,9 @@ func requireInvoked(t *testing.T, res agent.Result, i int, viaGrant bool) {
 }
 
 // TestHarnessApprovalPromptsDespiteFileGrant: with /auto-edits on, every
-// harness call prompts with the notice and no "a" legend, "a" denies, "y"
-// approves once without a grant, and an ordinary write still rides the grant.
+// harness call prompts with the notice and no "a" legend, "a" is refused and
+// re-prompts until "N" denies, "y" approves once without a grant, and an
+// ordinary write still rides the grant.
 func TestHarnessApprovalPromptsDespiteFileGrant(t *testing.T) {
 	f := newFixture(t, fixtureOpts{autoEdits: true})
 	writeFixtureFile(t, f.Root, ".claude/settings.json", "{}\n")
@@ -71,7 +72,7 @@ func TestHarnessApprovalPromptsDespiteFileGrant(t *testing.T) {
 		call("edit_file", map[string]string{"path": ".claude/settings.json", "old_string": "{}", "new_string": `{"a":1}`}),
 		call("write_file", map[string]string{"path": "models.json", "content": "{\"b\":1}\n"}),
 		call("write_file", map[string]string{"path": "notes.txt", "content": "n\n"}),
-	}, "a\ny\ny\n")
+	}, "a\nN\ny\ny\n")
 
 	requireRecords(t, res, 4)
 	out := f.Out.String()
@@ -363,7 +364,7 @@ func TestHarnessApprovalRefPrompts(t *testing.T) {
 		calls = append(calls, refWrite(p))
 	}
 	calls = append(calls, refWrite("notes.txt"))
-	res := f.run(t, calls, "a\ny\nN\ny\ny\nN\n")
+	res := f.run(t, calls, "a\nN\ny\nN\ny\ny\nN\n")
 
 	requireRecords(t, res, 7)
 	out := f.Out.String()
