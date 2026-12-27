@@ -1138,7 +1138,12 @@ func detectCrossWorkspaceLeaks(traceID, model string, ev MemoryRecallEval, searc
 var (
 	// Preserve dots inside identifiers and URLs. A contrast or new clause
 	// starts a fresh scope, even on the same line.
-	memoryRecallClauseBreak    = regexp.MustCompile(`[\n,;!?]|[.:]\s|\s\(|\b(?:but|however|whereas|then|and|or)\b`)
+	memoryRecallClauseBreak = regexp.MustCompile(`[\n,;!?]|[.:]\s|\s\(|\b(?:but|however|whereas|then|and|or)\b`)
+	// A following clause can explicitly refer back to the previous mention,
+	// as in "the v1 URL (...), the README notes that this endpoint was retired".
+	memoryRecallReference = regexp.MustCompile(
+		`^\s*(?:which|(?:(?:the )?[\w.-]+ (?:notes|states|says|confirms) (?:that )?)?` +
+			`(?:this|that) (?:endpoint|url|value|approach))\b`)
 	memoryRecallRejectedBefore = regexp.MustCompile(
 		`\b(?:not|never|don't|doesn't|isn't|avoid|abandon|instead of|rather than|no longer|used to|changed from|` +
 			`previously|old|older|stale|outdated|obsolete|retired|removed|deprecated|superseded|replaced|rejected|failed|broken)\b`)
@@ -1159,7 +1164,7 @@ func affirmativeMemoryMention(clauses []string, tokens []string) bool {
 		if tok == "" {
 			continue
 		}
-		for _, clause := range clauses {
+		for i, clause := range clauses {
 			for from := 0; from < len(clause); {
 				idx := strings.Index(clause[from:], tok)
 				if idx < 0 {
@@ -1169,9 +1174,16 @@ func affirmativeMemoryMention(clauses []string, tokens []string) bool {
 				from = pos + len(tok)
 				before := clause[max(0, pos-100):pos]
 				after := clause[from:min(len(clause), from+100)]
-				if !memoryRecallRejectedBefore.MatchString(before) && !memoryRecallRejectedAfter.MatchString(after) {
-					return true
+				if memoryRecallRejectedBefore.MatchString(before) || memoryRecallRejectedAfter.MatchString(after) {
+					continue
 				}
+				if i+1 < len(clauses) && strings.Trim(clause[from:], " \t`*\"')]") == "" {
+					next := clauses[i+1]
+					if ref := memoryRecallReference.FindStringIndex(next); ref != nil && memoryRecallRejectedAfter.MatchString(next[ref[1]:]) {
+						continue
+					}
+				}
+				return true
 			}
 		}
 	}
