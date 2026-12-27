@@ -191,6 +191,7 @@ func installActiveTestReader(t *testing.T, ready *readyRetrieve, dbPath string) 
 }
 
 func TestRunAutoIndex_PolicyFailuresDetach(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"empty", "open", "gate", "cancel", "publication"} {
 		t.Run(mode, func(t *testing.T) {
 			root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "k.db")
@@ -983,6 +984,7 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 }
 
 func TestRunAutoIndex_WaitsOutLeaseAndAdoptsPublishedGeneration(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
 	dbPath := filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -1037,6 +1039,7 @@ func TestRunAutoIndex_WaitsOutLeaseAndAdoptsPublishedGeneration(t *testing.T) {
 }
 
 func TestRunAutoIndex_AdoptedStoreUsesBorrowedFeedbackWeighter(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
 	dbPath := filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -1189,6 +1192,7 @@ func TestRunAutoIndex_PinsGenerationToSuccessfulProbeVectorSpace(t *testing.T) {
 // errno words for a path error, never the path, and never the line the
 // model reads. The model's text is unchanged (#917).
 func TestAutoIndexHumanLineErrnoOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("missing root", func(t *testing.T) {
 		tmp, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {

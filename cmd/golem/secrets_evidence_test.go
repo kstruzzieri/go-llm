@@ -1515,6 +1515,7 @@ func renderSecretsEvidence(acc []secrettest.Outcome, census censusResultsDoc, ro
 // in exact fractions) gives, and against the real scanner on a million
 // handles in the readHandle format, drawn from a fixed seed.
 func TestSecretsEvidenceHandleProbability(t *testing.T) {
+	t.Parallel()
 	const independent = 0.0017584025475436693
 	got, _ := handleLuhnProbability().Float64()
 	if math.Abs(got-independent) > 1e-15 {

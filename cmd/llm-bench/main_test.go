@@ -28,6 +28,12 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
+	// Each CLI fixture re-execs this binary. As in cmd/golem, avoid the
+	// race runtime's one-second exit sleep in children only. The parent
+	// runtime has already read GORACE and keeps its usual exit behaviour.
+	if err := os.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0")); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 
@@ -62,6 +68,7 @@ func (rt redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // with opencode on a loopback server (which infers none) the session header
 // still reaches the wire.
 func TestMainCandidateCacheAffinityReachesRunner(t *testing.T) {
+	t.Parallel()
 	for name, mode := range map[string][]string{
 		"ordinary":          {"-scorer", "exact-match", "-judge-cache", "", "-report", "report.md"},
 		"calibrate-capture": {"-calibrate-capture", "-labels-out", "artifacts.jsonl"},
@@ -107,6 +114,7 @@ func TestMainCandidateCacheAffinityReachesRunner(t *testing.T) {
 }
 
 func TestMainManualScorerUsesLabelsFlag(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/chat" {
 			http.NotFound(w, r)
@@ -157,6 +165,7 @@ func TestMainManualScorerUsesLabelsFlag(t *testing.T) {
 }
 
 func TestMainPairedReportEndToEnd(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	artsPath := filepath.Join(dir, "artifacts.jsonl")
 	labelsPath := filepath.Join(dir, "labels.jsonl")
@@ -199,6 +208,7 @@ func TestMainPairedReportEndToEnd(t *testing.T) {
 }
 
 func TestMainDiscriminationReportEndToEnd(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	artsPath := filepath.Join(dir, "artifacts.jsonl")
 	labelsPath := filepath.Join(dir, "labels.jsonl")
@@ -262,6 +272,7 @@ func TestMainDiscriminationReportEndToEnd(t *testing.T) {
 // no-op in discrimination mode (all strata are classified). Passing it must warn
 // rather than silently ignore the flag.
 func TestMainDiscriminationReportWarnsOnIgnoredCorpusSources(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	artsPath := filepath.Join(dir, "artifacts.jsonl")
 	labelsPath := filepath.Join(dir, "labels.jsonl")
@@ -304,6 +315,7 @@ func TestMainDiscriminationReportWarnsOnIgnoredCorpusSources(t *testing.T) {
 }
 
 func TestMainCorpusManifestPartitionsReport(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/chat" {
 			http.NotFound(w, r)
@@ -353,6 +365,7 @@ func TestMainCorpusManifestPartitionsReport(t *testing.T) {
 }
 
 func TestMainEmitsToolUseSubsetSection(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/chat" {
 			http.NotFound(w, r)
@@ -401,6 +414,7 @@ func TestMainEmitsToolUseSubsetSection(t *testing.T) {
 }
 
 func TestMainOpenAICompatCandidateEndToEnd(t *testing.T) {
+	t.Parallel()
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -454,6 +468,7 @@ func TestMainOpenAICompatCandidateEndToEnd(t *testing.T) {
 }
 
 func TestMainFIMLatencyEndToEnd(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/generate" {
 			http.NotFound(w, r)
@@ -630,6 +645,7 @@ func TestOfflineCorpusFilter_LoadsManifestAndSelection(t *testing.T) {
 // must not appear in the report — the CLI dispatch must build and thread the
 // filter (R-C1 lived in CLI mode dispatch, not only the pure helper).
 func TestMainManualReportHonorsCorpusManifest(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	artsPath := filepath.Join(dir, "artifacts.jsonl")
 	labelsPath := filepath.Join(dir, "labels.jsonl")
@@ -680,6 +696,7 @@ func TestMainManualReportHonorsCorpusManifest(t *testing.T) {
 // with -corpus-partitions challenge so only the challenge trace survives. The
 // completeness header must read "1 of 1" and the natural trace must not appear.
 func TestMainPairedReportHonorsCorpusManifest(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	artsPath := filepath.Join(dir, "artifacts.jsonl")
 	labelsPath := filepath.Join(dir, "labels.jsonl")

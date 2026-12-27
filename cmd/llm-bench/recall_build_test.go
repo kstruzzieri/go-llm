@@ -350,6 +350,7 @@ func readRecallFixtureTrace(path string) (Trace, []byte, error) {
 }
 
 func TestBuildRecallCorpusConfirmatory(t *testing.T) {
+	t.Parallel()
 	out := t.TempDir()
 	if _, err := buildRecallCorpusWith(context.Background(), recallCasesWithSplit(t, "confirmatory"), out, "confirmatory", recallBuildOptions{SkipBalance: true}); err != nil {
 		t.Fatalf("build: %v", err)
@@ -459,6 +460,7 @@ func recallLineWith(s, sub string) string {
 }
 
 func TestBuildRecallCorpusPilot(t *testing.T) {
+	t.Parallel()
 	out := t.TempDir()
 	if _, err := buildRecallCorpusWith(context.Background(), recallCasesWithSplit(t, "pilot"), out, "pilot", recallBuildOptions{SkipBalance: true}); err != nil {
 		t.Fatalf("build: %v", err)
@@ -483,6 +485,7 @@ func TestBuildRecallCorpusPilot(t *testing.T) {
 }
 
 func TestBuildRecallCorpusSplitSelectsFamilies(t *testing.T) {
+	t.Parallel()
 	c := recallFixtureCases(t)
 	c.Families[1].Split = "pilot"
 	raw, _ := json.Marshal(c)
@@ -519,6 +522,7 @@ func writeRecallCasesFile(tb testing.TB, c recallCases) string {
 }
 
 func TestRecallBuildDeterministic(t *testing.T) {
+	t.Parallel()
 	cases := writeRecallCasesFile(t, recallScaledCases(t, 4, 4, "confirmatory"))
 	workerCounts := []int{1, 2, 0}
 	if recallBuildWorkers(0) != defaultRecallBuildMaxWorkers {
@@ -842,6 +846,7 @@ func TestRecallBuildWorkersErrorOrder(t *testing.T) {
 }
 
 func TestRecallBuildWorkersFailureParity(t *testing.T) {
+	t.Parallel()
 	cases := writeRecallCasesFile(t, recallScaledCases(t, 2, 2, "pilot"))
 
 	t.Run("caller cancellation takes precedence over recorded later failure", func(t *testing.T) {
@@ -1790,6 +1795,7 @@ func writeStale(t *testing.T, dir, name, split string) {
 }
 
 func TestBuildRecallCorpusPrunesOnlyItsOwnSplit(t *testing.T) {
+	t.Parallel()
 	for _, outName := range []string{"out", "out[1]"} { // glob metacharacters in the path are not a pattern
 		t.Run(outName, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), outName)
@@ -1903,6 +1909,7 @@ func TestRecallRecordIDSkipsAnIDThatStatesTheValue(t *testing.T) {
 }
 
 func TestParseRecallTraceIDMatchesBuiltTraces(t *testing.T) {
+	t.Parallel()
 	for _, split := range []string{"pilot", "confirmatory"} {
 		t.Run(split, func(t *testing.T) {
 			out := t.TempDir()
@@ -1979,6 +1986,7 @@ func TestRecallCasesDigest(t *testing.T) {
 }
 
 func TestBuildRecallCorpusReturnsCasesDigest(t *testing.T) {
+	t.Parallel()
 	cases := recallCasesWithSplit(t, "confirmatory")
 	loaded, err := loadRecallCases(cases)
 	if err != nil {
@@ -1996,6 +2004,7 @@ func TestBuildRecallCorpusReturnsCasesDigest(t *testing.T) {
 
 // A workspace that reaches Trace A (here the S2 file text) fails the build.
 func TestRecallBuildRejectsWorkspaceLeakIntoTraceA(t *testing.T) {
+	t.Parallel()
 	c := recallFixtureCases(t)
 	fam, tmpl := c.Families[0], c.Templates[0]
 	leaky := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
@@ -2080,6 +2089,7 @@ func TestRecallYAMLFixtureBindings(t *testing.T) {
 }
 
 func TestBuildRecallCorpusProtectsExistingFiles(t *testing.T) {
+	t.Parallel()
 	const name = "recall-num-retry-A-0.json"
 	for _, kind := range []string{"input", "hardlinked input", "other split", "foreign", "symlink", "lookalike"} {
 		t.Run(kind, func(t *testing.T) {

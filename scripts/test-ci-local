@@ -258,6 +258,8 @@ grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_roo
 grep -Fxq '      - GO_LLM_CI_TREE' "$repo_root/docker-compose.ci.yml"
 grep -Fxq '      - GO_LLM_CI_COMMIT' "$repo_root/docker-compose.ci.yml"
 grep -Fxq '      - CI_LOCAL_SMOKE_JOBS' "$repo_root/docker-compose.ci.yml"
+grep -Fxq '      - CI_LOCAL_DOCKER=1' "$repo_root/docker-compose.ci.yml"
+unset CI_LOCAL_DOCKER
 
 tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
@@ -580,6 +582,22 @@ case "$args" in
     ;;
 esac
 printf '%s|%s%s\n' "$PWD" "${GOOS:+GOOS=$GOOS GOARCH=${GOARCH-} CGO_ENABLED=${CGO_ENABLED-} }" "$args" >>"$CI_LOCAL_TEST_LOG"
+if [ -n "${CI_LOCAL_PAIR-}" ]; then
+  case "$args" in
+    'test -race -timeout 30m ./...') side=race; other=host ;;
+    'test -run ^$ ./...') side=host; other=race ;;
+    *) side="" ;;
+  esac
+  if [ -n "$side" ]; then
+    printf '%s\n' "${GOMAXPROCS-unset}" >"$CI_LOCAL_PAIR.$side"
+    n=0
+    until [ -f "$CI_LOCAL_PAIR.$other" ]; do
+      n=$((n + 1))
+      if [ "$n" -gt 100 ]; then exit 55; fi
+      sleep 0.02
+    done
+  fi
+fi
 if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_GOMAXPROCS_LOG-}" ]; then
   printf '%s/%s|%s\n' "$GOOS" "${GOARCH-}" "${GOMAXPROCS-unset}" >>"$CI_LOCAL_SMOKE_GOMAXPROCS_LOG"
 fi
@@ -667,6 +685,10 @@ case "$*" in
     exit "${CI_LOCAL_DOCS_STATUS:-0}"
     ;;
   'test -race -timeout 30m ./...')
+    if [ -n "${CI_LOCAL_SMOKE_BLOCK_DIR-}" ]; then
+      printf '%s\n' "$$" >>"$CI_LOCAL_SMOKE_BLOCK_DIR/pids"
+      while :; do sleep 1; done
+    fi
     exit "$CI_LOCAL_RACE_STATUS"
     ;;
   'test -run ^$ ./...')
@@ -928,6 +950,63 @@ diff -u "$tmp/expected-pre-push" "$tmp/hostile-cdpath.log"
 run_ci full --mode full
 assert_status full 0
 assert_mode_log full "$tmp/expected-full" "$tmp/full.log"
+for phase in 'security contracts' 'containment inventory' format lint 'race tests' 'host test compile' 'compile smoke'; do
+  grep -Eq "^ci-local: $phase took [0-9]+s$" "$tmp/full.out"
+done
+
+# Docker shares the build cache between worktrees. Simulate contention,
+# verify both jobs overlap after lint, and preserve every command and status.
+mkdir "$tmp/docker-bin"
+cat >"$tmp/docker-bin/flock" <<'STUB'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >>"$CI_LOCAL_TEST_LOG.lock"
+if [ "$1" = -n ]; then exit 1; fi
+exit "${CI_LOCAL_LOCK_STATUS:-0}"
+STUB
+printf '#!/bin/sh\necho 8\n' >"$tmp/docker-bin/nproc"
+chmod +x "$tmp/docker-bin/"*
+(
+  unset GOMAXPROCS
+  export CI_LOCAL_DOCKER=1 GOCACHE="$tmp" CI_LOCAL_CGROUP_CPU_MAX="$tmp/quota"
+  ci_path="$tmp/docker-bin:$tmp/bin:$PATH"
+  CI_LOCAL_LOCK_STATUS=57 run_ci lock-error --mode full
+  assert_status lock-error 57
+  test ! -s "$tmp/lock-error.log"
+  printf '200000 100000\n' >"$tmp/quota"
+  run_ci small --mode full
+  assert_status small 0
+  assert_mode_log full "$tmp/expected-full" "$tmp/small.log"
+  printf 'max 100000\n' >"$tmp/quota"
+  GOMAXPROCS=3 run_ci explicit-cpus --mode full
+  assert_status explicit-cpus 0
+  assert_mode_log full "$tmp/expected-full" "$tmp/explicit-cpus.log"
+  CI_LOCAL_PAIR="$tmp/pair" CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/pair.gmp" run_ci overlap --mode full
+  assert_status overlap 0
+  printf '%s\n' '-n 9' 9 >"$tmp/expected-lock"
+  diff -u "$tmp/expected-lock" "$tmp/overlap.log.lock"
+  test "$(cat "$tmp/pair.race")" = 6
+  test "$(cat "$tmp/pair.host")" = 2
+  test "$(grep -c '|1$' "$tmp/pair.gmp")" = 10
+  # The two jobs can start in either order. Only the race line can
+  # move relative to the existing ordered prefix and smoke lanes.
+  head -n 5 "$tmp/expected-full" >"$tmp/prefix"
+  head -n 5 "$tmp/overlap.log" | diff -u "$tmp/prefix" -
+  test "$(grep -Fxc "$module|test -race -timeout 30m ./..." "$tmp/overlap.log")" = 1
+  grep -Fv '|test -race ' "$tmp/overlap.log" >"$tmp/compile.log"
+  test "$(sed -n '6p' "$tmp/compile.log")" = "$module|test -run ^$ ./..."
+  tail -n +7 "$tmp/compile.log" >"$tmp/overlap-smoke.log"
+  assert_compile_smoke_log "$tmp/overlap-smoke.log"
+  CI_LOCAL_TEST_COMPILE_STATUS=44 run_ci overlap-host --mode full
+  assert_status overlap-host 44
+  test "$(wc -l <"$tmp/overlap-host.log")" -eq 7
+  CI_LOCAL_SMOKE_FAIL_SPEC=freebsd/amd64:vet:46 run_ci overlap-lane --mode full
+  assert_status overlap-lane 46
+  race_status=36
+  run_ci overlap-race --mode full
+  assert_status overlap-race 36
+  CI_LOCAL_TEST_COMPILE_STATUS=44 run_ci overlap-both --mode full
+  assert_status overlap-both 36
+)
 
 run_ci compile-smoke --mode compile-smoke
 assert_status compile-smoke 0
@@ -1230,6 +1309,14 @@ diff -u "$tmp/expected-security" "$tmp/missing-lint-security.log"
 run_ci missing-lint-docs --mode docs
 assert_status missing-lint-docs 0
 diff -u "$tmp/expected-docs" "$tmp/missing-lint-docs.log"
+CI_LOCAL_DOCKER=1 GOCACHE="$tmp" run_ci missing-flock --mode security
+assert_status missing-flock 127
+cat >"$tmp/expected-missing-flock" <<'EOF'
+missing required command: flock
+hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
+EOF
+diff -u "$tmp/expected-missing-flock" "$tmp/missing-flock.out"
+test ! -s "$tmp/missing-flock.log"
 cat >"$tmp/expected-missing-lint" <<'EOF'
 missing required command: golangci-lint
 hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
@@ -1672,6 +1759,8 @@ grep -Fq 'test -run ^$ ./...' "$tmp/smoke-full-lane-fail.log"
 # (3.2) when on Darwin so Homebrew bash cannot mask bash 3.2 signal/trap bugs.
 run_smoke_interrupt() {
   local runner="$1" sname="$2" sig="$3" want_rc="$4" target_mode="${5:-pid}"
+  local mode="${6:-compile-smoke}" children=2
+  if [ "$mode" = full ]; then children=3; fi
   local bdir="$tmp/$sname-block" stmp="$tmp/$sname-tmp"
   mkdir -p "$bdir" "$stmp"
   : >"$tmp/$sname.log"
@@ -1679,16 +1768,22 @@ run_smoke_interrupt() {
   (
     cd "$tmp/outside"
     unset GOROOT GOMAXPROCS
+    if [ "$mode" = full ]; then
+      export CI_LOCAL_DOCKER=1 GOCACHE="$tmp" CI_LOCAL_CGROUP_CPU_MAX="$tmp/quota"
+      export CI_LOCAL_DISCOVERY_OUTPUT="$discovery_output" CI_LOCAL_DISCOVERY_STATUS=0
+      export CI_LOCAL_SECURITY_OUTPUT="$security_output" CI_LOCAL_SECURITY_STATUS=0
+      export PATH="$tmp/docker-bin:$PATH"
+    fi
     exec env GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$stmp" \
       CI_LOCAL_SMOKE_JOBS=2 \
       CI_LOCAL_TEST_LOG="$tmp/$sname.log" \
       CI_LOCAL_SMOKE_BLOCK_DIR="$bdir" \
-      "$runner" "$module/scripts/ci-local" --mode compile-smoke >"$tmp/$sname.out" 2>&1
+      "$runner" "$module/scripts/ci-local" --mode "$mode" >"$tmp/$sname.out" 2>&1
   ) &
   local job=$!
   set +m
   local waited=0
-  until [ -f "$bdir/pids" ] && [ "$(wc -l <"$bdir/pids" | tr -d ' ')" -ge 2 ]; do
+  until [ -f "$bdir/pids" ] && [ "$(wc -l <"$bdir/pids" | tr -d ' ')" -ge "$children" ]; do
     waited=$((waited + 1))
     if [ "$waited" -gt 200 ]; then
       printf '%s: smoke workers never started\n' "$sname" >&2
@@ -1773,6 +1868,7 @@ for smoke_runner in "${smoke_runners[@]}"; do
   run_smoke_interrupt "$smoke_runner" "smoke-interrupt-INT-pg-$runner_idx" INT 130 pg
   run_smoke_interrupt "$smoke_runner" "smoke-interrupt-TERM-$runner_idx" TERM 143 pid
   run_smoke_interrupt "$smoke_runner" "smoke-interrupt-HUP-$runner_idx" HUP 129 pid
+  run_smoke_interrupt "$smoke_runner" "full-interrupt-TERM-$runner_idx" TERM 143 pid full
 done
 
 # The pre-push hook gates the trees being pushed, never this checkout's files
