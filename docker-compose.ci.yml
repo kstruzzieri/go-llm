@@ -15,6 +15,7 @@ services:
     # The pre-push hook names the tree and commit it gates; unset names stay
     # unset in the container, and the containment evidence records a manual run.
     environment:
+      - CI_LOCAL_DOCKER=1
       - GO_LLM_CI_TREE
       - GO_LLM_CI_COMMIT
       - CI_LOCAL_SMOKE_JOBS

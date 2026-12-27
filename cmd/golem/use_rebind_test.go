@@ -253,7 +253,10 @@ func TestUseMovesRetrievalToTheNewProfile(t *testing.T) {
 
 			after := tc.fetchAwait
 			after.line = "fetch again"
-			out, errOut, sess := runUseSession(t, root, []string{"-profile", "trusted", "-use", "user/alpha"},
+			// Wait for the real index and rebuild notices without the
+			// production startup delay or post-turn cooldown.
+			out, errOut, sess := runUseSessionHooked(t, root, []string{"-profile", "trusted", "-use", "user/alpha"},
+				runHooks{turnGateOptions: []turnGateOption{withTurnGateQuietWindow(0), withTurnGateCooldown(0)}},
 				useStep{line: "fetch it", await: ready},
 				useStep{line: "/use user/beta", await: "chat-a got:"},
 				after,
@@ -402,7 +405,8 @@ func TestUseMovesGroundingToTheNewProfile(t *testing.T) {
 	writeUserProfileFile(t, store, "beta", useProfileJSON(t, b.URL, "chat-b", judged))
 	writeUserProfileFile(t, store, "plain", useProfileJSON(t, b.URL, "chat-b", withEmbedding("emb")))
 
-	out, _, sess := runUseSession(t, root, []string{"-profile", "trusted", "-use", "user/alpha", "-grounding"},
+	out, _, sess := runUseSessionHooked(t, root, []string{"-profile", "trusted", "-use", "user/alpha", "-grounding"},
+		runHooks{turnGateOptions: []turnGateOption{withTurnGateQuietWindow(0)}},
 		useStep{line: "/use user/plain", await: "auto-index ready"},
 		useStep{line: "/use user/beta", await: "profile: user/plain"},
 		useStep{line: "fetch it", await: "profile: user/beta"},
