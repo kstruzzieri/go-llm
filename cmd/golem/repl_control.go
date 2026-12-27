@@ -47,9 +47,8 @@ type replControl struct {
 	queued    []string
 
 	// defaultDisplay is the source-free rendering, kept so a source can be
-	// unbound when it closes. runREPL returns with atPrompt still true, and
-	// signal.Stop runs later than the source's Close, so a Ctrl-C arriving in
-	// that window would otherwise render through a closed source.
+	// unbound when it closes. Callers leave prompt mode (leavePrompt) before
+	// unbinding on REPL exit so shutdown notices print without promptText.
 	defaultDisplay func(string)
 }
 
@@ -92,6 +91,23 @@ func (c *replControl) enterTurn() {
 	defer c.mu.Unlock()
 	c.atPrompt = false
 	c.armed = false
+}
+
+// leavePrompt marks the REPL loop no longer waiting at a prompt (on EOF,
+// /exit, double Ctrl-C quit, or read error) and flushes any suspended notices
+// to errOut, so notices emitted during shutdown print cleanly without
+// reprinting promptText.
+func (c *replControl) leavePrompt() {
+	c.mu.Lock()
+	queued := c.queued
+	c.queued, c.suspended = nil, false
+	c.atPrompt = false
+	c.armed = false
+	c.mu.Unlock()
+
+	for _, line := range queued {
+		_, _ = fmt.Fprintln(c.errOut, line)
+	}
 }
 
 // notice prints an asynchronous message. When idle at the prompt it reprints
@@ -160,6 +176,8 @@ func (c *replControl) interrupt() {
 		return
 	}
 	if c.armed {
+		c.atPrompt = false
+		c.armed = false
 		c.quit()
 		return
 	}

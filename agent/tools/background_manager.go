@@ -126,6 +126,7 @@ type BackgroundManager struct {
 	completed []*backgroundJob // completion order, oldest first
 
 	startWG      sync.WaitGroup
+	notifyWG     sync.WaitGroup
 	shutdownOnce sync.Once
 }
 
@@ -234,11 +235,15 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 			deliver(note)
 		}
 	}
+	admitted := false
 	owned := false // true once reap owns the screen
 	defer func() {
 		if !owned {
 			spec.Screen.release()
 			notify()
+			if admitted {
+				m.notifyWG.Done()
+			}
 		}
 	}()
 	handle, err := m.readHandle()
@@ -264,6 +269,8 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 	m.active++
 	m.pending[handle] = struct{}{}
 	m.startWG.Add(1)
+	m.notifyWG.Add(1)
+	admitted = true
 	m.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -333,6 +340,7 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 	m.startWG.Done()
 	owned = true
 	go func() {
+		defer m.notifyWG.Done()
 		m.reap(job)
 		notify()
 	}()
@@ -553,9 +561,11 @@ func (m *BackgroundManager) Shutdown() {
 			_ = job.proc.Kill()
 		}
 		// Wait for every snapshot job — including a reaper already between
-		// clearing running and closing done.
+		// clearing running and closing done — and finish delivering any
+		// post-run sandbox notices emitted by those reapers before returning.
 		for _, job := range jobs {
 			<-job.done
 		}
+		m.notifyWG.Wait()
 	})
 }

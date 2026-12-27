@@ -214,3 +214,83 @@ func TestRunREPLExitsWhenControlQuits(t *testing.T) {
 		t.Fatal("runREPL did not return after the control quit (context cancel)")
 	}
 }
+
+// Shutdown notices emitted after runREPL exits (via EOF, /exit, or double
+// Ctrl-C) and after the closing line source unbinds via setIdleDisplay(nil)
+// must print cleanly to errOut without a spurious "golem> " prompt.
+func TestReplControlShutdownNoticesPrintWithoutSpuriousPrompt(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, sess *replSession, out, errOut *lockedBuffer, interrupts chan struct{})
+	}{
+		{
+			name: "eof exit",
+			run: func(t *testing.T, sess *replSession, out, _ *lockedBuffer, interrupts chan struct{}) {
+				src := newScannerSource(strings.NewReader(""), out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				if err := runREPL(context.Background(), src, out, interrupts, sess); err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+		{
+			name: "slash exit",
+			run: func(t *testing.T, sess *replSession, out, _ *lockedBuffer, interrupts chan struct{}) {
+				src := newScannerSource(strings.NewReader("/exit\n"), out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				if err := runREPL(context.Background(), src, out, interrupts, sess); err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+		{
+			name: "double ctrl-c quit",
+			run: func(t *testing.T, sess *replSession, out, errOut *lockedBuffer, interrupts chan struct{}) {
+				ctx, cancel := context.WithCancel(context.Background())
+				sess.control = newReplControl(out, errOut, interrupts, cancel)
+				pr, pw := io.Pipe()
+				defer func() { _ = pw.Close() }()
+				src := newScannerSource(pr, out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				done := make(chan error, 1)
+				go func() { done <- runREPL(ctx, src, out, interrupts, sess) }()
+				waitFor(t, func() bool { return strings.Contains(out.String(), promptText) })
+				// Simulate AfterFunc firing a shutdown notice immediately upon quit().
+				sess.control.interrupt() // arm
+				sess.control.interrupt() // quit
+				sess.control.notice("note: held during cancel")
+				if err := <-done; err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			out, errOut := &lockedBuffer{}, &lockedBuffer{}
+			interrupts := make(chan struct{}, 1)
+			sess := newTestSession(t, &scriptCaller{}, root)
+			sess.control = newReplControl(out, errOut, interrupts, func() {})
+
+			tc.run(t, sess, out, errOut, interrupts)
+			beforeOut := out.String()
+			sess.control.notice("note: held back new git metadata: sub/.git → sub/.git.golem-held-12345678")
+
+			if out.String() != beforeOut {
+				t.Fatalf("shutdown notice wrote to stdout (spurious prompt?): %q", strings.TrimPrefix(out.String(), beforeOut))
+			}
+			gotErr := errOut.String()
+			if !strings.Contains(gotErr, "note: held back new git metadata: sub/.git → sub/.git.golem-held-12345678\n") {
+				t.Fatalf("errOut missing shutdown notice: %q", gotErr)
+			}
+			if strings.Contains(gotErr, promptText) {
+				t.Fatalf("errOut printed spurious prompt: %q", gotErr)
+			}
+		})
+	}
+}
