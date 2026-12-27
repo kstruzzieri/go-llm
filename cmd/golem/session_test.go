@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -589,12 +590,30 @@ func TestSessionAuthorStatePersistenceLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Metadata deletion is part of the conversation deletion transaction.
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER refuse_metadata_delete BEFORE DELETE ON session_author_models BEGIN SELECT RAISE(FAIL, 'disk failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.clear(ctx); err == nil || !reflect.DeepEqual(*s, before) {
+		t.Fatalf("failed metadata delete = %v, want error and unchanged state", err)
+	}
+	if _, err := reopened.switchTo(ctx, origID); err != nil || !reflect.DeepEqual(reopened.authors, wantAuthors) {
+		t.Fatalf("failed clear lost conversation or authors: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER refuse_metadata_delete`); err != nil {
+		t.Fatal(err)
+	}
+
 	// Successful clear deletes persisted author state as well.
 	if err := s.clear(ctx); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	if s.authors != nil || s.attributedDirty != nil || s.unattributedDirty != nil {
 		t.Fatalf("clear did not zero author state: %+v %+v %+v", s.authors, s.attributedDirty, s.unattributedDirty)
+	}
+	var remaining int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM session_author_models WHERE session_id = ?`, origID).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("remaining author rows = %d, err = %v", remaining, err)
 	}
 	reopenedAfterClear, _, err := openSession(ctx, s.dbPath, origID)
 	if err != nil {
@@ -603,5 +622,73 @@ func TestSessionAuthorStatePersistenceLifecycle(t *testing.T) {
 	defer func() { _ = reopenedAfterClear.Close() }()
 	if reopenedAfterClear.authors != nil || reopenedAfterClear.attributedDirty != nil || reopenedAfterClear.unattributedDirty != nil {
 		t.Fatalf("persisted author state survived clear: %+v", reopenedAfterClear.authors)
+	}
+}
+
+func TestSessionAuthorStateConcurrentWriters(t *testing.T) {
+	ctx := t.Context()
+	a, _ := openTempSession(t, "user:two-writers")
+	if err := a.record(ctx, "initial", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := openSession(ctx, a.dbPath, a.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	first, second := &replSession{session: a}, &replSession{session: b}
+	turn := func(name string) agent.Result {
+		key := provider.ModelKey{Provider: "local", Model: name}
+		return agent.Result{Steps: []agent.StepRecord{{RouteOutcome: &provider.RouteOutcome{ActualModel: key}}}}
+	}
+	// Both processes start with the same snapshot. The second refreshes
+	// the conversation after its turn as runOnceWithOptions does.
+	if err := first.recordTurnAuthors(ctx, turn("A"), nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.record(ctx, "second", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.switchTo(ctx, b.id); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.recordTurnAuthors(ctx, turn("B"), nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.authorModels) != 2 {
+		t.Errorf("active authors = %v, want A and B", second.authorModels)
+	}
+	if err := a.saveAuthorState(ctx, first.authorModels, nil, nil); !errors.Is(err, conversation.ErrConflict) {
+		t.Errorf("stale revision save = %v, want conflict", err)
+	}
+	if _, err := a.switchTo(ctx, a.id); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.authors) != 2 || a.authors[0].Key.Model != "A" || a.authors[1].Key.Model != "B" {
+		t.Fatalf("persisted authors = %v, want A and B", a.authors)
+	}
+
+	// Same-revision writes also merge even when neither writer reloads.
+	c := provider.ModelIdentity{Key: provider.ModelKey{Provider: "local", Model: "C"}}
+	if err := a.saveAuthorState(ctx, []provider.ModelIdentity{c}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.saveAuthorState(ctx, second.authorModels, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.authors) != 3 || !provider.MatchesAnyModelIdentity(c, b.authors) {
+		t.Errorf("same-revision save lost authors: %v", b.authors)
+	}
+	if err := a.clear(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.record(ctx, "recreated", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.saveAuthorState(ctx, second.authorModels, nil, nil); !errors.Is(err, conversation.ErrConflict) {
+		t.Errorf("save after clear and recreation = %v, want conflict", err)
+	}
+	if _, err := a.switchTo(ctx, a.id); err != nil || len(a.authors) != 0 {
+		t.Fatalf("cleared authors reappeared: %v, err = %v", a.authors, err)
 	}
 }

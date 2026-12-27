@@ -101,14 +101,13 @@ func (s *replSession) recordTurnAuthors(
 	models modelIdentityResolver,
 	preDirty map[string]string,
 	preDirtyOK bool,
-) {
+) error {
 	if s == nil {
-		return
+		return nil
 	}
 	if models == nil {
 		models = s.identityResolver()
 	}
-	beforeLen := len(s.authorModels)
 	recordKey := func(key provider.ModelKey) {
 		if key.Provider == "" || key.Model == "" {
 			return
@@ -135,13 +134,20 @@ func (s *replSession) recordTurnAuthors(
 		}
 	}
 
-	dirtyChanged := s.updateAttributedGitDirty(ctx, preDirty, preDirtyOK)
-	if len(s.authorModels) == beforeLen && !dirtyChanged {
-		return
+	s.updateAttributedGitDirty(ctx, preDirty, preDirtyOK)
+	saved := s.session
+	// Keep unsaved first turns in memory until there is a durable conversation.
+	if saved == nil || saved.db == nil || saved.revision == 0 {
+		return nil
 	}
-	if s.session != nil {
-		_ = s.session.saveAuthorState(ctx, s.authorModels, s.attributedDirty, s.unattributedDirty)
+	if slices.Equal(s.authorModels, saved.authors) && maps.Equal(s.attributedDirty, saved.attributedDirty) && maps.Equal(s.unattributedDirty, saved.unattributedDirty) {
+		return nil
 	}
+	if err := saved.saveAuthorState(ctx, s.authorModels, s.attributedDirty, s.unattributedDirty); err != nil {
+		return err
+	}
+	s.syncAuthorsFromSession()
+	return nil
 }
 
 // capturePreTurnGitBaseline snapshots dirty working-tree files right before an
@@ -198,16 +204,14 @@ func (s *replSession) reconcilePreTurnDirtyLocked(preDirty map[string]string) {
 	}
 }
 
-func (s *replSession) updateAttributedGitDirty(ctx context.Context, preDirty map[string]string, preDirtyOK bool) bool {
+func (s *replSession) updateAttributedGitDirty(ctx context.Context, preDirty map[string]string, preDirtyOK bool) {
 	if s == nil || !preDirtyOK || s.root == "" {
-		return false
+		return
 	}
 	postDirty, inGit, err := captureGitDirtySnapshot(ctx, s.root)
 	if !inGit || err != nil {
-		return false
+		return
 	}
-	beforeAttr := maps.Clone(s.attributedDirty)
-	beforeUnattr := maps.Clone(s.unattributedDirty)
 
 	// Drop tracked paths that were cleaned/reverted during the turn.
 	for path := range s.attributedDirty {
@@ -243,7 +247,6 @@ func (s *replSession) updateAttributedGitDirty(ctx context.Context, preDirty map
 	if len(s.unattributedDirty) == 0 {
 		s.unattributedDirty = nil
 	}
-	return !maps.Equal(beforeAttr, s.attributedDirty) || !maps.Equal(beforeUnattr, s.unattributedDirty)
 }
 
 // hasExternalDirtyEdits reports whether the workspace's Git working tree
@@ -572,6 +575,18 @@ func executeCodeReviewChat(
 		AuthorModels:     slices.Clone(sess.authorModels),
 	}
 
+	// A second writer can record authors after this REPL last refreshed.
+	// Keep local authors too, including any from an unsaved turn.
+	if saved := sess.session; saved != nil && saved.db != nil {
+		authors, _, _, err := loadSessionAuthorState(ctx, saved.db, saved.id)
+		if err != nil {
+			return codeReviewResult{}, fmt.Errorf("golem: load review authors: %w", err)
+		}
+		for _, author := range authors {
+			rr.AuthorModels = provider.AppendUniqueModelIdentity(rr.AuthorModels, author)
+		}
+	}
+
 	var planned providerbootstrap.PlannedRoute
 	switch {
 	case opts.modelOverride != "":
@@ -635,6 +650,11 @@ func executeCodeReviewChat(
 		plannedAuth = provider.AuthorshipSelfReview
 	}
 	writeCodeReviewPreCallNotice(out, plannedAuth, plannedID, externalDirty)
+	if out != nil {
+		plan.SetSelfReviewFallbackNotice(func(key provider.ModelKey) {
+			_, _ = fmt.Fprintf(out, "review: fallback switched to authoring model %s (self-review)\n", displayField(key.String()))
+		})
+	}
 
 	var outcome *provider.RouteOutcome
 	wrapped, getFinal := provider.Collect(func(chunk provider.ChatResponse) error {
@@ -680,10 +700,7 @@ func executeCodeReviewChat(
 	if outcome != nil && outcome.SelfReview {
 		actualAuth = provider.AuthorshipSelfReview
 	}
-	fallbackSelf := actualAuth == provider.AuthorshipSelfReview && plannedAuth != provider.AuthorshipSelfReview
-	if fallbackSelf && out != nil {
-		_, _ = fmt.Fprintf(out, "review: fallback switched to authoring model %s (self-review)\n", actualID.Key.String())
-	}
+	fallbackSelf := actualAuth == provider.AuthorshipSelfReview && outcome != nil && outcome.FallbacksUsed > 0
 
 	return codeReviewResult{
 		Response:      final,

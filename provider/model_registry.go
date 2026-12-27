@@ -477,6 +477,24 @@ func (r *ModelRegistry) cachedProfile(key ModelKey) (*ModelProfile, bool) {
 	return nil, false
 }
 
+// cachedReviewProfiles takes a snapshot of usable profiles without a live
+// listing. A bare selector limits the snapshot to one advertised model.
+func (r *ModelRegistry) cachedReviewProfiles(providers map[string]bool, model string) map[ModelKey]*ModelProfile {
+	now := r.now()
+	profiles := make(map[ModelKey]*ModelProfile)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for key, p := range r.profiles {
+		if !providers[key.Provider] || (model != "" && key.Model != model) {
+			continue
+		}
+		if deadline := r.profileDeadlines[key]; deadline.IsZero() || now.Before(deadline) {
+			profiles[key] = p
+		}
+	}
+	return profiles
+}
+
 // toolCallSettledNoWithoutProbe reports whether tool_call for key is already
 // definitively ruled out (or in an active cooldown) without sending any network
 // probe (#847). It reads only explicit overrides and local evidence/probe state.

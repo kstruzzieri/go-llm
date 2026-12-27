@@ -104,6 +104,8 @@ type RoutePlan struct {
 	recorder        RouteRecorder           // internal: set by Router
 	feedback        *RoutingFeedback        // internal: set by Router via SetFeedback; nil = no recording
 
+	selfReviewFallbackNotice func(ModelKey)
+
 	// admission is the slot-admission seam (#400). nil = ungoverned
 	// Router (no slot source): every bracket is a no-op. Stamped by
 	// buildPlan; deliberately NOT derived from recorder so an external
@@ -157,6 +159,20 @@ func (rp *RoutePlan) String() string {
 	return fmt.Sprintf("%s/%s (score=%.2f, budget=%s, fallbacks=%d): %s",
 		rp.Profile.Key.Provider, rp.Model, rp.Score,
 		rp.Budget.Decision, len(rp.Fallbacks), rp.Reason)
+}
+
+// SetSelfReviewFallbackNotice registers a synchronous notification for each
+// self-review fallback about to serve a chat or generation request. It runs
+// after destination and slot admission, before provider contact. Passing nil
+// disables notifications. Configure the plan before executing it.
+func (rp *RoutePlan) SetSelfReviewFallbackNotice(notice func(ModelKey)) {
+	rp.selfReviewFallbackNotice = notice
+}
+
+func (rp *RoutePlan) notifySelfReviewFallback(fb *RoutePlan) {
+	if fb.SelfReview && rp.selfReviewFallbackNotice != nil {
+		rp.selfReviewFallbackNotice(fb.Profile.Key)
+	}
 }
 
 // SetRecorder sets the internal route recorder. This is called by the Router
@@ -375,6 +391,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 				break
 			}
 			defer fbRelease()
+			rp.notifySelfReviewFallback(&fb)
 			rp.lastChatReq, rp.hasLastChatReq = fbReq, true
 			fbStart := time.Now()
 			resp, err = fb.Provider.Chat(fbCtx, fbReq)
@@ -561,6 +578,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 					break
 				}
 				defer fbRelease()
+				rp.notifySelfReviewFallback(&fb)
 				delivered = false
 				fbStart := time.Now()
 				fbStreamDone := false
@@ -705,6 +723,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 				break
 			}
 			defer fbRelease()
+			rp.notifySelfReviewFallback(&fb)
 			fbStart := time.Now()
 			resp, err = fb.Provider.Generate(fbCtx, fbReq)
 			fbRelease()
@@ -853,6 +872,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 					break
 				}
 				defer fbRelease()
+				rp.notifySelfReviewFallback(&fb)
 				delivered = false
 				fbStart := time.Now()
 				fbStreamDone := false

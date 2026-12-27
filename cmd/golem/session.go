@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -258,6 +257,14 @@ func loadSessionAuthorState(ctx context.Context, db *sql.DB, id string) ([]provi
 	return authors, attr, unattr, nil
 }
 
+// The conversation store deletes the conversation and search index in one
+// transaction. Include author metadata in that transaction, even on databases
+// created before this trigger was installed.
+const sessionAuthorCleanup = `CREATE TRIGGER IF NOT EXISTS conversations_delete_authors
+	AFTER DELETE ON conversations BEGIN
+		DELETE FROM session_author_models WHERE session_id = OLD.id;
+	END`
+
 func (s *session) saveAuthorState(
 	ctx context.Context,
 	authors []provider.ModelIdentity,
@@ -267,44 +274,54 @@ func (s *session) saveAuthorState(
 	if s == nil || s.db == nil {
 		return nil
 	}
-	normAuthors, normAttr, normUnattr := normalizeAuthorState(authors, attributed, unattributed)
-	if len(normAuthors) == 0 && len(normAttr) == 0 && len(normUnattr) == 0 {
-		exists, err := sessionAuthorTableExists(ctx, s.db)
-		if err != nil {
-			return err
-		}
-		if exists {
-			if _, err := s.db.ExecContext(ctx, `DELETE FROM session_author_models WHERE session_id = ?`, s.id); err != nil {
-				return err
-			}
-			_ = chmodDBFiles(s.dbPath)
-		}
-		s.authors = nil
-		s.attributedDirty = nil
-		s.unattributedDirty = nil
-		return nil
-	}
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_author_models (session_id TEXT PRIMARY KEY, state_json TEXT NOT NULL)`); err != nil {
-		return err
+		return fmt.Errorf("golem: create session authors: %w", err)
 	}
-	raw, err := json.Marshal(persistedSessionAuthorState{
-		Authors:           normAuthors,
-		AttributedDirty:   normAttr,
-		UnattributedDirty: normUnattr,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("golem: begin session authors: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Claim the write lock before reading, so concurrent writers serialize
+	// without a WAL read-to-write upgrade. The placeholder rolls back if the
+	// session changed or was cleared while this turn was running.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO session_author_models (session_id, state_json)
+		VALUES (?, '{}') ON CONFLICT(session_id) DO NOTHING`, s.id); err != nil {
+		return fmt.Errorf("golem: claim session authors: %w", err)
+	}
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT a.state_json FROM session_author_models a
+		JOIN conversations c ON c.id = a.session_id WHERE a.session_id = ? AND c.revision = ?`, s.id, s.revision).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &conversation.ConflictError{ID: s.id, ExpectedRevision: s.revision}
+	}
+	if err != nil {
+		return fmt.Errorf("golem: read current session authors: %w", err)
+	}
+	var current persistedSessionAuthorState
+	if err := json.Unmarshal([]byte(raw), &current); err != nil {
+		return fmt.Errorf("golem: decode current session authors: %w", err)
+	}
+	// Authors accumulate across turns. Dirty paths describe the latest
+	// workspace snapshot, so a reverted file must not be unioned back in.
+	merged, attr, unattr := normalizeAuthorState(append(current.Authors, authors...), attributed, unattributed)
+	data, err := json.Marshal(persistedSessionAuthorState{
+		Authors: merged, AttributedDirty: attr, UnattributedDirty: unattr,
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("golem: encode session authors: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO session_author_models (session_id, state_json) VALUES (?, ?)
-		 ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json`,
-		s.id, string(raw),
-	); err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, sessionAuthorCleanup); err != nil {
+		return fmt.Errorf("golem: install session author cleanup: %w", err)
 	}
-	s.authors = slices.Clone(normAuthors)
-	s.attributedDirty = maps.Clone(normAttr)
-	s.unattributedDirty = maps.Clone(normUnattr)
+	if _, err := tx.ExecContext(ctx, `UPDATE session_author_models SET state_json = ? WHERE session_id = ?`, string(data), s.id); err != nil {
+		return fmt.Errorf("golem: update session authors: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("golem: commit session authors: %w", err)
+	}
+	s.authors, s.attributedDirty, s.unattributedDirty = merged, attr, unattr
 	_ = chmodDBFiles(s.dbPath)
 	return nil
 }
@@ -481,13 +498,19 @@ func truncateRunes(s string, max int) string {
 
 // clear deletes the persisted row and empties the in-memory buffer.
 func (s *session) clear(ctx context.Context) error {
+	if s.db != nil {
+		exists, err := sessionAuthorTableExists(ctx, s.db)
+		if err != nil {
+			return fmt.Errorf("golem: check session authors: %w", err)
+		}
+		if exists {
+			if _, err := s.db.ExecContext(ctx, sessionAuthorCleanup); err != nil {
+				return fmt.Errorf("golem: install session author cleanup: %w", err)
+			}
+		}
+	}
 	if err := s.store.Delete(ctx, s.id); err != nil {
 		return err
-	}
-	if s.db != nil {
-		if exists, err := sessionAuthorTableExists(ctx, s.db); err == nil && exists {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM session_author_models WHERE session_id = ?`, s.id)
-		}
 	}
 	s.revision = 0
 	s.msgs = nil

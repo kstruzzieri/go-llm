@@ -294,12 +294,22 @@ func TestRouterChainSelfReviewExecutionFallback(t *testing.T) {
 		if len(plan.Fallbacks) < 1 || !plan.Fallbacks[0].SelfReview {
 			t.Fatalf("plan.Fallbacks[0].SelfReview = false, want true")
 		}
+		var notices int
+		plan.SetSelfReviewFallbackNotice(func(key ModelKey) {
+			notices++
+			if key != authorID.Key || author.chatHits.Load() != 0 {
+				t.Errorf("fallback notice for %v after %d author calls", key, author.chatHits.Load())
+			}
+		})
 		resp, err := plan.ExecuteChat(ctx)
 		if err != nil {
 			t.Fatalf("ExecuteChat: %v", err)
 		}
 		if resp.RouteOutcome == nil || !resp.RouteOutcome.SelfReview || resp.RouteOutcome.FallbacksUsed != 1 {
 			t.Fatalf("ExecuteChat outcome = %+v, want SelfReview=true FallbacksUsed=1", resp.RouteOutcome)
+		}
+		if notices != 1 {
+			t.Errorf("fallback notices = %d, want 1", notices)
 		}
 
 		// Also verify ExecuteChatStream stamps Done chunk's RouteOutcome.SelfReview.
@@ -533,7 +543,51 @@ func TestRouterGlobalNonChainSelfReviewRefuse(t *testing.T) {
 		t.Fatalf("direct qualified Route Models hits = %d, want 0", authorProv.modelsHits.Load())
 	}
 
-	// 2. Global Recommend where author outscores other refuses without downgrading.
+	// A cold recommendation cannot rule out the author without contacting it.
+	req := RoutingRequest{
+		UseCase:          "code-review",
+		RequiredCaps:     CapChat | CapStream,
+		Messages:         []ChatMessage{{Role: "user", Content: "review"}},
+		SelfReviewPolicy: SelfReviewRefuse,
+		AuthorModels:     []ModelIdentity{authorID},
+	}
+	if err := provReg.AddModelToIndex("big-model", "author"); err != nil {
+		t.Fatal(err)
+	}
+	noTraffic := func(t *testing.T) {
+		t.Helper()
+		if authorProv.modelsHits.Load() != 0 || otherProv.modelsHits.Load() != 0 {
+			t.Errorf("unexpected discovery: author=%d other=%d", authorProv.modelsHits.Load(), otherProv.modelsHits.Load())
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		provider string
+		model    string
+		chain    []string
+	}{
+		{name: "cold recommendation"},
+		{name: "provider-scoped recommendation", provider: "author"},
+		{name: "bare selector", model: "big-model"},
+		{name: "bare chain entry", chain: []string{"big-model"}},
+		{name: "recommendation tail", chain: []string{"absent/missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authorProv.modelsHits.Store(0)
+			otherProv.modelsHits.Store(0)
+			rr := req
+			rr.Provider, rr.Model, rr.PreferredChain = tc.provider, tc.model, tc.chain
+			if _, err := router.Route(ctx, rr); !errors.Is(err, ErrSelfReviewRefused) {
+				t.Errorf("Route = %v, want ErrSelfReviewRefused", err)
+			}
+			noTraffic(t)
+		})
+	}
+	authorProv.modelsHits.Store(0)
+	otherProv.modelsHits.Store(0)
+
+	// Global Recommend where author outscores other refuses without downgrading.
+	mr.SetCapabilityFloor(func(ModelKey) []string { return []string{"chat", "stream"} })
 	seedChainProfile(t, mr, &ModelProfile{
 		Key:           ModelKey{Provider: "author", Model: "big-model"},
 		Caps:          CapChat | CapStream,
@@ -548,14 +602,29 @@ func TestRouterGlobalNonChainSelfReviewRefuse(t *testing.T) {
 		Speed:         TierGood,
 		ContextWindow: 32768,
 	})
-	_, err = router.Route(ctx, RoutingRequest{
-		UseCase:          "code-review",
-		RequiredCaps:     CapChat | CapStream,
-		Messages:         []ChatMessage{{Role: "user", Content: "review"}},
-		SelfReviewPolicy: SelfReviewRefuse,
-		AuthorModels:     []ModelIdentity{authorID},
-	})
+	_, err = router.Route(ctx, req)
 	if !errors.Is(err, ErrSelfReviewRefused) {
 		t.Fatalf("global Recommend Route err = %v, want ErrSelfReviewRefused", err)
+	}
+	noTraffic(t)
+
+	// A better cached non-author must still win under the same policy.
+	req.AuthorModels = []ModelIdentity{mr.IdentityFor(ModelKey{Provider: "other", Model: "small-model"}, "")}
+	plan, err := router.Route(ctx, req)
+	if err != nil || plan == nil || plan.Profile.Key != authorID.Key || plan.SelfReview || len(plan.Fallbacks) != 0 || plan.refusedFallback == nil {
+		t.Fatalf("expected higher-ranked non-author with guarded fallback, plan=%v err=%v", plan, err)
+	}
+	noTraffic(t)
+
+	// A statically disqualified author must not confine discovery to its
+	// cached profile when another provider has an uncached reviewer.
+	req.AuthorModels = []ModelIdentity{authorID}
+	mr.invalidateProfile(ModelKey{Provider: "other", Model: "small-model"})
+	for range 3 {
+		router.RecordFailure(authorID.Key, &HTTPStatusError{StatusCode: 503, Status: "503 Service Unavailable"})
+	}
+	plan, err = router.Route(ctx, req)
+	if err != nil || plan == nil || plan.Profile.Key.Provider != "other" || plan.SelfReview || otherProv.modelsHits.Load() == 0 {
+		t.Fatalf("expected discovery of non-author with open author breaker, plan=%v err=%v", plan, err)
 	}
 }

@@ -227,11 +227,6 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 func (r *Router) routeChainRefuse(ctx context.Context, req RoutingRequest) (*RoutePlan, error) {
 	maxFb := max(r.defaultOpts.maxFallbacks, 0)
 	snap := r.buildFeedbackSnapshot(ctx, nil, req.UseCase)
-	skipAuthor := func(p *ModelProfile) bool {
-		_, matched := r.matchesAuthorProfile(p, req.AuthorModels)
-		return matched
-	}
-
 	working := make([]scoredCandidate, 0, min(len(req.PreferredChain), 1+maxFb))
 	var truncatable []scoredCandidate
 	var lookupErrs []error
@@ -249,34 +244,27 @@ func (r *Router) routeChainRefuse(ctx context.Context, req RoutingRequest) (*Rou
 		if len(working) >= 1+maxFb {
 			break
 		}
-		if key, ok := parseModelSelector(selector); ok && !seen[key] {
-			if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
-				if len(working) == 0 {
-					return nil, refusal
-				}
-				refusal.AfterFallback = true
-				refusedFallback = refusal
-				stoppedAtAuthorFallback = true
-				break
-			}
+		if key, ok := parseModelSelector(selector); ok && seen[key] {
+			continue
 		}
-
-		profiles, err := r.resolveChainEntry(ctx, selector)
+		resolved, diags, err := r.resolveSelectorCandidates(ctx, req, selector, "")
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, cErr
+		}
+		if errors.As(err, &refusedFallback) {
+			if len(working) == 0 {
+				return nil, refusedFallback
+			}
+			refusedFallback.AfterFallback = true
+			stoppedAtAuthorFallback = true
+			break
+		}
 		if err != nil {
 			r.recordChainLookupFailure(selector, err)
 			lookupErrs = append(lookupErrs, fmt.Errorf("chain entry %q: %w", selector, err))
 			continue
 		}
-
-		resolved, diagAt := r.registry.ensureToolCallResolvedSkipping(ctx, profiles, req.RequiredCaps, skipAuthor)
-		for _, d := range diagAt {
-			if d != nil {
-				lookupErrs = append(lookupErrs, d)
-			}
-		}
-		if cErr := ctx.Err(); cErr != nil {
-			return nil, cErr
-		}
+		lookupErrs = append(lookupErrs, diags...)
 		if terminalErr := capabilityResolutionTerminalError(lookupErrs); terminalErr != nil {
 			return nil, terminalErr
 		}
@@ -334,11 +322,16 @@ func (r *Router) routeChainRefuse(ctx context.Context, req RoutingRequest) (*Rou
 	}
 
 	if !stoppedAtAuthorFallback && !req.StrictChain && len(working) < 1+maxFb {
-		tp, tailDiags, terr := r.recommendTailProfilesForRequest(ctx, req, chainSeenForTail)
+		tp, tailDiags, terr := r.recommendTailProfiles(ctx, req, chainSeenForTail)
 		if cErr := ctx.Err(); cErr != nil {
 			return nil, cErr
 		}
-		if terr == nil {
+		if errors.As(terr, &refusedFallback) {
+			if len(working) == 0 {
+				return nil, refusedFallback
+			}
+			refusedFallback.AfterFallback = true
+		} else if terr == nil {
 			lookupErrs = append(lookupErrs, tailDiags...)
 			if terminalErr := capabilityResolutionTerminalError(lookupErrs); terminalErr != nil {
 				return nil, terminalErr
@@ -535,10 +528,6 @@ func (r *Router) recordChainLookupFailure(selector string, err error) {
 // scoring happens, keeping the snapshot's fail-open latch consistent across
 // the whole route.
 func (r *Router) recommendTailProfiles(ctx context.Context, req RoutingRequest, seen map[ModelKey]bool) ([]*ModelProfile, []error, error) {
-	return r.recommendTailProfilesForRequest(ctx, req, seen)
-}
-
-func (r *Router) recommendTailProfilesForRequest(ctx context.Context, req RoutingRequest, seen map[ModelKey]bool) ([]*ModelProfile, []error, error) {
 	// Same strip-resolve-filter dance as resolveCandidates (shared helper):
 	// probe I/O runs here, before routeChain's snap.readCandidates call on
 	// the tail profiles, preserving feedback-snapshot purity. Probe

@@ -718,6 +718,7 @@ var (
 	turnTraceLine           = turnLine{"warning: trace not written: ", "the trace file could not be written"}
 	turnErrorLine           = turnLine{"error: ", runFailedText}
 	turnSessionNotSavedLine = turnLine{"warning: ", "the session could not be saved"}
+	turnAuthorSaveLine      = turnLine{"warning: ", "session authors could not be saved"}
 	turnSessionRefreshLine  = turnLine{"warning: session state not refreshed: ", "the saved session could not be reloaded"}
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
@@ -1249,7 +1250,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		} else if resolver, ok := sess.selection.models.(modelIdentityResolver); ok {
 			turnModels = resolver
 		}
-		sess.recordTurnAuthors(context.WithoutCancel(ctx), res, turnModels, preDirty, preDirtyOK)
+		if err := sess.recordTurnAuthors(context.WithoutCancel(ctx), res, turnModels, preDirty, preDirtyOK); err != nil {
+			writeRunLine("%s", turnAuthorSaveLine.failureText(err))
+		}
 	}
 	if runErr != nil {
 		reloadRetained()

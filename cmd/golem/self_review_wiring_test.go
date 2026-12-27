@@ -597,14 +597,16 @@ func TestSelfReviewWiring_MultiAuthorAndSessionLifecycle(t *testing.T) {
 		t.Fatalf("turn 1: %v", err)
 	}
 	// Simulate delegate_code tool call outcome attributed to pb/model-b in an authoring turn.
-	sess.recordTurnAuthors(ctx, agent.Result{
+	if err := sess.recordTurnAuthors(ctx, agent.Result{
 		ToolCalls: []agent.ToolCallRecord{{
 			Name: "delegate_code",
 			RouteOutcome: &provider.RouteOutcome{
 				ActualModel: provider.ModelKey{Provider: "pb", Model: "model-b"},
 			},
 		}},
-	}, sess.identityResolver(), nil, false)
+	}, sess.identityResolver(), nil, false); err != nil {
+		t.Fatal(err)
+	}
 
 	if len(sess.authorModels) != 2 {
 		t.Fatalf("authorModels len = %d (%+v), want 2 (pa/model-a and pb/model-b)", len(sess.authorModels), sess.authorModels)
@@ -655,6 +657,9 @@ func TestSelfReviewWiring_MultiAuthorAndSessionLifecycle(t *testing.T) {
 	// /model set retains authorModels.
 	var modelOut bytes.Buffer
 	dispatchSlash(ctx, &modelOut, sess, "/model set reviewer")
+	if sess.selection.requested != "reviewer" {
+		t.Fatalf("/model set failed: %s", modelOut.String())
+	}
 	if len(sess.authorModels) != 2 {
 		t.Fatalf("/model set dropped authorModels: %+v", sess.authorModels)
 	}
@@ -723,6 +728,24 @@ func TestSelfReviewWiring_DifferentModelQuietNoIndependenceClaim(t *testing.T) {
 	if strings.Contains(combined, "independent") || strings.Contains(combined, "independence") {
 		t.Fatalf("output/label must never claim independence: %q", combined)
 	}
+
+	// A second REPL now uses the reviewer to write code. The already-open
+	// REPL must notice this before its next review, without a /resume.
+	other, _, err := openSession(ctx, sess.session.dbPath, sess.session.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	if err := other.saveAuthorState(ctx, []provider.ModelIdentity{res.Reviewer}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	reviewerSrv.resetCounts()
+	_, err = executeCodeReviewChat(ctx, sess, io.Discard, provider.ChatRequest{
+		Messages: []provider.ChatMessage{{Role: "user", Content: "review again"}},
+	}, nil, codeReviewOptions{policy: provider.SelfReviewRefuse, allowAdmission: true})
+	if !errors.Is(err, provider.ErrSelfReviewRefused) || reviewerSrv.totalRequests.Load() != 0 {
+		t.Fatalf("review after concurrent write: err=%v requests=%d, want refusal before contact", err, reviewerSrv.totalRequests.Load())
+	}
 }
 
 // Scenario 5: Plan-time and execution-time fallback to authoring model under
@@ -762,6 +785,12 @@ func TestSelfReviewWiring_PlanAndExecutionFallbackToAuthor(t *testing.T) {
 
 	// Execution-time fallback under SelfReviewAllow lands on author and emits fallback self-review notice + label.
 	var allowOut bytes.Buffer
+	var noticeBeforeFallback atomic.Bool
+	authorSrv.mu.Lock()
+	authorSrv.onChat = func(*http.Request) {
+		noticeBeforeFallback.Store(strings.Contains(allowOut.String(), "fallback switched to authoring model author/auth-model (self-review)"))
+	}
+	authorSrv.mu.Unlock()
 	allowRes, err := executeCodeReviewChat(ctx, sess, &allowOut, provider.ChatRequest{
 		Messages: []provider.ChatMessage{{Role: "user", Content: "review"}},
 	}, nil, codeReviewOptions{
@@ -774,8 +803,8 @@ func TestSelfReviewWiring_PlanAndExecutionFallbackToAuthor(t *testing.T) {
 	if !allowRes.FallbackSelf || allowRes.Authorship != provider.AuthorshipSelfReview || !allowRes.RouteOutcome.SelfReview {
 		t.Fatalf("allowRes = (%+v), want FallbackSelf=true AuthorshipSelfReview RouteOutcome.SelfReview=true", allowRes)
 	}
-	if !strings.Contains(allowOut.String(), "fallback") || !strings.Contains(allowRes.Label, "self-review via fallback") {
-		t.Fatalf("missing fallback notice/label: out=%q label=%q", allowOut.String(), allowRes.Label)
+	if !noticeBeforeFallback.Load() || strings.Count(allowOut.String(), "self-review") != 1 || !strings.Contains(allowRes.Label, "self-review via fallback") {
+		t.Errorf("want one notice before author contact and a fallback label: out=%q label=%q", allowOut.String(), allowRes.Label)
 	}
 
 	// Execution-time fallback under SelfReviewRefuse fails closed and never contacts author or tiny.
@@ -795,22 +824,28 @@ func TestSelfReviewWiring_PlanAndExecutionFallbackToAuthor(t *testing.T) {
 		t.Fatalf("fallback chat requests = (author=%d, tiny=%d), want (0, 0)", authorSrv.chatRequests.Load(), tinySrv.chatRequests.Load())
 	}
 
-	// Plan-time fallback (reviewer unavailable during listing) -> SelfReviewRefuse refuses with 0 author requests.
+	// A fresh registry forces the reviewer listing to fail during planning.
+	// Reusing the warm profile above would just repeat the chat failure.
 	reviewerSrv.mu.Lock()
 	reviewerSrv.compatModels = nil
 	reviewerSrv.mu.Unlock()
+	cold, _ := buildWiringSession(t, cfg, t.TempDir(), nil)
+	cold.authorModels = sess.authorModels
+	reviewerSrv.resetCounts()
 	authorSrv.resetCounts()
-	_, err = executeCodeReviewChat(ctx, sess, io.Discard, provider.ChatRequest{
+	tinySrv.resetCounts()
+	_, err = executeCodeReviewChat(ctx, cold, io.Discard, provider.ChatRequest{
 		Messages: []provider.ChatMessage{{Role: "user", Content: "review"}},
 	}, nil, codeReviewOptions{
 		policy:         provider.SelfReviewRefuse,
 		allowAdmission: true,
 	})
-	if !errors.Is(err, provider.ErrSelfReviewRefused) {
-		t.Fatalf("plan-time fallback refuse err = %v, want ErrSelfReviewRefused", err)
+	if !errors.Is(err, provider.ErrSelfReviewRefused) || !errors.As(err, &refused) || refused.AfterFallback {
+		t.Fatalf("plan-time refusal = %v, want SelfReviewRefusedError before execution", err)
 	}
-	if authorSrv.totalRequests.Load() != 0 {
-		t.Fatalf("plan-time fallback refuse author HTTP requests = %d, want 0", authorSrv.totalRequests.Load())
+	if reviewerSrv.modelsRequests.Load() == 0 || reviewerSrv.chatRequests.Load() != 0 || authorSrv.totalRequests.Load() != 0 || tinySrv.totalRequests.Load() != 0 {
+		t.Fatalf("want only reviewer listing requests, got listings=%d chats=%d author=%d tiny=%d",
+			reviewerSrv.modelsRequests.Load(), reviewerSrv.chatRequests.Load(), authorSrv.totalRequests.Load(), tinySrv.totalRequests.Load())
 	}
 }
 
@@ -889,13 +924,15 @@ func testExternalGitEdit(t *testing.T, path string) {
 	if err := os.WriteFile(file, []byte("package app\n// model\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sess.recordTurnAuthors(ctx, agent.Result{
+	if err := sess.recordTurnAuthors(ctx, agent.Result{
 		Steps: []agent.StepRecord{{
 			RouteOutcome: &provider.RouteOutcome{
 				ActualModel: provider.ModelKey{Provider: "author", Model: "author-model"},
 			},
 		}},
-	}, sess.identityResolver(), preDirty, preOK)
+	}, sess.identityResolver(), preDirty, preOK); err != nil {
+		t.Fatal(err)
+	}
 
 	var cleanOut bytes.Buffer
 	cleanRes, err := executeCodeReviewChat(ctx, sess, &cleanOut, provider.ChatRequest{

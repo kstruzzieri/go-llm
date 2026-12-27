@@ -14,9 +14,11 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -404,20 +406,6 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 
 	if len(req.PreferredChain) > 0 {
 		return r.routeChain(ctx, req)
-	}
-
-	// Zero-HTTP pre-lookup refusal when a direct qualified or provider-scoped
-	// model selector matches an authoring model under SelfReviewRefuse (#847).
-	if req.SelfReviewPolicy == SelfReviewRefuse && len(req.AuthorModels) > 0 && req.Model != "" {
-		if key, ok := parseModelSelector(req.Model); ok {
-			if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
-				return nil, refusal
-			}
-		} else if req.Provider != "" {
-			if refusal := r.preLookupSelfReviewRefusal(ctx, ModelKey{Provider: req.Provider, Model: req.Model}, req); refusal != nil {
-				return nil, refusal
-			}
-		}
 	}
 
 	// Priority is used as-is from the request. PriorityBackground (zero value)
@@ -849,17 +837,20 @@ func (r *Router) resolveCandidates(ctx context.Context, req RoutingRequest) ([]*
 		}, req)
 	}
 
-	if key, ok := parseModelSelector(req.Model); ok {
-		profile, err := r.registry.Lookup(ctx, key)
-		if err != nil {
-			return nil, nil, err
-		}
-		resolved, diags := r.ensureToolCallResolvedForRequest(ctx, []*ModelProfile{profile}, req)
-		return resolved, diags, nil
-	}
+	return r.resolveSelectorCandidates(ctx, req, req.Model, req.Provider)
+}
 
-	if req.Provider != "" {
-		key := ModelKey{Provider: req.Provider, Model: req.Model}
+// resolveSelectorCandidates shares the pre-lookup refusal and capability
+// checks between direct selection and each strict review chain entry.
+func (r *Router) resolveSelectorCandidates(ctx context.Context, req RoutingRequest, selector, scope string) ([]*ModelProfile, []error, error) {
+	key, qualified := parseModelSelector(selector)
+	if !qualified && scope != "" {
+		key, qualified = ModelKey{Provider: scope, Model: selector}, true
+	}
+	if qualified {
+		if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
+			return nil, nil, refusal
+		}
 		profile, err := r.registry.Lookup(ctx, key)
 		if err != nil {
 			return nil, nil, err
@@ -867,7 +858,10 @@ func (r *Router) resolveCandidates(ctx context.Context, req RoutingRequest) ([]*
 		resolved, diags := r.ensureToolCallResolvedForRequest(ctx, []*ModelProfile{profile}, req)
 		return resolved, diags, nil
 	}
-	profiles, err := r.registry.LookupAny(ctx, req.Model)
+	if profiles, err := r.strictReviewCandidates(ctx, req, "", selector); profiles != nil || err != nil {
+		return profiles, nil, err
+	}
+	profiles, err := r.registry.LookupAny(ctx, selector)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -911,7 +905,59 @@ func capabilityResolutionTerminalError(diags []error) error {
 	return nil
 }
 
-// recommendWithToolCallResolution runs ModelRegistry.Recommend for the
+// strictReviewCandidates avoids discovery for a recommendation or bare
+// selector that can select an author. Score the valid local profiles through
+// the usual gates, including sticky selection. If an author has no usable
+// profile, refuse conservatively instead of dropping it from the ranking.
+// A nil slice and nil error leave normal discovery in charge.
+func (r *Router) strictReviewCandidates(ctx context.Context, req RoutingRequest, scope, model string) ([]*ModelProfile, error) {
+	if req.SelfReviewPolicy != SelfReviewRefuse || len(req.AuthorModels) == 0 {
+		return nil, nil
+	}
+	var providers []Provider
+	if model != "" {
+		var err error
+		providers, err = r.registry.providers.ProvidersForModel(model)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		providers = r.registry.providers.All()
+	}
+	eligible := make(map[string]bool)
+	for _, p := range providers {
+		if scope != "" && p.Name() != scope {
+			continue
+		}
+		if _, err := r.registry.bindMetaPurpose(ctx, DestinationPurposeModelRefresh, p.Name()); err == nil {
+			eligible[p.Name()] = true
+		}
+	}
+	cached := r.registry.cachedReviewProfiles(eligible, model)
+	for _, name := range slices.Sorted(maps.Keys(eligible)) {
+		for _, author := range req.AuthorModels {
+			key := ModelKey{Provider: name, Model: cmp.Or(model, author.Key.Model, author.Model)}
+			if cached[key] != nil || !SameModelIdentity(r.registry.IdentityFor(key, ""), author) {
+				continue
+			}
+			if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
+				return nil, refusal
+			}
+		}
+	}
+	// Also consider digest aliases. When every cached author is already
+	// ruled out (e.g. by a breaker), allow normal reviewer discovery.
+	for _, p := range cached {
+		if r.preLookupSelfReviewRefusal(ctx, p.Key, req) != nil {
+			profiles := slices.Collect(maps.Values(cached))
+			sortProfiles(profiles)
+			return profiles, nil
+		}
+	}
+	return nil, nil
+}
+
+// recommendWithToolCallResolutionForRequest runs ModelRegistry.Recommend for the
 // given required caps, lazily resolving tool_call when possible. Recommend
 // filters by caps BEFORE the router sees candidates, which would silently
 // drop probe-resolvable models — so when resolution is wired and tool_call
@@ -934,6 +980,9 @@ func capabilityResolutionTerminalError(diags []error) error {
 // Transient-error models re-probe on every route with no backoff —
 // deliberate; add a backoff seam here if it bites.
 func (r *Router) recommendWithToolCallResolutionForRequest(ctx context.Context, opts RecommendOpts, req RoutingRequest) ([]*ModelProfile, []error, error) {
+	if profiles, err := r.strictReviewCandidates(ctx, req, opts.RestrictToProvider, ""); profiles != nil || err != nil {
+		return profiles, nil, err
+	}
 	reqCaps := req.RequiredCaps
 	if !r.registry.canResolveToolCall() || !reqCaps.Has(CapToolCall) {
 		opts.RequiredCaps = reqCaps
