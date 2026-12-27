@@ -115,7 +115,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst 
 
 	if dst != nil {
 		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-			return fmt.Errorf("ollama: decode response: %w", err)
+			return fmt.Errorf("%w: %w", ErrDecodeResponse, err)
 		}
 	}
 	return nil

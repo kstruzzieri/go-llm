@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 )
 
 func TestSafeCauseWithholdsUntypedText(t *testing.T) {
@@ -41,6 +43,13 @@ func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 		{"exhaustion two causes", provider.NewChainExhaustedError([]error{http500, errors.New(marker)}), ""},
 		{"timeout", context.DeadlineExceeded, "timed out"},
 		{"local URI typo", uriTypo, ""},
+		{"openaicompat stream missing usage", fmt.Errorf("%s: %w", marker, openaicompat.ErrStreamMissingUsage), "the server's reply stream ended before its usage report"},
+		{"openaicompat stream incomplete", fmt.Errorf("%s: %w", marker, openaicompat.ErrStreamIncomplete), "the server's reply stream ended early"},
+		{"openaicompat no choices", fmt.Errorf("%s: %w", marker, openaicompat.ErrNoChoices), "the server's reply carried no choices"},
+		{"openaicompat decode", fmt.Errorf("%w: %s", openaicompat.ErrDecodeResponse, marker), "the server sent a malformed response"},
+		{"openaicompat decode timeout keeps timed out", fmt.Errorf("%w: %w", openaicompat.ErrDecodeResponse, context.DeadlineExceeded), "timed out"},
+		{"ollama chunk decode", fmt.Errorf("%w: %s", ollama.ErrStreamChunkDecode, marker), "the server sent a malformed stream chunk"},
+		{"ollama no embeddings", fmt.Errorf("%s: %w", marker, ollama.ErrNoEmbeddings), "the server's reply carried no embeddings"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,6 +59,55 @@ func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("safeCause = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSafeCauseAndDataPathCauseScreenCredentials(t *testing.T) {
+	secret := secretTestValue()
+	longDir := "/" + strings.Repeat("d", 120)
+	tests := []struct {
+		name         string
+		path         string
+		wantSafe     string
+		wantDataPath string
+	}{
+		{
+			name:         "short credential folder",
+			path:         "/home/" + secret + "/golem/metadata.json",
+			wantSafe:     "open /home/[REDACTED_SECRET]/golem/metadata.json: permission denied",
+			wantDataPath: "open /home/[REDACTED_SECRET]/golem/metadata.json: permission denied",
+		},
+		{
+			name:         "tab-glued credential folder",
+			path:         "/home/a\t" + secret + "/golem/metadata.json",
+			wantSafe:     `open /home/a\t[REDACTED_SECRET]/golem/metadata.json: permission denied`,
+			wantDataPath: `open /home/a\t[REDACTED_SECRET]/golem/metadata.json: permission denied`,
+		},
+		{
+			name:         "long credential folder",
+			path:         "/" + secret + longDir + "/metadata.json",
+			wantSafe:     "open /[REDACTED_SECRET]" + longDir + "/metadata.json: permission denied",
+			wantDataPath: "open …/metadata.json: permission denied",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &fs.PathError{Op: "open", Path: tc.path, Err: syscall.EACCES}
+			gotSafe := safeCause(err)
+			if strings.Contains(gotSafe, secret[3:]) {
+				t.Errorf("safeCause leaked secret: %q", gotSafe)
+			}
+			if gotSafe != tc.wantSafe {
+				t.Errorf("safeCause = %q, want %q", gotSafe, tc.wantSafe)
+			}
+			gotData := dataPathCause(err)
+			if strings.Contains(gotData, secret[3:]) {
+				t.Errorf("dataPathCause leaked secret: %q", gotData)
+			}
+			if gotData != tc.wantDataPath {
+				t.Errorf("dataPathCause = %q, want %q", gotData, tc.wantDataPath)
 			}
 		})
 	}

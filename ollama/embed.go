@@ -30,7 +30,7 @@ func (c *Client) EmbedWithPromptCount(ctx context.Context, model string, text st
 		return nil, 0, fmt.Errorf("ollama: embed: %w", err)
 	}
 	if len(resp.Embeddings) == 0 {
-		return nil, 0, fmt.Errorf("ollama: embed: server returned no embeddings for model %q", model)
+		return nil, 0, fmt.Errorf("ollama: embed: %w", wrapProtocolf(ErrNoEmbeddings, "server returned no embeddings for model %q", model))
 	}
 	return resp.Embeddings[0], resp.PromptEvalCount, nil
 }

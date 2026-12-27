@@ -236,7 +236,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	if built.activeErr != nil && !errors.Is(built.activeErr, errNoActiveGeneration) && ctx.Err() == nil {
 		detail := "prior index unavailable"
-		if cause := safeCause(built.activeErr); cause != "" && !built.index.policyAffected {
+		if cause := dataPathCause(built.activeErr); cause != "" && !built.index.policyAffected {
 			detail += " (" + cause + ")"
 		}
 		job.notice("warning: retrieve auto-index rebuilding private store: " + detail)
