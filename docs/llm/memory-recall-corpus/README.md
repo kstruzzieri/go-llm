@@ -47,6 +47,12 @@ go run ./cmd/llm-bench \
 directory and verifies byte-for-byte agreement with `traces/*.json` and
 `corpus-manifest.jsonl`.
 
+Use a fresh output directory or keep the previous manifest alongside the
+traces. Regeneration replaces and prunes only traces listed in that manifest
+with source `memory-recall`. It refuses filename collisions with other files.
+Case IDs must start with a letter or digit and contain only ASCII letters,
+digits, hyphens and underscores.
+
 ## Running a Local Baseline
 
 1. Verify prerequisites (corpus invariants + local model availability):
@@ -79,3 +85,12 @@ directory and verifies byte-for-byte agreement with `traces/*.json` and
      -artifacts docs/llm/calibration/memory-recall-baseline-artifacts.jsonl \
      -baseline openai-compat/gemma4:31b
    ```
+
+Rates and byte means use traces captured for every model in the lineup.
+The isolation check counts leaks in every valid capture, even when another
+model timed out on the same trace. A report with no complete pairs still
+shows the isolation result.
+
+Evidence use is a deterministic phrase match. The grader checks each mention
+for local negation and warnings. Rejecting a failed approach alone earns no
+evidence-use credit and does not count as repeating it.

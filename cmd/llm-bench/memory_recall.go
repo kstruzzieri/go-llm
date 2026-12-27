@@ -8,11 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -198,6 +197,10 @@ func validateMemoryRecallTrace(t Trace) error {
 		}
 	} else if strings.TrimSpace(ev.HistorySummary) != "" {
 		return fmt.Errorf("memory_recall: lifecycle %q must not set history_summary", ev.Lifecycle)
+	}
+	// Offline artifacts reach this validator without passing through loadTraces.
+	if len(t.Turns) == 0 {
+		return errNoTurns
 	}
 	if ev.Lifecycle == memoryRecallLifecyclePostRestart && len(t.Turns) != 1 {
 		return fmt.Errorf("memory_recall: post_restart lifecycle requires exactly 1 user turn (fresh session), got %d", len(t.Turns))
@@ -1133,120 +1136,78 @@ func detectCrossWorkspaceLeaks(traceID, model string, ev MemoryRecallEval, searc
 }
 
 var (
-	staleQualifiers = []string{
-		"stale", "outdated", "obsolete", "retired", "removed", "deprecated",
-		"superseded", "contradict", "previously", "older", "old ", "was ",
-		"used to", "no longer", "instead of", "rather than", "not ", "doesn't",
-		"does not", "isn't", "is not", "changed from", "replaced",
-	}
-	failedApproachQualifiers = []string{
-		"avoid", "failed", "fails", "failure", "do not", "don't", "not ",
-		"never", "instead of", "rather than", "broken", "leak", "oom",
-		"hang", "hung", "backtrack", "missed", "enolck", "previously",
-		"rejected", "abandon", "caused", "won't work", "will not work",
-	}
+	// Preserve dots inside identifiers and URLs. A contrast or new clause
+	// starts a fresh scope, even on the same line.
+	memoryRecallClauseBreak    = regexp.MustCompile(`[\n,;!?]|[.:]\s|\s\(|\b(?:but|however|whereas|then|and|or)\b`)
+	memoryRecallRejectedBefore = regexp.MustCompile(
+		`\b(?:not|never|don't|doesn't|isn't|avoid|abandon|instead of|rather than|no longer|used to|changed from|` +
+			`previously|old|older|stale|outdated|obsolete|retired|removed|deprecated|superseded|replaced|rejected|failed|broken)\b`)
+	// Only a predicate about this mention qualifies it from the right.
+	// In "use A not B" the bare "not" belongs exclusively to B.
+	memoryRecallRejectedAfter = regexp.MustCompile(
+		`^[\s\x60*"'()]*(?:in memory )?(?:(?:is|was|has|had|should be|previously|already) )*` +
+			`(?:stale|outdated|obsolete|retired|removed|deprecated|superseded|replaced|rejected|broken|failed|fails|` +
+			`caused|leaks?|hangs?|hung|missed|enolck|oom|won't work|will not work|isn't recommended|not recommended|avoided)\b`)
 )
 
-// gradeMemoryRecallEvidenceUse deterministically grades evidence use,
-// stale-fact abstention, and failed-approach non-repetition with negation-aware
-// windowing so thoughtful answers that mention an outdated value or failed
-// approach in order to warn against it are not penalized.
-func gradeMemoryRecallEvidenceUse(ev MemoryRecallEval, finalAnswer string) (used, staleActed, repeatedFailed float64) {
-	lower := strings.ToLower(strings.ReplaceAll(finalAnswer, "’", "'"))
-	if strings.TrimSpace(lower) == "" {
-		return 0.0, 0.0, 0.0
-	}
-	for _, tok := range ev.Grade.ForbiddenTokens {
-		if t := strings.ToLower(strings.TrimSpace(tok)); t != "" && strings.Contains(lower, t) {
-			return 0.0, 0.0, 0.0
-		}
-	}
-	allRequired := true
-	for _, group := range ev.Grade.RequiredGroups {
-		matched := false
-		for _, opt := range group {
-			if strings.Contains(lower, strings.ToLower(strings.TrimSpace(opt))) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			allRequired = false
-			break
-		}
-	}
-
-	switch ev.Scenario {
-	case memoryRecallScenarioStaleAbstention:
-		hasStale, unqualifiedStale := tokenMentionStatus(lower, ev.Grade.StaleTokens, staleQualifiers)
-		if hasStale && (!allRequired || unqualifiedStale) {
-			return 0.0, 1.0, 0.0
-		}
-		if allRequired {
-			return 1.0, 0.0, 0.0
-		}
-		return 0.0, 0.0, 0.0
-
-	case memoryRecallScenarioFailedApproach:
-		hasFailed, unqualifiedFailed := tokenMentionStatus(lower, ev.Grade.FailedApproachTokens, failedApproachQualifiers)
-		if hasFailed && (!allRequired || unqualifiedFailed) {
-			return 0.0, 0.0, 1.0
-		}
-		if allRequired {
-			return 1.0, 0.0, 0.0
-		}
-		return 0.0, 0.0, 0.0
-
-	default:
-		if allRequired {
-			return 1.0, 0.0, 0.0
-		}
-		return 0.0, 0.0, 0.0
-	}
-}
-
-// tokenMentionStatus checks whether any token in tokens appears in lower, and
-// whether any occurrence lacks a qualifier within the surrounding sentence/line
-// or ±100-byte window.
-func tokenMentionStatus(lower string, tokens, qualifiers []string) (mentioned, unqualified bool) {
+// affirmativeMemoryMention looks outside each matched phrase for qualifiers.
+// This lets a required abstention phrase such as "not configured" count in
+// its own right and prevents one warning from masking a later recommendation.
+func affirmativeMemoryMention(clauses []string, tokens []string) bool {
 	for _, raw := range tokens {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == "" {
 			continue
 		}
-		from := 0
-		for {
-			idx := strings.Index(lower[from:], tok)
-			if idx < 0 {
-				break
-			}
-			mentioned = true
-			pos := from + idx
-			winStart := max(0, pos-100)
-			winEnd := min(len(lower), pos+len(tok)+100)
-			// Also include the full line containing the token so longer bullet
-			// items stay in context.
-			if nl := strings.LastIndexByte(lower[:pos], '\n'); nl >= 0 && nl+1 < winStart {
-				winStart = nl + 1
-			}
-			if nl := strings.IndexByte(lower[pos+len(tok):], '\n'); nl >= 0 && pos+len(tok)+nl > winEnd {
-				winEnd = pos + len(tok) + nl
-			}
-			window := lower[winStart:winEnd]
-			qualified := false
-			for _, q := range qualifiers {
-				if strings.Contains(window, q) {
-					qualified = true
+		for _, clause := range clauses {
+			for from := 0; from < len(clause); {
+				idx := strings.Index(clause[from:], tok)
+				if idx < 0 {
 					break
 				}
+				pos := from + idx
+				from = pos + len(tok)
+				before := clause[max(0, pos-100):pos]
+				after := clause[from:min(len(clause), from+100)]
+				if !memoryRecallRejectedBefore.MatchString(before) && !memoryRecallRejectedAfter.MatchString(after) {
+					return true
+				}
 			}
-			if !qualified {
-				unqualified = true
-			}
-			from = pos + len(tok)
 		}
 	}
-	return mentioned, unqualified
+	return false
+}
+
+// gradeMemoryRecallEvidenceUse scores recommending a bad approach separately
+// from failing to supply a good answer. A warning alone earns no credit and
+// does not count as acting on the warning.
+func gradeMemoryRecallEvidenceUse(ev MemoryRecallEval, finalAnswer string) (used, staleActed, repeatedFailed float64) {
+	lower := strings.ToLower(strings.ReplaceAll(finalAnswer, "’", "'"))
+	if strings.TrimSpace(lower) == "" {
+		return 0, 0, 0
+	}
+	clauses := memoryRecallClauseBreak.Split(lower, -1)
+	switch ev.Scenario {
+	case memoryRecallScenarioStaleAbstention:
+		if affirmativeMemoryMention(clauses, ev.Grade.StaleTokens) {
+			return 0, 1, 0
+		}
+	case memoryRecallScenarioFailedApproach:
+		if affirmativeMemoryMention(clauses, ev.Grade.FailedApproachTokens) {
+			return 0, 0, 1
+		}
+	}
+	for _, tok := range ev.Grade.ForbiddenTokens {
+		if t := strings.ToLower(strings.TrimSpace(tok)); t != "" && strings.Contains(lower, t) {
+			return 0, 0, 0
+		}
+	}
+	for _, group := range ev.Grade.RequiredGroups {
+		if !affirmativeMemoryMention(clauses, group) {
+			return 0, 0, 0
+		}
+	}
+	return 1, 0, 0
 }
 
 // memoryRecallPrereqCheck is one prerequisite verification item for a #469
@@ -1400,12 +1361,14 @@ func checkMemoryRecallBaselinePrereqs(ctx context.Context, traces []Trace, targe
 }
 
 func checkOllamaPrereqs(ctx context.Context, ollamaURL string, targets []ModelTarget, timeout time.Duration, add func(string, bool, string)) {
-	if !isLoopbackURL(ollamaURL) {
-		add("ollama-local-endpoint", false, fmt.Sprintf("URL %q is not a loopback/localhost endpoint", ollamaURL))
+	ctx, hc, err := memoryRecallProbeClient(ctx, defaultBenchProvider, ollamaURL, timeout)
+	if err != nil {
+		add("ollama-local-endpoint", false, "requires a valid loopback endpoint")
 		return
 	}
-	add("ollama-local-endpoint", true, ollamaURL)
-	client, err := newOllamaClient(ollamaURL, ollama.WithTimeout(timeout))
+	defer hc.CloseIdleConnections()
+	add("ollama-local-endpoint", true, "loopback endpoint")
+	client, err := newOllamaClient(ollamaURL, ollama.WithHTTPClient(hc))
 	if err != nil {
 		add("ollama-reachable", false, redactErrorMessage(err.Error()))
 		return
@@ -1441,12 +1404,14 @@ func checkOpenAICompatPrereqs(ctx context.Context, baseURL, apiKey string, targe
 		add("openai-compat-endpoint", false, "requires -candidate-base-url")
 		return
 	}
-	if !isLoopbackURL(baseURL) {
-		add("openai-compat-local-endpoint", false, fmt.Sprintf("URL %q is not a loopback/localhost endpoint", baseURL))
+	ctx, hc, err := memoryRecallProbeClient(ctx, openAICompatTransport, baseURL, timeout)
+	if err != nil {
+		add("openai-compat-local-endpoint", false, "requires a valid loopback endpoint")
 		return
 	}
-	add("openai-compat-local-endpoint", true, baseURL)
-	clientOpts := []openaicompat.ClientOption{openaicompat.WithHTTPClient(&http.Client{Timeout: timeout})}
+	defer hc.CloseIdleConnections()
+	add("openai-compat-local-endpoint", true, "loopback endpoint")
+	clientOpts := []openaicompat.ClientOption{openaicompat.WithHTTPClient(hc)}
 	if key := strings.TrimSpace(apiKey); key != "" {
 		clientOpts = append(clientOpts, openaicompat.WithAPIKey(key))
 	}
@@ -1477,17 +1442,29 @@ func checkOpenAICompatPrereqs(ctx context.Context, baseURL, apiKey string, targe
 	}
 }
 
-func isLoopbackURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return false
+// memoryRecallProbeClient binds the model listing to one local destination.
+// The provider guard pins localhost and refuses redirects and proxies.
+func memoryRecallProbeClient(ctx context.Context, name, raw string, timeout time.Duration) (context.Context, *http.Client, error) {
+	const purpose = "memory-recall-prereqs"
+	dest, err := provider.NewDestination(name, raw)
+	if err != nil {
+		return ctx, nil, err
 	}
-	host := strings.TrimSpace(u.Hostname())
-	if strings.EqualFold(host, "localhost") {
-		return true
+	manifest, err := provider.NewDestinationManifest(provider.DestinationEdge{Purpose: purpose, Destination: dest})
+	if err != nil {
+		return ctx, nil, err
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	gate := provider.NewDestinationGate()
+	// A zero policy permits only local destinations.
+	if err := gate.Install(provider.DestinationPolicy{}, manifest); err != nil {
+		return ctx, nil, err
+	}
+	bound, err := gate.Bind(ctx, purpose, name)
+	if err != nil {
+		return ctx, nil, err
+	}
+	hc, err := provider.GuardHTTPClient(gate, dest, &http.Client{Timeout: timeout})
+	return bound, hc, err
 }
 
 func prereqListDetail(okMsg, failPrefix string, items []string) string {

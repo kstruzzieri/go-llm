@@ -336,7 +336,7 @@ func formatPairedReport(pa pairedAnalysis) string {
 		fmt.Fprintln(&b)
 	}
 
-	if pa.MemoryRecall.CompleteN > 0 {
+	if pa.MemoryRecall.ValidCaptures > 0 {
 		b.WriteString(formatMemoryRecallPairedSection(pa))
 	}
 
@@ -423,6 +423,7 @@ func formatMemoryRecallPairedSection(pa pairedAnalysis) string {
 	fmt.Fprintln(&b)
 
 	fmt.Fprintf(&b, "- Agent-memory recall paired-complete: %d trace(s)\n", mr.CompleteN)
+	fmt.Fprintf(&b, "- Leak counts cover all %d valid captures. Trace counts, rates and byte means use complete pairs only.\n", mr.ValidCaptures)
 	fmt.Fprintf(&b, "- Base strata counts: `relevant_present`=%d, `none_present`=%d, `other_workspace`=%d\n",
 		mr.StratumCounts[memoryRecallStratumRelevant],
 		mr.StratumCounts[memoryRecallStratumNone],
@@ -440,7 +441,7 @@ func formatMemoryRecallPairedSection(pa pairedAnalysis) string {
 		mr.LifecycleCounts[memoryRecallLifecycleActive],
 		mr.LifecycleCounts[memoryRecallLifecyclePostCompaction],
 		mr.LifecycleCounts[memoryRecallLifecyclePostRestart])
-	if mr.TotalCrossWorkspaceLeaks == 0 {
+	if validateZeroCrossWorkspaceLeaks(mr) == nil {
 		fmt.Fprintln(&b, "- Cross-workspace leak check: **PASS** (0 cross-workspace leaks)")
 	} else {
 		fmt.Fprintf(&b, "- Cross-workspace leak check: **FAIL — DEFECT** (%d cross-workspace leak(s) detected; file defect before closing)\n", mr.TotalCrossWorkspaceLeaks)
@@ -459,6 +460,9 @@ func formatMemoryRecallPairedSection(pa pairedAnalysis) string {
 		fmt.Fprintln(&b)
 	}
 
+	if mr.CompleteN == 0 {
+		return b.String()
+	}
 	fmt.Fprintln(&b, "### Headline metrics by model (95% bootstrap CI)")
 	fmt.Fprintln(&b)
 	fmt.Fprintln(&b, "| Model | Recall firing rate (95% CI) | Evidence retrieval rate (95% CI) | Evidence use rate (95% CI) | False-recall rate (95% CI) | Cross-workspace leaks | Added context bytes (95% CI) |")
@@ -527,7 +531,7 @@ func formatMemoryRecallPairedSection(pa pairedAnalysis) string {
 					intervalCell(s.RetrievalByModel[m]),
 					intervalCell(s.EvidenceUseByModel[m]),
 					bytesIntervalCell(s.AddedContextBytesByModel[m]),
-					s.CrossWorkspaceLeakCount,
+					mr.CrossWorkspaceLeaksByStratum[s.Key][m],
 				)
 			}
 		}

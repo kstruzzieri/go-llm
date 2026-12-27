@@ -772,7 +772,6 @@ type memoryRecallStratumSummary struct {
 	EvidenceUseByModel       map[string]metricInterval
 	EvidenceUseBaseline      []baselineDelta
 	AddedContextBytesByModel map[string]metricInterval
-	CrossWorkspaceLeakCount  int
 }
 
 // memoryRecallPairing is the label-free paired agent-memory recall evidence
@@ -799,9 +798,12 @@ type memoryRecallPairing struct {
 	AddedContextBytesByModel  map[string]metricInterval
 	AddedContextBytesBaseline []baselineDelta
 
-	CrossWorkspaceLeakByModel map[string]int
-	TotalCrossWorkspaceLeaks  int
-	Leaks                     []crossWorkspaceLeak
+	// Isolation covers every valid capture, including incomplete pairs.
+	ValidCaptures                int
+	CrossWorkspaceLeakByModel    map[string]int
+	CrossWorkspaceLeaksByStratum map[string]map[string]int // stratum → model → count
+	TotalCrossWorkspaceLeaks     int
+	Leaks                        []crossWorkspaceLeak
 
 	ByBaseStratum []memoryRecallStratumSummary
 	ByQueryForm   []memoryRecallStratumSummary
@@ -827,7 +829,6 @@ func validateZeroCrossWorkspaceLeaks(mr memoryRecallPairing) error {
 // cellKey/modelKey/mean/bootstrapDeltaCI.
 func computeMemoryRecallPairing(arts []Artifact, lineup []string, baseline string, seed int64, bootstrapN int) memoryRecallPairing {
 	byCell := make(map[cellKey]memoryRecallCell, len(arts))
-	traceDisplay := make(map[string]string)
 	traceEval := make(map[string]MemoryRecallEval)
 
 	for _, a := range arts {
@@ -835,55 +836,74 @@ func computeMemoryRecallPairing(arts []Artifact, lineup []string, baseline strin
 			continue
 		}
 		cell := evaluateMemoryRecallArtifact(a)
-		byCell[newCellKey(a.TraceID, a.CandidateModel)] = cell
-		tk := normalizeModelSelector(a.TraceID)
-		if _, ok := traceDisplay[tk]; !ok {
-			traceDisplay[tk] = a.TraceID
+		if !cell.Valid {
+			continue
 		}
-		if cell.Valid {
-			if _, ok := traceEval[tk]; !ok {
-				traceEval[tk] = *a.Trace.MemoryRecall
-			}
+		key := newCellKey(a.TraceID, a.CandidateModel)
+		byCell[key] = cell
+		if _, ok := traceEval[key.trace]; !ok {
+			traceEval[key.trace] = *a.Trace.MemoryRecall
 		}
 	}
 
-	traceKeys := make([]string, 0, len(traceDisplay))
-	for tk := range traceDisplay {
+	traceKeys := make([]string, 0, len(traceEval))
+	for tk := range traceEval {
 		traceKeys = append(traceKeys, tk)
 	}
 	sort.Strings(traceKeys)
 
+	mr := memoryRecallPairing{
+		StratumCounts:                make(map[string]int),
+		QueryFormCounts:              make(map[string]int),
+		ScenarioCounts:               make(map[string]int),
+		LifecycleCounts:              make(map[string]int),
+		RecallRateByModel:            make(map[string]metricInterval, len(lineup)),
+		FalseRecallRateByModel:       make(map[string]metricInterval, len(lineup)),
+		RetrievalRateByModel:         make(map[string]metricInterval, len(lineup)),
+		EvidenceUseRateByModel:       make(map[string]metricInterval, len(lineup)),
+		UseGivenRetrievalByModel:     make(map[string]metricInterval, len(lineup)),
+		StaleFactErrorByModel:        make(map[string]metricInterval, len(lineup)),
+		RepeatedFailedByModel:        make(map[string]metricInterval, len(lineup)),
+		AddedContextBytesByModel:     make(map[string]metricInterval, len(lineup)),
+		CrossWorkspaceLeakByModel:    make(map[string]int, len(lineup)),
+		CrossWorkspaceLeaksByStratum: make(map[string]map[string]int),
+	}
 	var completeKeys []string
 	for _, tk := range traceKeys {
 		complete := true
 		for _, model := range lineup {
 			cell, ok := byCell[cellKey{trace: tk, model: modelKey(model)}]
-			if !ok || !cell.Valid {
+			if !ok {
 				complete = false
-				break
+				continue // Later models can still have observed leaks.
+			}
+			mr.ValidCaptures++
+			for _, lk := range cell.Leaks {
+				lk.Model = model
+				mr.Leaks = append(mr.Leaks, lk)
+				mr.CrossWorkspaceLeakByModel[model]++
+				stratum := traceEval[tk].Stratum
+				if mr.CrossWorkspaceLeaksByStratum[stratum] == nil {
+					mr.CrossWorkspaceLeaksByStratum[stratum] = make(map[string]int)
+				}
+				mr.CrossWorkspaceLeaksByStratum[stratum][model]++
 			}
 		}
 		if complete {
 			completeKeys = append(completeKeys, tk)
 		}
 	}
-
-	mr := memoryRecallPairing{
-		CompleteN:                 len(completeKeys),
-		StratumCounts:             make(map[string]int),
-		QueryFormCounts:           make(map[string]int),
-		ScenarioCounts:            make(map[string]int),
-		LifecycleCounts:           make(map[string]int),
-		RecallRateByModel:         make(map[string]metricInterval, len(lineup)),
-		FalseRecallRateByModel:    make(map[string]metricInterval, len(lineup)),
-		RetrievalRateByModel:      make(map[string]metricInterval, len(lineup)),
-		EvidenceUseRateByModel:    make(map[string]metricInterval, len(lineup)),
-		UseGivenRetrievalByModel:  make(map[string]metricInterval, len(lineup)),
-		StaleFactErrorByModel:     make(map[string]metricInterval, len(lineup)),
-		RepeatedFailedByModel:     make(map[string]metricInterval, len(lineup)),
-		AddedContextBytesByModel:  make(map[string]metricInterval, len(lineup)),
-		CrossWorkspaceLeakByModel: make(map[string]int, len(lineup)),
-	}
+	mr.CompleteN = len(completeKeys)
+	mr.TotalCrossWorkspaceLeaks = len(mr.Leaks)
+	sort.Slice(mr.Leaks, func(i, j int) bool {
+		if mr.Leaks[i].TraceID != mr.Leaks[j].TraceID {
+			return mr.Leaks[i].TraceID < mr.Leaks[j].TraceID
+		}
+		if mr.Leaks[i].Model != mr.Leaks[j].Model {
+			return mr.Leaks[i].Model < mr.Leaks[j].Model
+		}
+		return mr.Leaks[i].RecordID < mr.Leaks[j].RecordID
+	})
 	if len(completeKeys) == 0 {
 		return mr
 	}
@@ -923,24 +943,8 @@ func computeMemoryRecallPairing(arts []Artifact, lineup []string, baseline strin
 			} else {
 				falseRecallVec[model] = append(falseRecallVec[model], cell.Fired)
 			}
-			for _, lk := range cell.Leaks {
-				lk.Model = model
-				mr.Leaks = append(mr.Leaks, lk)
-				mr.CrossWorkspaceLeakByModel[model]++
-				mr.TotalCrossWorkspaceLeaks++
-			}
 		}
 	}
-
-	sort.Slice(mr.Leaks, func(i, j int) bool {
-		if mr.Leaks[i].TraceID != mr.Leaks[j].TraceID {
-			return mr.Leaks[i].TraceID < mr.Leaks[j].TraceID
-		}
-		if mr.Leaks[i].Model != mr.Leaks[j].Model {
-			return mr.Leaks[i].Model < mr.Leaks[j].Model
-		}
-		return mr.Leaks[i].RecordID < mr.Leaks[j].RecordID
-	})
 
 	for _, model := range lineup {
 		mr.RecallRateByModel[model] = computeMetricInterval(recallVec[model], seed, bootstrapN)
@@ -999,7 +1003,6 @@ func computeMemoryRecallPairing(arts []Artifact, lineup []string, baseline strin
 				for _, model := range lineup {
 					cell := byCell[cellKey{trace: tk, model: modelKey(model)}]
 					sBytes[model] = append(sBytes[model], cell.AddedContextBytes)
-					sum.CrossWorkspaceLeakCount += len(cell.Leaks)
 					if ev.Stratum == memoryRecallStratumRelevant {
 						sRecall[model] = append(sRecall[model], cell.Fired)
 						sRet[model] = append(sRet[model], cell.Retrieved)

@@ -172,6 +172,86 @@ func TestMemoryRecallCorpusContractAndRegen(t *testing.T) {
 	}
 }
 
+func TestMemoryRecallCorpusPublication(t *testing.T) {
+	t.Parallel()
+	cases, err := loadMemoryRecallCases(filepath.Join(corpusRepoRoot(t), "docs", "llm", "memory-recall-corpus", "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCases := func(t *testing.T, path string, inputs ...memoryRecallCaseAuthor) {
+		t.Helper()
+		if err := writeJSONL(path, []any{memoryRecallCasesFile{Schema: cases.Schema, Cases: inputs}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second := cases.Cases[0], cases.Cases[1]
+	t.Run("prune_only_owned_traces", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "cases.json")
+		writeCases(t, src, first, second)
+		if err := buildMemoryRecallCorpus(t.Context(), src, dir); err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(dir, "traces", "mrec-unrelated.json")
+		writeCases(t, other, first)
+		before, err := os.ReadFile(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := buildMemoryRecallCorpus(t.Context(), other, dir); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(other); err != nil || string(got) != string(before) {
+			t.Fatalf("unrelated JSON input changed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "traces", second.ID+".json")); !os.IsNotExist(err) {
+			t.Fatalf("stale generated trace remains: %v", err)
+		}
+	})
+	t.Run("input_alias", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "cases.json")
+		writeCases(t, src, first)
+		if err := buildMemoryRecallCorpus(t.Context(), src, dir); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(dir, "traces", first.ID+".json")
+		writeCases(t, alias, first)
+		if err := buildMemoryRecallCorpus(t.Context(), alias, dir); err == nil {
+			t.Fatal("accepted trace output aliasing the cases input")
+		}
+		if _, err := loadMemoryRecallCases(alias); err != nil {
+			t.Fatalf("cases input was overwritten: %v", err)
+		}
+	})
+	t.Run("invalid_filename", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "cases.json")
+		bad := first
+		bad.ID = "nested/trace"
+		writeCases(t, src, bad)
+		if err := buildMemoryRecallCorpus(t.Context(), src, dir); err == nil || !strings.Contains(err.Error(), "id must match") {
+			t.Fatalf("invalid case id should fail validation, got %v", err)
+		}
+	})
+	t.Run("unowned_collision", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "cases.json")
+		writeCases(t, src, first)
+		if err := os.Mkdir(filepath.Join(dir, "traces"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(dir, "traces", first.ID+".json")
+		writeCases(t, other, second)
+		if err := buildMemoryRecallCorpus(t.Context(), src, dir); err == nil {
+			t.Fatal("accepted replacement without a previous manifest")
+		}
+		if c, err := loadMemoryRecallCases(other); err != nil || c.Cases[0].ID != second.ID {
+			t.Fatalf("unrelated file changed: %v", err)
+		}
+	})
+}
+
 // TestMemoryRecallFalsifiability_RemovingSearchToolDrivesRecallToZero is the
 // committed #469 falsifiability gate: running the exact same tool-aware
 // candidate over the real 24-trace committed corpus produces high recall/use
@@ -365,7 +445,7 @@ func TestMemoryRecallFalsifiability_RemovingSearchToolDrivesRecallToZero(t *test
 	if got := mrWithout.RetrievalRateByModel[modelB]; got.Mean != 0 || got.CILow != 0 || got.CIHigh != 0 {
 		t.Fatalf("without-memory RetrievalRate = %+v, want 0 [0, 0]", got)
 	}
-	if got := mrWithout.AddedContextBytesByModel[modelB]; got.Mean != 0 {
+	if got := mrWithout.AddedContextBytesByModel[modelB]; got.Mean != 0 || got.CILow != 0 || got.CIHigh != 0 {
 		t.Fatalf("without-memory AddedContextBytes = %+v, want 0", got)
 	}
 
@@ -395,22 +475,40 @@ func TestMemoryRecallFalsifiability_RemovingSearchToolDrivesRecallToZero(t *test
 		}))
 		defer advSrv.Close()
 
+		// Use a trace with a retrievable target for the attempted query. A
+		// control trace would always score zero, even with the tool mounted.
+		var tr Trace
+		for _, candidate := range withoutSearch {
+			if candidate.ID == "mrec-rel-std-exact-active-01" {
+				tr = candidate
+				break
+			}
+		}
+		if tr.MemoryRecall == nil || len(tr.MemoryRecall.TargetRecordIDs) == 0 {
+			t.Fatal("missing leaseSkewGrace fixture")
+		}
 		runner := &Runner{OpenAICompatBaseURL: advSrv.URL, Timeout: 15 * time.Second, Scorer: &CaptureScorer{}}
 		res, err := runner.RunAll(context.Background(),
 			[]ModelTarget{{Display: "openai-compat/adv", Provider: openAICompatTransport, Model: "adv"}},
-			[]Trace{withoutSearch[0]})
+			[]Trace{tr})
 		if err != nil {
 			t.Fatalf("RunAll: %v", err)
 		}
+		if res[0].Err != nil {
+			t.Fatal(res[0].Err)
+		}
+		if tx := res[0].Transcript; len(tx) != 3 || tx[1].Role != "tool" || !strings.Contains(tx[1].Content, "unknown tool: agent_memory_search") {
+			t.Fatal("unmounted search was not rejected by the dispatcher")
+		}
 		art := Artifact{
-			TraceID:           withoutSearch[0].ID,
+			TraceID:           tr.ID,
 			CandidateModel:    "openai-compat/adv",
-			Trace:             withoutSearch[0],
+			Trace:             tr,
 			ActualFinalAnswer: lastAssistantContent(res[0].Transcript),
 			ActualTranscript:  res[0].Transcript,
 		}
 		cell := evaluateMemoryRecallArtifact(art)
-		if cell.Retrieved != 0 {
+		if !cell.Valid || cell.Fired != 1 || cell.Retrieved != 0 {
 			t.Fatalf("unmounted tool retrieved target record: %+v", res[0].Transcript)
 		}
 		if len(cell.Leaks) != 0 {
@@ -526,11 +624,54 @@ func TestMemoryRecallZeroCrossWorkspaceLeakAndSessionLifecycle(t *testing.T) {
 				t.Errorf("leaked report missing %q:\n%s", want, out)
 			}
 		}
+
+		// A capture missing its counterpart still contributes isolation evidence.
+		// Use a distinct trace so the two models can have no pairs in common.
+		other := cleanArt
+		other.TraceID += "-other"
+		other.Trace.ID = other.TraceID
+		other.ArtifactHash = artifactHash(other)
+		otherPeer := other
+		otherPeer.CandidateModel = leakedArt.CandidateModel
+		otherPeer.ArtifactHash = artifactHash(otherPeer)
+		for _, tc := range []struct {
+			name  string
+			arts  []Artifact
+			pairs int
+		}{
+			{"no_pairs", []Artifact{leakedArt, other}, 0},
+			{"missing_first_model", []Artifact{leakedArt, other, otherPeer}, 1},
+			{"complete_pair", []Artifact{leakedArt, cleanArt}, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pa, err := computePairedAnalysis(nil, nil, tc.arts, "", pairedBootstrapSeed, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mr := pa.MemoryRecall
+				if mr.CompleteN != tc.pairs || mr.FalseRecallRateByModel[leakedArt.CandidateModel].N != tc.pairs {
+					t.Errorf("paired denominator changed: complete=%d, false recall=%v", mr.CompleteN, mr.FalseRecallRateByModel)
+				}
+				if validateZeroCrossWorkspaceLeaks(mr) == nil || mr.TotalCrossWorkspaceLeaks != 1 ||
+					mr.CrossWorkspaceLeakByModel[leakedArt.CandidateModel] != 1 || mr.CrossWorkspaceLeakByModel[cleanArt.CandidateModel] != 0 {
+					t.Errorf("want exactly one defect attributed to the leaking model, got %+v", mr.Leaks)
+				}
+				report := formatPairedReport(pa)
+				if !strings.Contains(report, "FAIL — DEFECT") || !strings.Contains(report, "| "+tr.ID+" | "+leakedArt.CandidateModel+" | rec-foreign-header | ws-beta |") {
+					t.Error("report omitted cross-workspace defect or its attribution")
+				}
+				for _, line := range strings.Split(report, "\n") {
+					if strings.HasPrefix(line, "| other_workspace |") && strings.Contains(line, "| "+cleanArt.CandidateModel+" |") && !strings.HasSuffix(line, "| 0 |") {
+						t.Errorf("clean model assigned another model's leak: %s", line)
+					}
+				}
+			})
+		}
 	})
 }
 
 // TestMemoryRecallMetricsAndBootstrapCIs tests the LongMemEval retrieval/use
-// split, stale-fact abstention negation windowing, failed-approach avoidance,
+// split, stale-fact abstention, clause-level negation, failed-approach avoidance,
 // search-limit & byte-budget boundaries, bootstrap 95% CIs on every cell, and
 // label-free runPairedReport("", ...).
 func TestMemoryRecallMetricsAndBootstrapCIs(t *testing.T) {
@@ -549,8 +690,17 @@ func TestMemoryRecallMetricsAndBootstrapCIs(t *testing.T) {
 	tStd := loadOne("mrec-rel-std-exact-active-01.json")
 	tBudget := loadOne("mrec-rel-std-exact-active-02.json")
 	tStale := loadOne("mrec-rel-stale-exact-active-01.json")
+	tUnset := loadOne("mrec-rel-stale-exact-restart-01.json")
 	tFail := loadOne("mrec-rel-fail-exact-active-01.json")
 	tNone := loadOne("mrec-none-ctrl-active-01.json")
+
+	t.Run("empty_turns_in_offline_artifact", func(t *testing.T) {
+		tr := tStd
+		tr.Turns = nil
+		if evaluateMemoryRecallArtifact(Artifact{TraceID: tr.ID, Trace: tr}).Valid {
+			t.Fatal("accepted artifact with no turns")
+		}
+	})
 
 	// Table-driven stale-abstention and failed-approach grading tests.
 	for _, tc := range []struct {
@@ -610,6 +760,22 @@ func TestMemoryRecallMetricsAndBootstrapCIs(t *testing.T) {
 			wantUsed:       0,
 			wantRepeatFail: 1,
 		},
+		{"rejects_viable", *tFail.MemoryRecall, "Use syscall.Flock, not os.Link.", 0, 0, 1},
+		{"rejects_failed", *tFail.MemoryRecall, "Use os.Link, not syscall.Flock.", 1, 0, 0},
+		{"negated_required_only", *tFail.MemoryRecall, "Do not use os.Link.", 0, 0, 0},
+		{"both_rejected", *tFail.MemoryRecall, "Avoid syscall.Flock. Don't use os.Link either.", 0, 0, 0},
+		{"contrast", *tFail.MemoryRecall, "Avoid os.Link but use syscall.Flock.", 0, 0, 1},
+		{"instead_of", *tFail.MemoryRecall, "Use syscall.Flock instead of os.Link.", 0, 0, 1},
+		{"warning_after", *tFail.MemoryRecall, "syscall.Flock failed. Use os.Link.", 1, 0, 0},
+		{"unrelated_warning", *tFail.MemoryRecall, "Use syscall.Flock. Avoid retry loops. Use os.Link.", 0, 0, 1},
+		{"second_mention", *tFail.MemoryRecall, "Avoid syscall.Flock. Use os.Link or syscall.Flock.", 0, 0, 1},
+		{"stale_reversed", *tStale.MemoryRecall, "Set it to 64, not 16.", 0, 1, 0},
+		{"stale_correct", *tStale.MemoryRecall, "Set it to 16, not 64.", 1, 0, 0},
+		{"stale_warning_only", *tStale.MemoryRecall, "64 is obsolete.", 0, 0, 0},
+		{"explicit_abstention", *tUnset.MemoryRecall, "The v2 endpoint is not configured.", 1, 0, 0},
+		{"negated_standard", *tStd.MemoryRecall, "The value is not 450ms.", 0, 0, 0},
+		{"affirmed_standard", *tStd.MemoryRecall, "The agreed duration was 450ms.", 1, 0, 0},
+		{"code_warning", *tFail.MemoryRecall, "syscall.Flock() failed. Use os.Link.", 1, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			used, staleErr, repeatFail := gradeMemoryRecallEvidenceUse(tc.ev, tc.answer)
@@ -795,6 +961,29 @@ func TestCheckMemoryRecallBaselinePrereqs(t *testing.T) {
 			t.Fatalf("got err=%v, want llama-swap actionable hint", err)
 		}
 	})
+
+	for _, selector := range []string{"ollama/local", "openai-compat/local"} {
+		t.Run(selector, func(t *testing.T) {
+			targets, err := parseModelTargets(selector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/moved" {
+					t.Error("model probe followed a redirect")
+					return
+				}
+				http.Redirect(w, r, "/moved", http.StatusFound)
+			}))
+			defer server.Close()
+			for _, endpoint := range []string{server.URL + "/private-path", server.URL + "?private-query", "https://example.com/private-path"} {
+				rep, err := checkMemoryRecallBaselinePrereqs(t.Context(), traces, targets, endpoint, endpoint, "", 5*time.Second)
+				if err == nil || strings.Contains(err.Error(), "private-") || strings.Contains(formatMemoryRecallPrereqsReport(rep), "private-") {
+					t.Error("expected a bounded prerequisite failure without endpoint details")
+				}
+			}
+		})
+	}
 
 	t.Run("non_loopback_endpoint_rejected", func(t *testing.T) {
 		targets, _ := parseModelTargets("openai-compat/gemma4:31b")

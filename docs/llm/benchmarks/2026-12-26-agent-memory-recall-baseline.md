@@ -143,5 +143,8 @@ on already-recalled records.
 
 ## Caveats
 
+- This run predates the change to grade negation per mention. For new model
+  comparisons, score both arms with the same grader. The current report also
+  checks every valid capture for leaks, including those without a paired result.
 - Four `gemma4:31b` cells (three in `failed_approach`, one in `standard`) hit the `-timeout 3m` per-replay timeout during extended thinking; future `#470` A/B runs with thinking models should use `-timeout 6m` (or include `gemma4:31b-nothink`) for 24/24 paired completeness.
 - Per-stratum denominators (`n=4..12`) produce wide bootstrap intervals; `#470` prompt/retrieval changes should judge progress by paired delta CIs rather than point estimates.

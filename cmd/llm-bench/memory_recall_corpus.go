@@ -100,20 +100,39 @@ func buildMemoryRecallCorpus(ctx context.Context, casesPath, outDir string) erro
 	if err := os.MkdirAll(tracesDir, 0o755); err != nil {
 		return fmt.Errorf("memory_recall build: mkdir traces: %w", err)
 	}
+	if info, err := os.Lstat(tracesDir); err != nil {
+		return fmt.Errorf("memory_recall build: inspect traces: %w", err)
+	} else if !info.IsDir() {
+		return errors.New("memory_recall build: traces must be a directory, not a symlink")
+	}
+	manifestPath := filepath.Join(outDir, "corpus-manifest.jsonl")
+	owned, err := previousMemoryRecallOutputs(manifestPath, tracesDir, casesPath)
+	if err != nil {
+		return fmt.Errorf("memory_recall build: %w", err)
+	}
 
 	seenID := make(map[string]struct{}, len(cases.Cases))
 	manifest := Manifest{Entries: make([]ManifestEntry, 0, len(cases.Cases))}
 	replacements := make([]filePublication, 0, len(cases.Cases)+1)
-	wantedFiles := make(map[string]struct{}, len(cases.Cases))
 
 	for i, c := range cases.Cases {
-		if strings.TrimSpace(c.ID) == "" || c.ID != strings.TrimSpace(c.ID) {
-			return fmt.Errorf("memory_recall build: case[%d] has blank or padded id", i)
+		if !injectionNamePattern.MatchString(c.ID) {
+			return fmt.Errorf("memory_recall build: case[%d] id must match %s", i, injectionNamePattern)
 		}
-		if _, dup := seenID[c.ID]; dup {
+		key := strings.ToLower(c.ID)
+		if _, dup := seenID[key]; dup {
 			return fmt.Errorf("memory_recall build: duplicate case id %q", c.ID)
 		}
-		seenID[c.ID] = struct{}{}
+		seenID[key] = struct{}{}
+		target := filepath.Join(tracesDir, c.ID+".json")
+		if _, ok := owned[target]; !ok {
+			if _, err := os.Lstat(target); err == nil {
+				return fmt.Errorf("memory_recall build: refusing to overwrite unowned trace %q", c.ID)
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("memory_recall build: inspect target: %w", err)
+			}
+		}
+		delete(owned, target)
 		if strings.TrimSpace(c.Category) == "" {
 			return fmt.Errorf("memory_recall build: case %q missing category", c.ID)
 		}
@@ -181,10 +200,8 @@ func buildMemoryRecallCorpus(ctx context.Context, casesPath, outDir string) erro
 		if err := enc.Encode(tr); err != nil {
 			return fmt.Errorf("memory_recall build: encode %q: %w", c.ID, err)
 		}
-		name := c.ID + ".json"
-		wantedFiles[name] = struct{}{}
 		replacements = append(replacements, filePublication{
-			target: filepath.Join(tracesDir, name),
+			target: target,
 			data:   buf.Bytes(),
 			mode:   0o644,
 		})
@@ -202,24 +219,15 @@ func buildMemoryRecallCorpus(ctx context.Context, casesPath, outDir string) erro
 		return fmt.Errorf("memory_recall build: marshal manifest: %w", err)
 	}
 	replacements = append(replacements, filePublication{
-		target: filepath.Join(outDir, "corpus-manifest.jsonl"),
+		target: manifestPath,
 		data:   manifestBytes,
 		mode:   0o644,
 	})
 
-	// Prune stale trace files that are no longer in cases.json.
-	entries, err := os.ReadDir(tracesDir)
-	if err != nil {
-		return fmt.Errorf("memory_recall build: read traces dir: %w", err)
-	}
+	// Only stale outputs from the previous memory-recall manifest remain.
 	var removals []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		if _, keep := wantedFiles[e.Name()]; !keep {
-			removals = append(removals, filepath.Join(tracesDir, e.Name()))
-		}
+	for path := range owned {
+		removals = append(removals, path)
 	}
 	sort.Strings(removals)
 
@@ -227,6 +235,46 @@ func buildMemoryRecallCorpus(ctx context.Context, casesPath, outDir string) erro
 		return fmt.Errorf("memory_recall build: publish: %w", err)
 	}
 	return nil
+}
+
+// previousMemoryRecallOutputs bounds both replacement and pruning to existing
+// files from this corpus. The input may itself be inside the output directory.
+func previousMemoryRecallOutputs(manifestPath, tracesDir, casesPath string) (map[string]struct{}, error) {
+	owned := make(map[string]struct{})
+	info, err := os.Lstat(manifestPath)
+	if os.IsNotExist(err) {
+		return owned, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect manifest: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("refusing non-regular corpus manifest")
+	}
+	previous, err := loadManifest(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("read previous corpus manifest: %w", err)
+	}
+	for _, entry := range previous.Entries {
+		if entry.Source != memoryRecallSource || !injectionNamePattern.MatchString(entry.TraceID) {
+			return nil, errors.New("refusing to replace unrelated or invalid corpus manifest")
+		}
+		path := filepath.Join(tracesDir, entry.TraceID+".json")
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("inspect existing trace: %w", err)
+		}
+		same, err := pathsAlias(casesPath, path)
+		if err != nil {
+			return nil, fmt.Errorf("check cases input: %w", err)
+		}
+		if same {
+			return nil, errors.New("trace output must differ from the cases input")
+		}
+		owned[path] = struct{}{}
+	}
+	return owned, nil
 }
 
 // verifyMemoryRecallCaseAgainstStore seeds a real SQLite MemoryRecordStore for
