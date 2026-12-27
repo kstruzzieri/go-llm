@@ -592,30 +592,19 @@ func TestBwrapPrepareMountsGitLayout(t *testing.T) {
 }
 
 // TestBwrapPrepareWorkspaceMountsPinned pins, byte for byte, the workspace
-// segment of prepare's argv (the workspace bind through --chdir) for the git
-// fixture plus a .git symlink, a bare repository and a HEAD-and-commondir
-// layout. The walk records those three for the post-run check; none of them
-// may add, drop or reorder a mount.
+// segment of prepare's argv (the workspace bind through --chdir) for an
+// ordinary workspace (the git fixture plus the stripped-module variant and a
+// .git symlink to an already-recognized repository), ensuring #869 adds no
+// unintended mounts to ordinary workspaces.
 func TestBwrapPrepareWorkspaceMountsPinned(t *testing.T) {
 	ws := wsTempDir(t)
 	writeGitFixture(t, ws)
 	applyGitMetaVariant(t, ws, "stripped")
-	for _, d := range []string{"link", "bare.git/objects", "bare.git/refs/heads", "wtadmin"} {
-		if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(ws, "link"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Symlink("../nested/.git", filepath.Join(ws, "link", ".git")); err != nil {
 		t.Fatal(err)
-	}
-	for rel, body := range map[string]string{
-		"bare.git/HEAD":     "ref: refs/heads/main\n",
-		"wtadmin/HEAD":      "0123456789012345678901234567890123456789\n",
-		"wtadmin/commondir": "../.git\n",
-	} {
-		if err := os.WriteFile(filepath.Join(ws, rel), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
 	}
 	runner := &captureRunner{}
 	b := testBwrapBackend(runner, &captureStarter{proc: fakeProcess{}}, SandboxConfig{Runtime: SandboxRuntimeBwrap}, 0)
@@ -660,39 +649,199 @@ func TestBwrapPrepareWorkspaceMountsPinned(t *testing.T) {
 		t.Errorf("workspace argv segment changed:\n%s", unifiedDiff("argv",
 			[]byte(strings.Join(want, "\n")+"\n"), []byte(strings.Join(got, "\n")+"\n"), true))
 	}
-	t.Run("rebase-merge", func(t *testing.T) {
-		if err := os.Mkdir(filepath.Join(ws, ".git", "rebase-merge"), 0o755); err != nil {
+}
+
+// TestBwrapPrepareProtectsUnrecognizedGitDirsAndState verifies #869 pre-run
+// mounts for existing bare repos, HEAD+commondir layouts (including outside-
+// workspace commondir), separate-git-dir gitfile targets (even after HEAD is
+// deleted), .git symlink targets, workspace-root bare repos, in-progress
+// rebase/sequencer state, and whole-tree read-only precedence.
+func TestBwrapPrepareProtectsUnrecognizedGitDirsAndState(t *testing.T) {
+	// containment: GITMETA-BWRAP-PREPARE
+	runPrepare := func(t *testing.T, ws string) (string, error) {
+		t.Helper()
+		runner := &captureRunner{}
+		b := testBwrapBackend(runner, &captureStarter{proc: fakeProcess{}}, SandboxConfig{Runtime: SandboxRuntimeBwrap}, 0)
+		_, err := b.Run(t.Context(), bwrapTestSpec(t, ws))
+		if err != nil {
+			return "", err
+		}
+		return " " + strings.Join(runner.spec.Argv, " ") + " ", nil
+	}
+
+	t.Run("bare, wtadmin, separate-git-dir, symlink-target, and in-progress state", func(t *testing.T) {
+		ws := wsTempDir(t)
+		writeGitFixture(t, ws)
+		for _, d := range []string{
+			"bare.git/objects", "bare.git/refs/heads", "bare.git/hooks",
+			"wtadmin/hooks",
+			"extwt/hooks",
+			"sep-store/objects", "sep-store/refs", "sep-store/hooks", "sep-work",
+			"link-store/objects", "link-store/refs", "link-store/hooks", "link-work",
+			"common-store/objects", "common-store/refs", "common-store/hooks",
+			".git/rebase-merge", ".git/rebase-apply", ".git/sequencer",
+			".git/worktrees/wt/rebase-merge",
+		} {
+			if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for rel, body := range map[string]string{
+			"bare.git/HEAD":           "ref: refs/heads/main\n",
+			"bare.git/config":         "[core]\n\tbare = true\n",
+			"wtadmin/HEAD":            "0123456789012345678901234567890123456789\n",
+			"wtadmin/commondir":       "../common-store\n",
+			"wtadmin/config.worktree": "[core]\n",
+			"extwt/HEAD":              "0123456789012345678901234567890123456789\n",
+			"extwt/commondir":         "../../../outside/.git\n",
+			"extwt/config.worktree":   "[core]\n",
+			// sep-store has NO HEAD (models two-spawn HEAD-deletion bypass),
+			// yet sep-work/.git points to it and must still protect it.
+			"sep-work/.git":       "gitdir: ../sep-store\n",
+			"sep-store/config":    "[core]\n",
+			"link-store/config":   "[core]\n",
+			"common-store/config": "[core]\n",
+		} {
+			if err := os.WriteFile(filepath.Join(ws, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("../link-store", filepath.Join(ws, "link-work", ".git")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.Run(t.Context(), bwrapTestSpec(t, ws)); err != nil {
+
+		joined, err := runPrepare(t, ws)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if got := runner.spec.Argv; !slices.Equal(got, argv) {
-			t.Errorf("bwrap argv with rebase-merge:\n%s", unifiedDiff("argv",
-				[]byte(strings.Join(argv, "\n")+"\n"), []byte(strings.Join(got, "\n")+"\n"), true))
+		for _, m := range [][2]string{
+			{"--bind", "/bare.git"},
+			{"--ro-bind", "/bare.git/config"},
+			{"--ro-bind", "/bare.git/hooks"},
+			{"--bind", "/wtadmin"},
+			{"--ro-bind", "/wtadmin/commondir"},
+			{"--ro-bind", "/wtadmin/config.worktree"},
+			{"--ro-bind", "/wtadmin/hooks"},
+			{"--bind", "/common-store"},
+			{"--ro-bind", "/common-store/config"},
+			{"--ro-bind", "/common-store/hooks"},
+			{"--bind", "/extwt"},
+			{"--ro-bind", "/extwt/commondir"},
+			{"--ro-bind", "/extwt/config.worktree"},
+			{"--ro-bind", "/extwt/hooks"},
+			{"--ro-bind", "/sep-work/.git"},
+			{"--bind", "/sep-store"},
+			{"--ro-bind", "/sep-store/config"},
+			{"--ro-bind", "/sep-store/hooks"},
+			{"--bind", "/link-store"},
+			{"--ro-bind", "/link-store/config"},
+			{"--ro-bind", "/link-store/hooks"},
+			{"--ro-bind", "/.git/rebase-merge"},
+			{"--ro-bind", "/.git/rebase-apply"},
+			{"--ro-bind", "/.git/sequencer"},
+			{"--ro-bind", "/.git/worktrees/wt/rebase-merge"},
+		} {
+			if must := " " + m[0] + " " + ws + m[1] + " " + ws + m[1] + " "; !strings.Contains(joined, must) {
+				t.Errorf("wrapped argv missing %q", must)
+			}
+		}
+		// Never bind the .git symlink node itself.
+		if strings.Contains(joined, ws+"/link-work/.git") {
+			t.Errorf("symlinked .git node must not be bound directly:\n%s", joined)
+		}
+	})
+
+	t.Run("workspace root is a bare repository", func(t *testing.T) {
+		ws := wsTempDir(t)
+		for _, d := range []string{"objects", "refs/heads", "hooks", "rebase-merge"} {
+			if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(ws, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "config"), []byte("[core]\n\tbare = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		joined, err := runPrepare(t, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(joined, " --bind "+ws+" "+ws+" "); n != 1 {
+			t.Fatalf("workspace root bound %d times, want 1", n)
+		}
+		for _, rel := range []string{"/config", "/hooks", "/rebase-merge"} {
+			if must := " --ro-bind " + ws + rel + " " + ws + rel + " "; !strings.Contains(joined, must) {
+				t.Errorf("workspace-root bare repo missing %q", must)
+			}
+		}
+	})
+
+	t.Run("read-only hooks beats inner layout and blocks nested writable holes", func(t *testing.T) {
+		ws := wsTempDir(t)
+		writeGitFixture(t, ws)
+		for _, d := range []string{".git/hooks/objects", ".git/hooks/refs", ".git/hooks/sub/.git/hooks"} {
+			if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".git/hooks/HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		joined, err := runPrepare(t, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(joined, " --ro-bind "+ws+"/.git/hooks "+ws+"/.git/hooks ") {
+			t.Errorf(".git/hooks lost its read-only mount")
+		}
+		if strings.Contains(joined, " --bind "+ws+"/.git/hooks ") || strings.Contains(joined, ws+"/.git/hooks/sub/.git") {
+			t.Errorf("writable mount punched inside read-only .git/hooks:\n%s", joined)
+		}
+	})
+
+	t.Run("refuses symlinked in-progress state directory", func(t *testing.T) {
+		ws := wsTempDir(t)
+		writeGitFixture(t, ws)
+		if err := os.MkdirAll(filepath.Join(ws, "state"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../state", filepath.Join(ws, ".git", "rebase-merge")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runPrepare(t, ws)
+		if err == nil || !strings.Contains(err.Error(), `cannot protect git metadata ".git/rebase-merge": it is a symbolic link`) {
+			t.Fatalf("err = %v, want symlinked rebase-merge refusal", err)
 		}
 	})
 }
 
-// TestBwrapPrepareUnchangedByLookups: with git's names resolving as on a
-// casefold directory, a repository spelled .g<U+200D>it and a bare layout
-// with H<U+200D>EAD from before the run join only the post-run check's
-// baseline: the workspace argv is the one prepare builds without the lookups,
-// and the odd repository's symlinked config (which a mounted git dir's would
-// refuse) refuses nothing.
-func TestBwrapPrepareUnchangedByLookups(t *testing.T) {
-	// containment: GITMETA-POSTRUN-HOLD
+// TestBwrapPrepareProtectsLookupGitDirs verifies #869 on case-insensitive /
+// lookup directories: on an ordinary ext4 directory (no casefold flag), odd
+// spellings like .g<U+200D>it and H<U+200D>EAD stay ordinary and leave the
+// workspace argv unchanged; on a casefold directory (or a vfat submount below
+// an ext4 root), prepare protects them (and refuses symlinked metadata there).
+func TestBwrapPrepareProtectsLookupGitDirs(t *testing.T) {
+	// containment: GITMETA-BWRAP-PREPARE
 	ws := wsTempDir(t)
 	writeGitFixture(t, ws)
+	// Use casefold-only H<zwj>EAD inside src/.g<zwj>it so on ordinary ext4
+	// (no casefold flag) src/.g<zwj>it is neither a .git dir nor a bare repo
+	// layout; on casefold ext4 (+F) git resolves both .g<zwj>it and H<zwj>EAD.
 	runIn(t, ws, `mkdir -p "src/.g`+zwj+`it/objects" "src/.g`+zwj+`it/refs" "src/.g`+zwj+`it/hooks" `+
-		`"X/ob`+zwj+`jects" X/refs && `+validHEADBody+` > "src/.g`+zwj+`it/HEAD" && echo x > src/cfg && `+
-		`ln -s ../cfg "src/.g`+zwj+`it/config" && `+validHEADBody+` > "X/H`+zwj+`EAD"`)
-	segment := func() []string {
-		t.Helper()
+		`"src/.g`+zwj+`it/rebase-me`+zwj+`rge" "X/ob`+zwj+`jects" X/refs "X/hoo`+zwj+`ks" `+
+		`"Y/ob`+zwj+`jects" Y/refs && `+
+		validHEADBody+` > "src/.g`+zwj+`it/H`+zwj+`EAD" && echo x > src/cfg && `+
+		`ln -s ../cfg "src/.g`+zwj+`it/config" && `+
+		validHEADBody+` > "X/H`+zwj+`EAD" && echo '[core]' > X/config && `+
+		validHEADBody+` > "Y/H`+zwj+`EAD"`)
+
+	runSeg := func() ([]string, error) {
 		runner := &captureRunner{}
 		b := testBwrapBackend(runner, &captureStarter{proc: fakeProcess{}}, SandboxConfig{Runtime: SandboxRuntimeBwrap}, 0)
 		if _, err := b.Run(context.Background(), bwrapTestSpec(t, ws)); err != nil {
-			t.Fatalf("prepare refused: %v", err)
+			return nil, err
 		}
 		argv := runner.spec.Argv
 		start := slices.Index(argv, ws) - 1
@@ -700,16 +849,71 @@ func TestBwrapPrepareUnchangedByLookups(t *testing.T) {
 		if start < 0 || end < start {
 			t.Fatalf("no workspace bind before --chdir in %q", argv)
 		}
-		return slices.Clone(argv[start:end])
+		return slices.Clone(argv[start:end]), nil
 	}
-	want := segment()
+
+	// Ordinary ext4 without casefold: lookups are not active, so odd spellings
+	// stay untouched and symlinked src/.g<zwj>it/config refuses nothing.
 	lookup, probe := gitLookupPath, openDirProbe
-	gitLookupPath = casefoldLookup
-	openDirProbe = (&fakeFS{typ: unix.EXT4_SUPER_MAGIC, flags: fsCasefoldFL}).open
 	t.Cleanup(func() { gitLookupPath, openDirProbe = lookup, probe })
-	if got := segment(); !slices.Equal(got, want) {
-		t.Errorf("the lookups changed the workspace argv:\n%s", unifiedDiff("argv",
-			[]byte(strings.Join(want, "\n")+"\n"), []byte(strings.Join(got, "\n")+"\n"), true))
+	gitLookupPath = casefoldLookup
+	openDirProbe = (&fakeFS{typ: unix.EXT4_SUPER_MAGIC}).open
+	ordinaryArgv, err := runSeg()
+	if err != nil {
+		t.Fatalf("ordinary ext4 refused: %v", err)
+	}
+	if strings.Contains(strings.Join(ordinaryArgv, " "), zwj) {
+		t.Fatalf("ordinary ext4 mounted casefold-only entries: %q", ordinaryArgv)
+	}
+
+	// Casefold ext4 (+F): symlinked src/.g<zwj>it/config is now recognized and
+	// refused before spawn.
+	openDirProbe = (&fakeFS{typ: unix.EXT4_SUPER_MAGIC, flags: fsCasefoldFL}).open
+	if _, err := runSeg(); err == nil || !strings.Contains(err.Error(), strconv.Quote(`src/.g`+zwj+`it/config`)) {
+		t.Fatalf("casefold ext4 err = %v, want symlinked config refusal", err)
+	}
+
+	// Replace symlinked config with a regular file: prepare mounts both the
+	// casefold .git dir (including its casefold rebase-merge) and bare layout X.
+	if err := os.Remove(filepath.Join(ws, "src", ".g"+zwj+"it", "config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "src", ".g"+zwj+"it", "config"), []byte("[core]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	foldArgv, err := runSeg()
+	if err != nil {
+		t.Fatalf("casefold ext4 prepare failed: %v", err)
+	}
+	joined := " " + strings.Join(foldArgv, " ") + " "
+	for _, m := range [][2]string{
+		{"--bind", "/src/.g" + zwj + "it"},
+		{"--ro-bind", "/src/.g" + zwj + "it/config"},
+		{"--ro-bind", "/src/.g" + zwj + "it/hooks"},
+		{"--ro-bind", "/src/.g" + zwj + "it/rebase-me" + zwj + "rge"},
+		{"--bind", "/X"},
+		{"--ro-bind", "/X/config"},
+		{"--ro-bind", "/X/hoo" + zwj + "ks"},
+		{"--bind", "/Y"},
+	} {
+		if must := " " + m[0] + " " + ws + m[1] + " " + ws + m[1] + " "; !strings.Contains(joined, must) {
+			t.Errorf("casefold argv missing %q:\n%q", must, foldArgv)
+		}
+	}
+
+	// Submount layout: vfat mounted at X below an ordinary ext4 root protects X
+	// while leaving Y (on ext4) untouched.
+	openDirProbe = (&fakeFS{typ: unix.EXT4_SUPER_MAGIC, below: "X", belowTyp: unix.MSDOS_SUPER_MAGIC}).open
+	submountArgv, err := runSeg()
+	if err != nil {
+		t.Fatalf("vfat submount prepare failed: %v", err)
+	}
+	subJoined := " " + strings.Join(submountArgv, " ") + " "
+	if !strings.Contains(subJoined, " --bind "+ws+"/X "+ws+"/X ") || !strings.Contains(subJoined, " --ro-bind "+ws+"/X/hoo"+zwj+"ks ") {
+		t.Errorf("vfat submount X not protected: %q", submountArgv)
+	}
+	if strings.Contains(subJoined, " "+ws+"/Y ") {
+		t.Errorf("ext4 sibling Y unexpectedly mounted: %q", submountArgv)
 	}
 }
 

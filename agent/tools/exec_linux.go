@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -446,21 +445,17 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 		return fail(err)
 	}
 	layout, err := inspectSandboxWorkspaceNamed(ctx, newPathRootView(pinnedRoot, filepath.WalkDir), spec.WorkspaceRoot)
+	var gitWritable, gitReadOnly, metadataPaths []string
+	if err == nil {
+		gitWritable, gitReadOnly, metadataPaths, err = collectBwrapGitMounts(ctx, pinnedRoot, spec.WorkspaceRoot, &layout)
+	}
 	b.unlockHeld()
 	if err != nil {
 		return fail(err)
 	}
 	layout.pin, layout.root = pin, spec.WorkspaceRoot
-	if err := bwrapRejectSymlinkedGitMetadata(pinnedRoot, layout.metadata); err != nil {
+	if err := bwrapRejectSymlinkedGitMetadata(pinnedRoot, metadataPaths); err != nil {
 		return fail(err)
-	}
-	// bwrap's mount sources and destinations use the approved workspace path.
-	mountPaths := func(paths []string) []string {
-		for i, p := range paths {
-			rel, _ := filepath.Rel(pinnedRoot, p)
-			paths[i] = filepath.Join(spec.WorkspaceRoot, rel)
-		}
-		return paths
 	}
 	args, err := buildBwrapArgs(bwrapPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
@@ -476,9 +471,8 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 		toolchainEnv:      b.cfg.EffectiveEnv("/tmp"),
 		allowNetwork:      b.cfg.AllowNetwork,
 		tmpfsSizeBytes:    b.capBytes,
-		gitWritable:       mountPaths(slices.Concat(layout.dotGitDirs, layout.gitDirs)),
-		gitReadOnly: mountPaths(slices.Concat(layout.containers, layout.intermediates, layout.metadata,
-			layout.moduleReadOnly, layout.gitFiles)),
+		gitWritable:       gitWritable,
+		gitReadOnly:       gitReadOnly,
 	})
 	if err != nil {
 		return fail(err)
