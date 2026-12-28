@@ -28,6 +28,7 @@ var purposeTable = map[string]purposeInfo{
 	modelSetUseCase:                            {"chat", false},
 	delegateUseCase:                            {"code delegation", false},
 	config.UseCasePlanning:                     {"planning", false},
+	config.UseCaseCodeReview:                   {"code review", false},
 	config.UseCaseSummarize:                    {"summaries", false},
 	embeddingUseCase:                           {"embeddings", false},
 	config.UseCaseRoute:                        {"routing", false},

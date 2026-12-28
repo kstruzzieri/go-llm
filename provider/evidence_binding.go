@@ -77,6 +77,18 @@ func WithEvidenceLog(store fingerprint.EvidenceStore, bind func(provider string)
 	}
 }
 
+// WithEvidenceBindings installs the provider-to-(Endpoint, Adapter) binder
+// without attaching a capability evidence log (#847). Callers such as
+// providerbootstrap install bindings unconditionally so (*ModelRegistry).IdentityFor
+// resolves canonical endpoint and adapter identities even when capability
+// probing or evidence logging is disabled. bind must perform no I/O and be
+// safe for concurrent use.
+func WithEvidenceBindings(bind func(provider string) (EvidenceBinding, bool)) ModelRegistryOption {
+	return func(r *ModelRegistry) {
+		r.evidenceBind = bind
+	}
+}
+
 // bindingFor resolves a provider's evidence binding, false when there is none.
 func (r *ModelRegistry) bindingFor(provider string) (EvidenceBinding, bool) {
 	if r.evidenceBind == nil {
