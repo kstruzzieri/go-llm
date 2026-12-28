@@ -55,6 +55,7 @@ type replSession struct {
 	recipes             map[string]recipe.Recipe
 	recipeHint          *recipeInvocationHint
 	recipeExec          *recipeExecutionHint
+	skillInvoke         *skillInvocation
 	secretMatcher       func(string) bool
 	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
 	canary              *canaryBinding
@@ -390,12 +391,15 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		if line == "" {
 			continue
 		}
+		rawLine := line
 		var hint *recipeInvocationHint
 		var execHint *recipeExecutionHint
+		var skillInv *skillInvocation
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
 			execHint, sess.recipeExec = sess.recipeExec, nil
+			skillInv, sess.skillInvoke = sess.skillInvoke, nil
 			if err := sess.consentNotShown; err != nil {
 				return err
 			}
@@ -406,13 +410,15 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			if exit {
 				return nil
 			}
-			if forced == "" {
+			if forced == "" && skillInv == nil {
 				continue
 			}
-			// /edit's result is a forced model goal: it falls through to the
-			// recording and run below, bypassing slash dispatch exactly once
-			// even when it begins with "/".
-			line = forced
+			if forced != "" {
+				// /edit's result is a forced model goal: it falls through to the
+				// recording and run below, bypassing slash dispatch exactly once
+				// even when it begins with "/".
+				line = forced
+			}
 		}
 		// One UTF-8 boundary for every source. The editor rejects malformed
 		// bytes at the terminal, but the scanner and /edit never pass through
@@ -441,10 +447,16 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 		}
 		// Expand inline REPL context mentions (@file:<path>, @diff, @staged,
-		// @pr:<num>) before sending the turn (#945). Recall stores the user's
-		// unexpanded line so arrow-up history stays concise.
+		// @pr:<num>) before sending the turn (#945). For workspace skills,
+		// expand mentions ONLY on operator-typed <args> — never on SKILL.md
+		// bytes (#840). Recall stores the user's unexpanded line so arrow-up
+		// history stays concise.
+		mentionInput := line
+		if skillInv != nil {
+			mentionInput = skillInv.rawArgs
+		}
 		mentionCtx, cancelMentions := interruptContext(ctx, interrupts)
-		expanded, mentionErr := expandMentions(mentionCtx, out, sess, line)
+		expanded, mentionErr := expandMentions(mentionCtx, out, sess, mentionInput)
 		cancelMentions()
 		if mentionErr != nil {
 			if errors.Is(mentionErr, context.Canceled) {
@@ -454,16 +466,30 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 			continue
 		}
-		// Record accepted goals after inspection has had a chance to block
-		// sensitive content or abort on a canary. Unrelated failures retain
-		// existing history.
-		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, expanded.Prompt, src, turnRunOptions{
+		turnPrompt := expanded.Prompt
+		runOpts := turnRunOptions{
 			recipeHint:      hint,
 			recipeExec:      execHint,
 			foreignExposure: expanded.ForeignExposure,
-		})
+		}
+		recordLine := line
+		if skillInv != nil {
+			rendered, skillErr := renderWorkspaceSkillTurn(skillInv.skill, expanded.Prompt)
+			if skillErr != nil {
+				_, _ = fmt.Fprintln(out, describeFailure(skillErr).line("workspace skill could not be prepared"))
+				continue
+			}
+			turnPrompt = rendered
+			runOpts.skillName = skillInv.skill.Name
+			runOpts.skillGrantKey = skillInv.grantKey
+			recordLine = rawLine
+		}
+		// Record accepted goals after inspection has had a chance to block
+		// sensitive content or abort on a canary. Unrelated failures retain
+		// existing history.
+		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, turnPrompt, src, runOpts)
 		if !interceptor.SensitiveBlocked(runErr) && !canaryAborted(runErr) && !errors.Is(runErr, errRecipeHintRefused) {
-			src.RecordGoal(line)
+			src.RecordGoal(recordLine)
 			if sessionSaveRefused(runErr) {
 				_, _ = fmt.Fprintln(out, "The next turn uses the latest saved history, without this unsaved turn. Use /new for a separate session.")
 			}
@@ -497,7 +523,31 @@ var errOneShotFailed = errors.New("one-shot run failed")
 // a consumer always ends on a result line. The record, not the protocol
 // terminal event, completes the stream.
 func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan struct{}, sess *replSession, prompt string) error {
-	res, runErr := runOnce(ctx, stderr, interrupts, sess, prompt, nil)
+	resolveCtx, cancelResolve := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
+	resolvedPrompt, skillName, skillGrantKey, resolveErr := resolveHeadlessTurnPrompt(resolveCtx, stderr, sess, prompt)
+	cancelResolve()
+	var (
+		res    agent.Result
+		runErr error
+	)
+	if resolveErr != nil {
+		var skillUntrusted *skillUntrustedError
+		var skillRefused *skillRefusalError
+		switch {
+		case errors.As(resolveErr, &skillUntrusted):
+			_, _ = fmt.Fprintln(stderr, skillUntrusted.human())
+		case errors.As(resolveErr, &skillRefused):
+			_, _ = fmt.Fprintln(stderr, skillRefused.human())
+		default:
+			_, _ = fmt.Fprintln(stderr, projectContextRefreshLine(resolveErr))
+		}
+		runErr = resolveErr
+	} else {
+		res, runErr = runOnceWithOptions(ctx, stderr, interrupts, sess, resolvedPrompt, nil, turnRunOptions{
+			skillName:     skillName,
+			skillGrantKey: skillGrantKey,
+		})
+	}
 	if sess.machine != nil {
 		// Ordinary post-run local errors preserve the captured terminal result
 		// while failing the invocation. A detected canary is the exception:
@@ -728,6 +778,8 @@ var (
 type turnRunOptions struct {
 	recipeHint            *recipeInvocationHint
 	recipeExec            *recipeExecutionHint
+	skillName             string
+	skillGrantKey         string
 	foreignExposure       string
 	retainForeignExposure bool
 	historyProjection     *golemruntime.HistoryProjection
@@ -777,11 +829,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if esc == nil {
-		sess.lastGoal = line
 		if err := refreshProjectContext(runCtx, out, sess); err != nil {
 			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 			return agent.Result{}, err
 		}
+		if opts.skillGrantKey != "" {
+			if sess.projectContext == nil || !sess.projectContext.trusted(sess.grants) || sess.projectContext.grantKey != opts.skillGrantKey {
+				refusal := newSkillUntrustedRefusal(opts.skillName)
+				_, _ = fmt.Fprintln(out, refusal.human())
+				return agent.Result{}, refusal
+			}
+		}
+		sess.lastGoal = line
 	}
 
 	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
@@ -1366,6 +1425,7 @@ func lastRoutedModel(res agent.Result) string {
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
 	sess.recipeExec = nil
+	sess.skillInvoke = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
 	switch cmd {
@@ -1380,6 +1440,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if len(sess.recipes) != 0 {
 			_, _ = fmt.Fprintln(out, "recipe commands:")
 			printRecipeEntries(out, sess.recipes)
+		}
+		if skills := sess.unshadowedWorkspaceSkills(); len(skills) != 0 {
+			if sess.projectContext.trusted(sess.grants) {
+				_, _ = fmt.Fprintln(out, "workspace skill commands:")
+			} else {
+				_, _ = fmt.Fprintln(out, "workspace skill commands (approve with /trust to enable):")
+			}
+			printSkillEntries(out, skills)
 		}
 	case "/recipes":
 		handleRecipes(out, sess, fields)
@@ -1673,6 +1741,9 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	default:
 		if r, ok := sess.recipes[strings.TrimPrefix(cmd, "/")]; ok {
 			return invokeRecipe(out, sess, r, line, cmd), false
+		}
+		if invokeWorkspaceSkillSlash(ctx, out, sess, line, cmd) {
+			return "", false
 		}
 		printUnknownCommand(out, sess, cmd)
 	}

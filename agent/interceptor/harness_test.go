@@ -46,6 +46,7 @@ func harnessPathCases() []harnessPathCase {
 		{".codex/config.toml", true},
 		{".opencode/plugins/x.js", true},
 		{".agent/plan-lock.json", true},
+		{".agents/skills/review/SKILL.md", true},
 		{".github/copilot-instructions.md", true},
 		{".github/instructions/x.md", true},
 		{".github/prompts/x.md", true},
@@ -61,6 +62,7 @@ func harnessPathCases() []harnessPathCase {
 		{".codex", true},
 		{".opencode", true},
 		{".agent", true},
+		{".agents", true},
 		{".clinerules/rules.md", true},
 		{".github/hooks", true},
 		{".github/copilot", true},
@@ -87,6 +89,8 @@ func harnessPathCases() []harnessPathCase {
 		{"sub/.codex/config.toml", true},
 		{"sub/.opencode/plugins/x.js", true},
 		{"sub/.agent/plan-lock.json", true},
+		{"sub/.agents/skills/review/SKILL.md", true},
+		{".Agents/Skills/Review/SKILL.md", true},
 		{"sub/.github/copilot-instructions.md", true},
 		{"sub/.github/instructions/x.md", true},
 		{"sub/.github/prompts/x.md", true},
@@ -113,6 +117,7 @@ func harnessPathCases() []harnessPathCase {
 		{"docs/claude.md.txt", false},
 		{"xAGENTS.md", false},
 		{".claude-old/x", false},
+		{".agents-old/x", false},
 		{".github/hooks-old/x", false},
 		{".github/workflows/ci.yml", false},
 		{".cursorrules.bak", false},
@@ -178,8 +183,8 @@ func TestHasShortNameComponent(t *testing.T) {
 
 func TestHarnessPathsIsACopy(t *testing.T) {
 	first := HarnessPaths()
-	if len(first) != 28 {
-		t.Fatalf("len(HarnessPaths()) = %d, want 28", len(first))
+	if len(first) != 29 {
+		t.Fatalf("len(HarnessPaths()) = %d, want 29", len(first))
 	}
 	want := slices.Clone(first)
 	first[0] = "mutated"
