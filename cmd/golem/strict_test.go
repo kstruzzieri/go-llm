@@ -1128,6 +1128,7 @@ func TestApproveFreshNoteCannotSpoofItsPrompt(t *testing.T) {
 }
 
 func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
+	const secret = "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
 	seedAllScopes := func(sess *replSession) {
 		sess.allowWrite = true
 		sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
@@ -1190,6 +1191,12 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 			wantReason:   "foreign: mcp__docs__fetch",
 		},
 		{
+			name:         "foreign mcp tool redacted in header and rows",
+			record:       &agent.Exposure{Recorded: true, Foreign: true, First: "tool:mcp__docs__" + secret},
+			wantExposure: "exposure: foreign (mcp__docs__[REDACTED_SECRET])",
+			wantReason:   "foreign: mcp__docs__[REDACTED_SECRET]",
+		},
+		{
 			name:         "foreign consult",
 			record:       &agent.Exposure{Recorded: true, Foreign: true, First: "consult"},
 			wantExposure: "exposure: foreign (consult)",
@@ -1234,6 +1241,9 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 			seedAllScopes(sess)
 
 			got := slashOutput(t, sess, "/grants")
+			if strings.Contains(got, secret) {
+				t.Fatal("/grants exposed the synthetic credential")
+			}
 			susp := "suspended (" + tc.wantReason + ")"
 			want := "session grants: 5\n" +
 				tc.wantExposure + "\n" +
@@ -1250,28 +1260,32 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 	}
 
 	t.Run("hostile and secret-bearing exposure reason stays bounded inert and redacted", func(t *testing.T) {
-		secret := "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
 		sess := newExposureSession(t)
 		sess.strictApproval = true
-		seedRecord(t, sess, agent.Exposure{
+		exp := agent.Exposure{
 			Recorded: true,
 			Foreign:  true,
 			First:    "detector:typoglycemia path:" + secret + "\n\x1b[2J\u202e" + strings.Repeat("Z", 10<<10),
-		})
+		}
+		seedRecord(t, sess, exp)
 		sess.grants.grantWithLabel(grantScopeExec, "exec:v3:1", "run_command: go test")
 
 		got := slashOutput(t, sess, "/grants")
+		if strings.Contains(got, secret) {
+			t.Fatal("/grants exposed the synthetic credential")
+		}
 		lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
 		if len(lines) != 3 {
 			t.Fatalf("want 3 lines (count, exposure, grant), got %d:\n%q", len(lines), got)
 		}
-		grantLine := lines[2]
-		requireOneInertLine(t, grantLine)
-		if !strings.Contains(grantLine, "suspended (workspace: detector:typoglycemia path:[REDACTED_SECRET]") {
-			t.Fatalf("grant line missing sanitized/redacted suspended reason: %q", grantLine)
+		const label = "detector:typoglycemia path:[REDACTED_SECRET]"
+		requireOneInertLine(t, lines[1])
+		requireOneInertLine(t, lines[2])
+		if !strings.HasPrefix(lines[1], "exposure: workspace ("+label) || !strings.Contains(lines[2], "suspended (workspace: "+label) {
+			t.Fatal("expected a redacted workspace label in both the exposure header and grant row")
 		}
-		if strings.Contains(grantLine, secret) {
-			t.Fatalf("grant line leaked secret: %q", grantLine)
+		if notice := suspendedNotice(exp); strings.Contains(notice, secret) || !strings.Contains(notice, label) {
+			t.Fatal("approval notice did not redact the workspace label")
 		}
 	})
 }
