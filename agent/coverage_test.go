@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -69,27 +70,41 @@ func TestDispatchEnforcesTimeout(t *testing.T) {
 	}
 }
 
-// routeOutcomeObserver captures the RouteOutcome delivered to OnStep.
-type routeOutcomeObserver struct{ got *provider.RouteOutcome }
+// routeOutcomeObserver captures both routes delivered to OnStep.
+type routeOutcomeObserver struct{ step, response *provider.RouteOutcome }
 
 func (o *routeOutcomeObserver) OnStep(_ context.Context, e StepEvent) error {
-	o.got = e.RouteOutcome
+	o.step, o.response = e.RouteOutcome, e.Response.RouteOutcome
 	return nil
 }
 func (*routeOutcomeObserver) OnToolCall(context.Context, ToolCallEvent) error { return nil }
 func (*routeOutcomeObserver) OnToken(context.Context, TokenEvent) error       { return nil }
 
 func TestStepEventCarriesRouteOutcome(t *testing.T) {
-	outcome := &provider.RouteOutcome{}
+	// A custom caller can report different routes on the step and response.
+	key := provider.ModelKey{Provider: "local", Model: "m"}
+	outcome := &provider.RouteOutcome{ActualModel: key, RouteID: "step"}
+	response := &provider.RouteOutcome{ActualModel: key, RouteID: "response"}
 	mc := &scriptedCaller{responses: []ModelResult{
-		{Response: provider.ChatResponse{Content: "x", Done: true}, RouteOutcome: outcome},
+		{Response: provider.ChatResponse{Content: "x", Done: true, RouteOutcome: response}, RouteOutcome: outcome},
 	}}
 	o := newTestOrchestrator(mc)
 	obs := &routeOutcomeObserver{}
-	if _, err := o.Run(context.Background(), Request{Goal: "q"}, obs); err != nil {
+	res, err := o.Run(context.Background(), Request{Goal: "q"}, obs)
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if obs.got != outcome {
-		t.Fatal("StepEvent.RouteOutcome must carry the captured route outcome")
+	if !reflect.DeepEqual(obs.step, outcome) || !reflect.DeepEqual(obs.response, response) {
+		t.Fatalf("observer routes = %+v, %+v, want %+v, %+v", obs.step, obs.response, outcome, response)
+	}
+	obs.step.ActualModel = provider.ModelKey{}
+	obs.response.ActualModel = provider.ModelKey{}
+	if len(res.Steps) != 1 {
+		t.Fatalf("steps = %d, want 1", len(res.Steps))
+	}
+	for _, route := range []*provider.RouteOutcome{res.Steps[0].RouteOutcome, res.Steps[0].Response.RouteOutcome} {
+		if route == nil || route.ActualModel != key {
+			t.Errorf("recorded route after observer mutation = %+v, want model %v", route, key)
+		}
 	}
 }
