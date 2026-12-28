@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -59,6 +60,7 @@ func inheritableFDs() []int {
 			fds = append(fds, fd)
 		}
 	}
+	slices.Sort(fds)
 	return fds
 }
 
@@ -125,8 +127,7 @@ func TestNativeWiringClearsInheritedDescriptors(t *testing.T) {
 // dials plain "localhost" as 127.0.0.1 and ::1 without resolving it (#665),
 // while "localhost." is a remote destination resolved through the system,
 // as a hosted or LAN provider name is. The proof runs in a fresh child
-// process: this test binary may already hold that socket, marked
-// close-on-exec by an earlier native run().
+// process so its resolver state is independent of earlier native runs.
 func TestNativeWiringLocalhostProvider(t *testing.T) {
 	if os.Getenv("GO_LLM_NATIVE_LOCALHOST_CHILD") == "1" {
 		localhostProviderChild(t)
@@ -178,12 +179,12 @@ func localhostProviderChild(t *testing.T) {
 		if _, err := runOnce(ctx, &out, nil, sess, "hello", nil); err != nil {
 			t.Fatalf("turn: %v\n%s", err, out.String())
 		}
-		// Construction may already have repaired the resolver's socket.
-		t.Logf("inheritable after the localhost. turn: %v", inheritableFDs())
+		before := inheritableFDs()
+		t.Logf("inheritable after the localhost. turn: %v", before)
 		res := invokeTool(ctx, t, sess.tools, "run_command", map[string]any{"argv": []string{"bash", "-c", "printf ok > in.txt"}})
 		t.Logf("run_command:\n%s", res.Content)
-		if fds := inheritableFDs(); len(fds) != 0 {
-			t.Fatalf("native command left inheritable descriptors: %v", fds)
+		if after := inheritableFDs(); !slices.Equal(before, after) {
+			t.Fatalf("native command changed inheritable descriptors: before %v, after %v", before, after)
 		}
 		if _, err := runOnce(ctx, &out, nil, sess, "hello again", nil); err != nil {
 			t.Fatalf("provider turn after native command: %v\n%s", err, out.String())

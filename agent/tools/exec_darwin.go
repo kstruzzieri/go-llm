@@ -165,15 +165,17 @@ const seatbeltNetsrcControl = "com.apple.netsrc"
 const sysprotoControl = 2
 
 // seatbeltRejectInheritableFDs is the shared descriptor audit over macOS's
-// per-process descriptor directory (#576). It marks libSystem's netsrc control
-// socket close-on-exec, preserving the parent's resolver while preventing
-// children from using or disrupting its socket. Every other descriptor is
-// refused, including other kernel controls (a leaked utun socket is IP egress).
+// per-process descriptor directory (#576). It exempts libSystem's netsrc
+// socket because nativeSpawn always excludes non-stdio descriptors in the
+// child (POSIX_SPAWN_CLOEXEC_DEFAULT), even when a host concurrently replaces
+// the recognized socket. The audit leaves parent descriptors and locks intact.
+// Every other inheritable descriptor is refused, including other kernel
+// controls (a leaked utun socket is IP egress).
 func seatbeltRejectInheritableFDs() error {
 	return rejectInheritableFDs("seatbelt", "/dev/fd", netsrcControlSocket(kernelControlID, unix.Getpeername))
 }
 
-// netsrcControlSocket identifies descriptors the audit may mark close-on-exec:
+// netsrcControlSocket identifies resolver sockets the audit may exempt:
 // fd is a kernel control socket (AF_SYSTEM/AF_SYS_CONTROL, hence
 // SYSPROTO_CONTROL) connected to the netsrc control, whose id is
 // resolved at most once per audit. A family match alone is never enough,

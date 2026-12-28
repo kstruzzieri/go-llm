@@ -319,8 +319,10 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 	if capProbeStore != nil {
 		mrOpts = append(mrOpts, provider.WithCapabilityProbeStore(capProbeStore))
 	}
+	binder := evidenceBinder(effCfg)
+	mrOpts = append(mrOpts, provider.WithEvidenceBindings(binder))
 	if opts.EvidenceLog != nil {
-		mrOpts = append(mrOpts, provider.WithEvidenceLog(opts.EvidenceLog, evidenceBinder(effCfg)))
+		mrOpts = append(mrOpts, provider.WithEvidenceLog(opts.EvidenceLog, binder))
 	}
 	if capProbeStore != nil || opts.EvidenceLog != nil {
 		mrOpts = append(mrOpts, provider.WithCapabilityProber(factory))

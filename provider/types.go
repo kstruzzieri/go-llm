@@ -790,6 +790,11 @@ type RouteOutcome struct {
 	// Shadow / Enforce modes. See ScoreBreakdown's docs for read-time
 	// semantics.
 	ScoreBreakdown *ScoreBreakdown `json:"score_breakdown,omitempty"`
+
+	// SelfReview reports whether the model that served the request (or the
+	// planned model when no attempt succeeded) matched an authoring model in
+	// RoutingRequest.AuthorModels (#847).
+	SelfReview bool `json:"self_review,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

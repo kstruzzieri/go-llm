@@ -88,19 +88,23 @@ func unwrapAdmissionError(err error) error {
 // It is the result of Router.Route() and the entry point for executing
 // routed requests against a provider.
 type RoutePlan struct {
-	Kind      RouteKind
-	Provider  Provider
-	Model     string
-	Profile   *ModelProfile
-	Request   RoutingRequest // immutable normalized request snapshot
-	Score     float64
-	Budget    BudgetResult
-	Fallbacks []RoutePlan
-	Reason    string
-	Degraded  bool
-	wasSticky bool             // internal: propagated to RouteOutcome
-	recorder  RouteRecorder    // internal: set by Router
-	feedback  *RoutingFeedback // internal: set by Router via SetFeedback; nil = no recording
+	Kind            RouteKind
+	Provider        Provider
+	Model           string
+	Profile         *ModelProfile
+	Request         RoutingRequest // immutable normalized request snapshot
+	Score           float64
+	Budget          BudgetResult
+	Fallbacks       []RoutePlan
+	Reason          string
+	Degraded        bool
+	SelfReview      bool                    // true when this candidate matches RoutingRequest.AuthorModels (#847)
+	refusedFallback *SelfReviewRefusedError // internal: execution-time fallback truncated under SelfReviewRefuse (#847)
+	wasSticky       bool                    // internal: propagated to RouteOutcome
+	recorder        RouteRecorder           // internal: set by Router
+	feedback        *RoutingFeedback        // internal: set by Router via SetFeedback; nil = no recording
+
+	selfReviewFallbackNotice func(ModelKey)
 
 	// admission is the slot-admission seam (#400). nil = ungoverned
 	// Router (no slot source): every bracket is a no-op. Stamped by
@@ -155,6 +159,20 @@ func (rp *RoutePlan) String() string {
 	return fmt.Sprintf("%s/%s (score=%.2f, budget=%s, fallbacks=%d): %s",
 		rp.Profile.Key.Provider, rp.Model, rp.Score,
 		rp.Budget.Decision, len(rp.Fallbacks), rp.Reason)
+}
+
+// SetSelfReviewFallbackNotice registers a synchronous notification for each
+// self-review fallback about to serve a chat or generation request. It runs
+// after destination and slot admission, before provider contact. Passing nil
+// disables notifications. Configure the plan before executing it.
+func (rp *RoutePlan) SetSelfReviewFallbackNotice(notice func(ModelKey)) {
+	rp.selfReviewFallbackNotice = notice
+}
+
+func (rp *RoutePlan) notifySelfReviewFallback(fb *RoutePlan) {
+	if fb.SelfReview && rp.selfReviewFallbackNotice != nil {
+		rp.selfReviewFallbackNotice(fb.Profile.Key)
+	}
 }
 
 // SetRecorder sets the internal route recorder. This is called by the Router
@@ -353,6 +371,10 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 		rp.recordFailure(rp.Profile.Key, err)
 
 		for i, fb := range rp.Fallbacks {
+			if rp.Request.SelfReviewPolicy == SelfReviewRefuse && fb.SelfReview {
+				err = rp.selfReviewFallbackError(fb, err)
+				break
+			}
 			fbReq := fb.buildChatRequest(false)
 			// Destination bind (#477): terminal like the admission errors
 			// below — stop the walk without contacting the denied fallback.
@@ -369,6 +391,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 				break
 			}
 			defer fbRelease()
+			rp.notifySelfReviewFallback(&fb)
 			rp.lastChatReq, rp.hasLastChatReq = fbReq, true
 			fbStart := time.Now()
 			resp, err = fb.Provider.Chat(fbCtx, fbReq)
@@ -385,6 +408,11 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 			}
 			// Non-infrastructure error (incl. cancellation) — stop trying.
 			break
+		}
+		if err != nil && IsInfrastructureError(err) && rp.refusedFallback != nil {
+			refusal := *rp.refusedFallback
+			refusal.PrimaryClass = ErrorClassOf(err)
+			err = &refusal
 		}
 	}
 
@@ -529,7 +557,12 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 
 		// Only attempt fallback if no user-visible content was delivered.
 		if !delivered {
+			var lastFbCallbackErr error
 			for i, fb := range rp.Fallbacks {
+				if rp.Request.SelfReviewPolicy == SelfReviewRefuse && fb.SelfReview {
+					err = rp.selfReviewFallbackError(fb, err)
+					break
+				}
 				fbReq := fb.buildChatRequest(true)
 				// Destination bind (#477): terminal, no contact (§4).
 				fbCtx, fbBindErr := rp.bindDestination(ctx, fb.Profile.Key)
@@ -545,6 +578,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 					break
 				}
 				defer fbRelease()
+				rp.notifySelfReviewFallback(&fb)
 				delivered = false
 				fbStart := time.Now()
 				fbStreamDone := false
@@ -612,7 +646,13 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 					}
 					continue
 				}
+				lastFbCallbackErr = fbCallbackErr
 				break
+			}
+			if !delivered && lastFbCallbackErr == nil && err != nil && IsInfrastructureError(err) && rp.refusedFallback != nil {
+				refusal := *rp.refusedFallback
+				refusal.PrimaryClass = ErrorClassOf(err)
+				err = &refusal
 			}
 		}
 	}
@@ -666,6 +706,10 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 		rp.recordFailure(rp.Profile.Key, err)
 
 		for i, fb := range rp.Fallbacks {
+			if rp.Request.SelfReviewPolicy == SelfReviewRefuse && fb.SelfReview {
+				err = rp.selfReviewFallbackError(fb, err)
+				break
+			}
 			fbReq := fb.buildGenerateRequest(false)
 			// Destination bind (#477): terminal, no contact.
 			fbCtx, fbBindErr := rp.bindDestination(ctx, fb.Profile.Key)
@@ -679,6 +723,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 				break
 			}
 			defer fbRelease()
+			rp.notifySelfReviewFallback(&fb)
 			fbStart := time.Now()
 			resp, err = fb.Provider.Generate(fbCtx, fbReq)
 			fbRelease()
@@ -693,6 +738,11 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 				continue
 			}
 			break
+		}
+		if err != nil && IsInfrastructureError(err) && rp.refusedFallback != nil {
+			refusal := *rp.refusedFallback
+			refusal.PrimaryClass = ErrorClassOf(err)
+			err = &refusal
 		}
 	}
 
@@ -801,7 +851,12 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 
 		// Only attempt fallback if no user-visible content was delivered.
 		if !delivered {
+			var lastFbCallbackErr error
 			for i, fb := range rp.Fallbacks {
+				if rp.Request.SelfReviewPolicy == SelfReviewRefuse && fb.SelfReview {
+					err = rp.selfReviewFallbackError(fb, err)
+					break
+				}
 				fbReq := fb.buildGenerateRequest(true)
 				// Destination bind (#477): terminal, no contact (§4).
 				fbCtx, fbBindErr := rp.bindDestination(ctx, fb.Profile.Key)
@@ -817,6 +872,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 					break
 				}
 				defer fbRelease()
+				rp.notifySelfReviewFallback(&fb)
 				delivered = false
 				fbStart := time.Now()
 				fbStreamDone := false
@@ -883,7 +939,13 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 					}
 					continue
 				}
+				lastFbCallbackErr = fbCallbackErr
 				break
+			}
+			if !delivered && lastFbCallbackErr == nil && err != nil && IsInfrastructureError(err) && rp.refusedFallback != nil {
+				refusal := *rp.refusedFallback
+				refusal.PrimaryClass = ErrorClassOf(err)
+				err = &refusal
 			}
 		}
 	}
@@ -1104,10 +1166,40 @@ func (rp *RoutePlan) recordResult(err error, attempts []RouteAttempt, outcome *R
 // fallbacksUsed populates the RouteOutcome.FallbacksUsed output field only;
 // callers must pass the count of fallbacks that actually served (zero if
 // the primary served or if every attempt failed).
+func (rp *RoutePlan) selfReviewFallbackError(fb RoutePlan, primaryErr error) *SelfReviewRefusedError {
+	var cand ModelIdentity
+	if fb.Profile != nil {
+		cand = ModelIdentity{
+			Key:    fb.Profile.Key,
+			Model:  fb.Profile.Key.Model,
+			Digest: fb.Profile.Digest,
+		}
+	} else {
+		cand = ModelIdentity{Model: fb.Model}
+	}
+	var author ModelIdentity
+	if matched, ok := MatchModelIdentity(cand, rp.Request.AuthorModels); ok {
+		author = matched
+	}
+	return &SelfReviewRefusedError{
+		Candidate:     cand,
+		Author:        author,
+		UseCase:       rp.Request.UseCase,
+		Chain:         slices.Clone(rp.Request.PreferredChain),
+		Model:         rp.Request.Model,
+		AfterFallback: true,
+		PrimaryClass:  ErrorClassOf(primaryErr),
+	}
+}
+
 func (rp *RoutePlan) buildOutcome(fallbacksUsed int, attempts []RouteAttempt) *RouteOutcome {
 	actualKey := rp.Profile.Key
 	if n := len(attempts); n > 0 && attempts[n-1].Status == AttemptStatusSucceeded {
 		actualKey = attempts[n-1].Key
+	}
+	selfReview := rp.SelfReview
+	if fallbacksUsed > 0 && fallbacksUsed <= len(rp.Fallbacks) {
+		selfReview = rp.Fallbacks[fallbacksUsed-1].SelfReview
 	}
 	out := &RouteOutcome{
 		PlannedModel:  rp.Profile.Key,
@@ -1119,6 +1211,7 @@ func (rp *RoutePlan) buildOutcome(fallbacksUsed int, attempts []RouteAttempt) *R
 		Reason:        rp.Reason,
 		RouteID:       newRouteIDWithWarn(rp.feedbackWarn, rp.feedbackLogger),
 		Attempts:      attempts,
+		SelfReview:    selfReview,
 	}
 	if rp.scoreBreakdown != nil {
 		out.ScoreBreakdown = publicScoreBreakdown(rp.scoreBreakdown, rp.builtUnderMode, rp.feedbackStatus)

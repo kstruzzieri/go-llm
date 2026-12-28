@@ -17,7 +17,7 @@ func TestPurposeLabelTable(t *testing.T) {
 		metadata       bool
 	}{
 		{"agent", "chat", false}, {"coding", "code delegation", false},
-		{"planning", "planning", false}, {"summarize", "summaries", false},
+		{"planning", "planning", false}, {"code-review", "code review", false}, {"summarize", "summaries", false},
 		{"embedding", "embeddings", false}, {"route", "routing", false},
 		{"rerank", "reranking", false}, {"verify", "verification", false},
 		{"extract", "extraction", false}, {"approval", "approval checks", false},
