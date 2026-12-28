@@ -174,6 +174,82 @@ var ErrContentDenied = errors.New("provider: request content denied: configured 
 // when a provider backend rejects the request's credentials (HTTP 401 or 403).
 var ErrCredentialsRejected = errors.New("provider: credentials rejected")
 
+// ErrSelfReviewRefused is matched via errors.Is by SelfReviewRefusedError when
+// RoutingRequest.SelfReviewPolicy is SelfReviewRefuse and normal candidate
+// selection (or an execution-time fallback) lands on an authoring model (#847).
+var ErrSelfReviewRefused = errors.New("router: self-review refused")
+
+// SelfReviewRefusedError describes why a review route was refused under
+// SelfReviewRefuse (#847). Its message uses sanitized model keys and bounded
+// error classes and never includes raw provider error bodies.
+type SelfReviewRefusedError struct {
+	Candidate     ModelIdentity
+	Author        ModelIdentity
+	UseCase       string
+	Chain         []string
+	Model         string
+	AfterFallback bool
+	PrimaryClass  ErrorClass
+}
+
+// Unwrap exposes ErrSelfReviewRefused for errors.Is checks.
+func (e *SelfReviewRefusedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return ErrSelfReviewRefused
+}
+
+// Error implements the error interface with bounded, sanitized identifiers.
+func (e *SelfReviewRefusedError) Error() string {
+	if e == nil {
+		return ErrSelfReviewRefused.Error()
+	}
+	cand := formatRefusalIdentity(e.Candidate)
+	auth := formatRefusalIdentity(e.Author)
+	var b strings.Builder
+	if e.AfterFallback {
+		b.WriteString("router: self-review refused after fallback")
+		if e.PrimaryClass != "" {
+			fmt.Fprintf(&b, " (primary error: %s)", e.PrimaryClass)
+		}
+		fmt.Fprintf(&b, ": fallback %s matches authoring model %s", cand, auth)
+	} else {
+		fmt.Fprintf(&b, "router: self-review refused: candidate %s matches authoring model %s", cand, auth)
+	}
+	if e.UseCase != "" {
+		b.WriteString(", use_case=")
+		b.WriteString(strconv.QuoteToASCII(e.UseCase))
+	}
+	if e.Model != "" {
+		b.WriteString(", model=")
+		b.WriteString(strconv.QuoteToASCII(e.Model))
+	}
+	if len(e.Chain) > 0 {
+		const maxChainShown = 3
+		shown := min(len(e.Chain), maxChainShown)
+		parts := make([]string, 0, shown+1)
+		for _, sel := range e.Chain[:shown] {
+			parts = append(parts, strconv.QuoteToASCII(sel))
+		}
+		if len(e.Chain) > shown {
+			parts = append(parts, fmt.Sprintf("+%d more", len(e.Chain)-shown))
+		}
+		fmt.Fprintf(&b, ", chain=[%s]", strings.Join(parts, ", "))
+	}
+	return b.String()
+}
+
+func formatRefusalIdentity(id ModelIdentity) string {
+	if id.Key.Provider != "" || id.Key.Model != "" {
+		return refusalKey(id.Key)
+	}
+	if id.Model != "" {
+		return strconv.QuoteToASCII(id.Model)
+	}
+	return `""`
+}
+
 // ---------------------------------------------------------------------------
 // BreakerState
 // ---------------------------------------------------------------------------

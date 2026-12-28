@@ -30,6 +30,10 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 	}
 	r.mu.RUnlock()
 
+	if req.SelfReviewPolicy == SelfReviewRefuse && len(req.AuthorModels) > 0 {
+		return r.routeChainRefuse(ctx, req)
+	}
+
 	working := make([]scoredCandidate, 0, len(req.PreferredChain))
 	truncatable := make([]scoredCandidate, 0)
 
@@ -211,6 +215,192 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 	return plan, nil
 }
 
+// routeChainRefuse implements chain-first routing when SelfReviewPolicy is
+// SelfReviewRefuse and AuthorModels is non-empty (#847). It walks
+// PreferredChain step by step so a primary candidate matching AuthorModels is
+// refused immediately with zero unnecessary metadata lookups or capability
+// probes and without silently downgrading to later chain entries or the
+// Recommend safety-net tail. When a non-author primary succeeds and a later
+// fallback matches AuthorModels, the fallback list is truncated before that
+// authoring fallback and plan.refusedFallback is recorded so execution-time
+// fallback fails closed with ErrSelfReviewRefused.
+func (r *Router) routeChainRefuse(ctx context.Context, req RoutingRequest) (*RoutePlan, error) {
+	maxFb := max(r.defaultOpts.maxFallbacks, 0)
+	snap := r.buildFeedbackSnapshot(ctx, nil, req.UseCase)
+	working := make([]scoredCandidate, 0, min(len(req.PreferredChain), 1+maxFb))
+	var truncatable []scoredCandidate
+	var lookupErrs []error
+	var chainRefused, tailRefused []scoredCandidate
+	var refusedFallback *SelfReviewRefusedError
+
+	seen := make(map[ModelKey]bool)
+	chainSeenForTail := make(map[ModelKey]bool)
+	blocked := make(map[ModelKey]bool)
+	breakerCount, budgetCount := 0, 0
+	resolvedAny := false
+	stoppedAtAuthorFallback := false
+
+	for _, selector := range req.PreferredChain {
+		if len(working) >= 1+maxFb {
+			break
+		}
+		if key, ok := parseModelSelector(selector); ok && seen[key] {
+			continue
+		}
+		resolved, diags, err := r.resolveSelectorCandidates(ctx, req, selector, "")
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, cErr
+		}
+		if errors.As(err, &refusedFallback) {
+			if len(working) == 0 {
+				return nil, refusedFallback
+			}
+			refusedFallback.AfterFallback = true
+			stoppedAtAuthorFallback = true
+			break
+		}
+		if err != nil {
+			r.recordChainLookupFailure(selector, err)
+			lookupErrs = append(lookupErrs, fmt.Errorf("chain entry %q: %w", selector, err))
+			continue
+		}
+		lookupErrs = append(lookupErrs, diags...)
+		if terminalErr := capabilityResolutionTerminalError(lookupErrs); terminalErr != nil {
+			return nil, terminalErr
+		}
+
+		r.markChainSeenForTail(chainSeenForTail, resolved, req)
+		snap.readCandidates(ctx, r, resolved, req.UseCase)
+
+		stepSurvivors := r.scoreChainStep(ctx, resolved, req, snap)
+		for _, sc := range stepSurvivors {
+			if seen[sc.profile.Key] {
+				continue
+			}
+			if !sc.bd.capabilityGate {
+				continue
+			}
+			resolvedAny = true
+			seen[sc.profile.Key] = true
+			if math.IsInf(sc.bd.breakerPenalty, -1) {
+				breakerCount++
+				blocked[sc.profile.Key] = true
+				continue
+			}
+			switch sc.budget.Decision {
+			case BudgetOK:
+				if author, matched := r.matchesAuthorProfile(sc.profile, req.AuthorModels); matched {
+					refusal := &SelfReviewRefusedError{
+						Candidate: r.identityForProfile(sc.profile),
+						Author:    author,
+						UseCase:   req.UseCase,
+						Chain:     slices.Clone(req.PreferredChain),
+						Model:     req.Model,
+					}
+					if len(working) == 0 {
+						return nil, refusal
+					}
+					refusal.AfterFallback = true
+					refusedFallback = refusal
+					stoppedAtAuthorFallback = true
+				} else {
+					working = append(working, sc)
+				}
+			case BudgetTruncate:
+				truncatable = append(truncatable, sc)
+			case BudgetReject:
+				budgetCount++
+				chainRefused = append(chainRefused, sc)
+			}
+			if stoppedAtAuthorFallback || len(working) >= 1+maxFb {
+				break
+			}
+		}
+		if stoppedAtAuthorFallback {
+			break
+		}
+	}
+
+	if !stoppedAtAuthorFallback && !req.StrictChain && len(working) < 1+maxFb {
+		tp, tailDiags, terr := r.recommendTailProfiles(ctx, req, chainSeenForTail)
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, cErr
+		}
+		if errors.As(terr, &refusedFallback) {
+			if len(working) == 0 {
+				return nil, refusedFallback
+			}
+			refusedFallback.AfterFallback = true
+		} else if terr == nil {
+			lookupErrs = append(lookupErrs, tailDiags...)
+			if terminalErr := capabilityResolutionTerminalError(lookupErrs); terminalErr != nil {
+				return nil, terminalErr
+			}
+			snap.readCandidates(ctx, r, tp, req.UseCase)
+			tail, refused, tailBlocked := r.scoreRecommendTail(ctx, tp, req, seen, snap)
+			tailRefused = refused
+			maps.Copy(blocked, tailBlocked)
+			for _, sc := range tail {
+				if author, matched := r.matchesAuthorProfile(sc.profile, req.AuthorModels); matched {
+					refusal := &SelfReviewRefusedError{
+						Candidate: r.identityForProfile(sc.profile),
+						Author:    author,
+						UseCase:   req.UseCase,
+						Chain:     slices.Clone(req.PreferredChain),
+						Model:     req.Model,
+					}
+					if len(working) == 0 {
+						return nil, refusal
+					}
+					refusal.AfterFallback = true
+					refusedFallback = refusal
+					break
+				}
+				working = append(working, sc)
+				if len(working) >= 1+maxFb {
+					break
+				}
+			}
+		}
+	}
+
+	if cErr := ctx.Err(); cErr != nil {
+		return nil, cErr
+	}
+	if terminalErr := capabilityResolutionTerminalError(lookupErrs); terminalErr != nil {
+		return nil, terminalErr
+	}
+
+	if len(working) == 0 {
+		if len(truncatable) > 0 {
+			sortScoredCandidates(truncatable, r.warmth)
+			plan, buildErr := r.buildPlan(truncatable[0], nil, req, false /* not sticky */, snap)
+			if buildErr != nil {
+				return nil, ErrNoViableCandidate
+			}
+			plan.Degraded = true
+			return plan, ErrBudgetAdaptationRequired
+		}
+		return nil, withBudgetRefusals(r.classifyChainExhaustion(resolvedAny, breakerCount, budgetCount, lookupErrs),
+			chainRefused, tailRefused, blocked)
+	}
+
+	fbCount := min(maxFb, len(working)-1)
+	var fallbacks []scoredCandidate
+	if fbCount > 0 {
+		fallbacks = working[1 : 1+fbCount]
+	}
+
+	plan, err := r.buildPlan(working[0], fallbacks, req, false /* not sticky */, snap)
+	if err != nil {
+		return nil, fmt.Errorf("router: %w", err)
+	}
+	if refusedFallback != nil && plan.refusedFallback == nil && len(plan.Fallbacks) < maxFb {
+		plan.refusedFallback = refusedFallback
+	}
+	return plan, nil
+}
+
 // resolveChainEntry parses a chain selector and returns profiles via the
 // existing ModelRegistry.Lookup / LookupAny paths, mirroring the selector
 // semantics already implemented in Router.resolveCandidates.
@@ -275,10 +465,11 @@ func (r *Router) scoreChainStep(ctx context.Context, profiles []*ModelProfile, r
 		if r.availableRAM > 0 && profile.Resources.RAMRequired > r.availableRAM {
 			continue
 		}
-		budget := r.tokenBudget.Validate(req, profile)
+		evalProfile := r.withSkippedAuthorToolCallIfApplicable(ctx, profile, req)
+		budget := r.tokenBudget.Validate(req, evalProfile)
 		breaker := r.getOrCreateBreaker(profile.Key.Provider)
 		cf := snap.lookup(FeedbackKey{Provider: profile.Key.Provider, Model: profile.Key.Model, UseCase: req.UseCase})
-		bd := scoreCandidate(profile, req, budget, r.warmth, cf, breaker)
+		bd := scoreCandidate(evalProfile, req, budget, r.warmth, cf, breaker)
 
 		neutralBD := scoreBreakdownWithNeutralFeedback(bd)
 		bd.scoreWithoutFeedback = computeWeightedScore(neutralBD, req.UseCase, baseActive, customWeights)
@@ -341,10 +532,10 @@ func (r *Router) recommendTailProfiles(ctx context.Context, req RoutingRequest, 
 	// probe I/O runs here, before routeChain's snap.readCandidates call on
 	// the tail profiles, preserving feedback-snapshot purity. Probe
 	// diagnostics bubble to routeChain, which joins them into lookupErrs.
-	all, diags, err := r.recommendWithToolCallResolution(ctx, RecommendOpts{
+	all, diags, err := r.recommendWithToolCallResolutionForRequest(ctx, RecommendOpts{
 		AvailableRAM: r.availableRAM,
 		PreferWarm:   req.PreferWarm,
-	}, req.RequiredCaps)
+	}, req)
 	if err != nil {
 		return nil, nil, err
 	}

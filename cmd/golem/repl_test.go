@@ -2602,6 +2602,7 @@ func TestTurnLinesCorpus(t *testing.T) {
 		{turnTraceLine, "warning: trace not written: ", "the trace file could not be written"},
 		{turnErrorLine, "error: ", "the run failed"},
 		{turnSessionNotSavedLine, "warning: ", "the session could not be saved"},
+		{turnAuthorSaveLine, "warning: ", "session authors could not be saved"},
 		{turnSessionRefreshLine, "warning: session state not refreshed: ", "the saved session could not be reloaded"},
 	} {
 		for _, c := range hostileCorpus() {

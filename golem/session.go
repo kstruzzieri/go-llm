@@ -365,7 +365,7 @@ func (r *Runtime) secureThreadStore(store *threadStore) {
 	if store.db == nil {
 		return
 	}
-	if err := memory.SecureDBFiles(store.path); err != nil {
+	if err := memory.SecureResolvedDBFiles(store.path); err != nil {
 		r.reportWarning(&SessionHardeningWarning{Err: fmt.Errorf("golem: secure session database: %w", err)})
 	}
 }
@@ -606,7 +606,7 @@ func (r *Runtime) threadStore(ctx context.Context) (*threadStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := memory.OpenHardenedDB(ctx, path)
+	db, disk, err := memory.OpenHardenedDBDisk(ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("golem: open session database: %w", err)
 	}
@@ -614,14 +614,14 @@ func (r *Runtime) threadStore(ctx context.Context) (*threadStore, error) {
 	if err != nil {
 		_ = db.Close()
 		// Best-effort: migrations may have created loose sidecars before failing.
-		_ = memory.SecureDBFiles(path)
+		_ = memory.SecureResolvedDBFiles(disk)
 		return nil, fmt.Errorf("golem: init session store: %w", err)
 	}
-	if err := memory.SecureDBFiles(path); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("golem: secure session database: %w", err)
 	}
-	r.sessions = &threadStore{db: db, path: path, store: store}
+	r.sessions = &threadStore{db: db, path: disk, store: store}
 	return r.sessions, nil
 }
 

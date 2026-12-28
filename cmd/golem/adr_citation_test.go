@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -65,6 +66,11 @@ func TestADRCitationsResolve(t *testing.T) {
 		body, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		// Both patterns require a literal prefix. Avoid splitting and
+		// running two regexps per line in files with neither prefix.
+		if !bytes.Contains(body, []byte("ADR")) && !bytes.Contains(body, []byte("adr/")) {
+			return nil
 		}
 		for i, line := range strings.Split(string(body), "\n") {
 			for _, match := range adrNumber.FindAllStringSubmatch(line, -1) {

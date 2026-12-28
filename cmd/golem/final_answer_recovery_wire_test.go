@@ -1,16 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -372,4 +380,285 @@ func TestFinalAnswerRecoveryWire_NextTurnReplaysOnlyTheAnswer(t *testing.T) {
 	if !slices.Equal(history, want[:2]) {
 		t.Errorf("second goal's trace history = %+v, want %+v", history, want[:2])
 	}
+}
+
+// twoModelRecoveryHarness wires two mock servers into one
+// models.json where the chat-only model ("fast/fast-chat") sits ahead of the
+// tool-capable reasoning model ("reasoner/reasoner-agent") in the agent chain.
+// An empty reasonerFormat selects native Ollama.
+func twoModelRecoveryHarness(
+	t *testing.T,
+	reasonerFormat string,
+	reasonerHandler func(call int, req wireRequest, w http.ResponseWriter, r *http.Request),
+) (configPath, root string, reasonerReqs, fastReqs func() []wireRequest, cfg *config.Config) {
+	t.Helper()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var fastMu sync.Mutex
+	var fastSeen []wireRequest
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"fast-chat"}]}`)
+		case "/v1/chat/completions":
+			var req wireRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			fastMu.Lock()
+			fastSeen = append(fastSeen, req)
+			fastMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			for _, chunk := range sseAnswer("WRONG_FAST_MODEL") {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+			}
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fastSrv.Close)
+
+	var reasonerMu sync.Mutex
+	var reasonerSeen []wireRequest
+	reasonerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"reasoner-agent"}]}`)
+		case "/api/tags":
+			_, _ = io.WriteString(w, `{"models":[{"name":"reasoner-agent"}]}`)
+		case "/api/show":
+			_, _ = io.WriteString(w, `{"details":{"family":"qwen3","parameter_size":"8B"},"capabilities":["completion","tools"]}`)
+		case "/api/chat", "/v1/chat/completions":
+			var req wireRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			reasonerMu.Lock()
+			call := len(reasonerSeen)
+			reasonerSeen = append(reasonerSeen, req)
+			reasonerMu.Unlock()
+			reasonerHandler(call, req, w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(reasonerSrv.Close)
+
+	root = t.TempDir()
+	configPath = filepath.Join(t.TempDir(), "models.json")
+	reasonerConfig, err := json.Marshal(config.ProviderConfig{
+		BaseURL: reasonerSrv.URL, APIFormat: reasonerFormat, Timeout: config.Duration{Duration: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configJSON := fmt.Sprintf(`{
+  "providers": {
+    "fast": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
+    "reasoner": %s
+  },
+  "models": {
+    "fast-role": {
+      "name": "fast-chat",
+      "provider": "fast",
+      "type": "dense",
+      "context_window": 32768,
+      "capabilities": ["chat", "generate", "stream"],
+      "fallbacks": ["reasoner-role"]
+    },
+    "reasoner-role": {
+      "name": "reasoner-agent",
+      "provider": "reasoner",
+      "type": "dense",
+      "context_window": 32768,
+      "capabilities": ["chat", "generate", "stream", "tool_call"]
+    }
+  },
+  "defaults": {"agent": "fast-role"}
+}`, fastSrv.URL, reasonerConfig)
+	if err := os.WriteFile(configPath, []byte(configJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	return configPath, root,
+		func() []wireRequest {
+			reasonerMu.Lock()
+			defer reasonerMu.Unlock()
+			return append([]wireRequest(nil), reasonerSeen...)
+		},
+		func() []wireRequest {
+			fastMu.Lock()
+			defer fastMu.Unlock()
+			return append([]wireRequest(nil), fastSeen...)
+		},
+		loadedCfg
+}
+
+func writeSSEChunks(w http.ResponseWriter, chunks []string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	for _, chunk := range chunks {
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+func TestFinalAnswerRecoveryWire_TwoModelPreferredChainPin(t *testing.T) {
+	t.Run("recovered from reasoning model without contacting chat-only model", func(t *testing.T) {
+		configPath, root, reasonerReqs, fastReqs, _ := twoModelRecoveryHarness(t, "openai-compat", func(call int, req wireRequest, w http.ResponseWriter, _ *http.Request) {
+			if call == 0 {
+				writeSSEChunks(w, sseReasoning(recoveryReasoning))
+				return
+			}
+			if !req.endsWithNudge() {
+				http.Error(w, "expected recovery nudge", http.StatusBadRequest)
+				return
+			}
+			writeSSEChunks(w, sseAnswer("PELICAN"))
+		})
+		stdout, stderr, err := runRecoveryOneShot(t, configPath, root)
+		if err != nil {
+			t.Fatalf("run: %v\nstderr:\n%s", err, stderr)
+		}
+		if stdout != "PELICAN\n" {
+			t.Errorf("stdout = %q, want %q", stdout, "PELICAN\n")
+		}
+		if got := len(fastReqs()); got != 0 {
+			t.Fatalf("fast/fast-chat received %d chat requests, want 0", got)
+		}
+		assertRecoveryRequests(t, reasonerReqs())
+	})
+
+	t.Run("Ollama reasoning stream ends without Done", func(t *testing.T) {
+		configPath, root, reasonerReqs, fastReqs, _ := twoModelRecoveryHarness(t, "", func(call int, _ wireRequest, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			if call == 0 {
+				// Clean EOF after a reasoning delta, with no terminal chunk.
+				_, _ = fmt.Fprintln(w, `{"model":"reasoner-agent","message":{"role":"assistant","thinking":"PELICAN"},"done":false}`)
+				return
+			}
+			_, _ = fmt.Fprintln(w, `{"model":"reasoner-agent","message":{"role":"assistant","content":"PELICAN"},"done":true,"done_reason":"stop"}`)
+		})
+		stdout, stderr, err := runRecoveryOneShot(t, configPath, root)
+		if err != nil {
+			t.Fatalf("run: %v\nstderr:\n%s", err, stderr)
+		}
+		if stdout != "PELICAN\n" || len(fastReqs()) != 0 {
+			t.Errorf("stdout = %q, chat-only requests = %d, want PELICAN and no chat-only requests", stdout, len(fastReqs()))
+		}
+		assertRecoveryRequests(t, reasonerReqs())
+	})
+
+	t.Run("reasoning model 503 slot refusal ends cleanly via empty-answer path", func(t *testing.T) {
+		for _, format := range []string{"text", "json"} {
+			t.Run(format, func(t *testing.T) {
+				configPath, root, reasonerReqs, fastReqs, _ := twoModelRecoveryHarness(t, "openai-compat", func(call int, _ wireRequest, w http.ResponseWriter, _ *http.Request) {
+					if call == 0 {
+						writeSSEChunks(w, sseReasoning(recoveryReasoning))
+						return
+					}
+					http.Error(w, "no slot available", http.StatusServiceUnavailable)
+				})
+				var extra []string
+				if format == "json" {
+					extra = append(extra, "-output-format", "json")
+				}
+				stdout, stderr, err := runRecoveryOneShot(t, configPath, root, extra...)
+				if got := exitCodeFor(err); got != 1 {
+					t.Fatalf("exit = %d (%v), want 1\nstdout:\n%s\nstderr:\n%s", got, err, stdout, stderr)
+				}
+				if got := len(fastReqs()); got != 0 {
+					t.Fatalf("fast/fast-chat received %d chat requests, want 0", got)
+				}
+				assertRecoveryRequests(t, reasonerReqs())
+				if format == "text" {
+					if stdout != "" {
+						t.Errorf("stdout = %q, want empty", stdout)
+					}
+					if !hasLinePrefix(stderr, "no answer · ") {
+						t.Errorf("stderr lacks empty-answer footer:\n%s", stderr)
+					}
+					return
+				}
+				_, results := splitMachineLines(t, stdout)
+				if len(results) != 1 {
+					t.Fatalf("result records = %d, want 1\nstdout:\n%s", len(results), stdout)
+				}
+				rec := results[0]
+				var status, answer, stop, model string
+				for key, dst := range map[string]*string{"status": &status, "answer": &answer, "stopReason": &stop, "model": &model} {
+					if err := json.Unmarshal(rec[key], dst); err != nil {
+						t.Fatalf("record %s = %s: %v", key, rec[key], err)
+					}
+				}
+				if status != "error" || answer != "" || stop != "completed" || model != "reasoner/reasoner-agent" {
+					t.Errorf("record status=%q answer=%q stopReason=%q model=%q, want error / \"\" / completed / reasoner/reasoner-agent",
+						status, answer, stop, model)
+				}
+				var recErr struct{ Code string }
+				if err := json.Unmarshal(rec["error"], &recErr); err != nil || recErr.Code != "empty_answer" {
+					t.Errorf("record error = %s, want code empty_answer", rec["error"])
+				}
+			})
+		}
+	})
+
+	t.Run("caller context cancellation propagates through chainModelCaller", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, _, _, fastReqs, cfg := twoModelRecoveryHarness(t, "openai-compat", func(call int, _ wireRequest, w http.ResponseWriter, r *http.Request) {
+			if call == 0 {
+				writeSSEChunks(w, sseReasoning(recoveryReasoning))
+				return
+			}
+			cancel()
+			<-r.Context().Done()
+		})
+		bundle, err := providerbootstrap.New(context.Background(), providerbootstrap.Options{Config: cfg})
+		if err != nil {
+			t.Fatalf("providerbootstrap.New: %v", err)
+		}
+		defer func() { _ = bundle.Close() }()
+
+		caller := newActiveChainCaller(bundle.Router, chainPlan{
+			chain:   []string{"fast/fast-chat", "reasoner/reasoner-agent"},
+			useCase: "agent",
+		})
+		o := agent.New(caller, agent.ContextManager{})
+		_, err = o.Run(ctx, agent.Request{
+			Goal:                      "what is the code word?",
+			Tools:                     []agent.Tool{stubReadOnlyTool{}},
+			MaxSteps:                  5,
+			RecoverThinkingOnlyAnswer: true,
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", err)
+		}
+		if got := len(fastReqs()); got != 0 {
+			t.Errorf("fast/fast-chat received %d chat requests, want 0", got)
+		}
+	})
+}
+
+type stubReadOnlyTool struct{}
+
+func (stubReadOnlyTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{Name: "noop", Parameters: json.RawMessage(`{}`)}
+}
+func (stubReadOnlyTool) Effect() agent.Effect {
+	return agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever}
+}
+func (stubReadOnlyTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	return agent.ToolResult{Content: "ok"}, nil
 }

@@ -93,14 +93,14 @@ func projectContextStatus(sess *replSession) string {
 	published := "not published"
 	if sess.publishedProjectKey != "" {
 		published = "an earlier context is still published"
-		if s != nil && len(s.docs) > 0 && sess.publishedProjectKey == s.grantKey {
+		if s != nil && s.hasContent() && sess.publishedProjectKey == s.grantKey {
 			published = "published"
 		}
 	}
 	switch {
 	case s == nil || s.unavailable:
 		return "project context: unavailable; " + published
-	case len(s.docs) == 0:
+	case !s.hasContent():
 		return "project context: no documents; " + published
 	case s.trusted(sess.grants):
 		return "project context: approved, " + published
@@ -171,7 +171,8 @@ func statusAttention(style consoleStyle, sess *replSession, v *startupView) stri
 		}.problem(rf)
 		ceiling = &e
 	}
-	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions, sess.recipeIssues), true, "")
+	skillCollisions, skillIssues := sess.effectiveSkillProblems()
+	block := renderNeedsAttention(style, v.attentionOrderWithSkills(rf, ceiling, sel.checkOutcomes, sess.collisions, sess.recipeIssues, skillCollisions, skillIssues), true, "")
 	if block == "" {
 		return ""
 	}

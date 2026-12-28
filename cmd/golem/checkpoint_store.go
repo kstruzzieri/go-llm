@@ -64,7 +64,7 @@ var errCheckpointLeaseHeld = errors.New("golem: another golem process holds this
 type checkpointStore struct {
 	db            *sql.DB
 	dbPath        string
-	lease         *flockLease
+	lease         *checkpointLease
 	workspaceHash string
 
 	maxCheckpoints int
@@ -126,45 +126,75 @@ func checkpointStepError(fact, format string, err error) error {
 
 // openCheckpointStoreAt is openCheckpointStore's work at the resolved path.
 func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointStore, error) {
-	if err := validatePathOutsideWorkspace(path, root); err != nil {
+	target, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("golem: resolve checkpoint db %q: %w", path, err)
+	}
+	disk := target.Disk
+	if disk == "" {
+		return nil, fmt.Errorf("golem: checkpoint db %q names no database file", path)
+	}
+	if err := validatePathOutsideWorkspace(disk, root); err != nil {
 		return nil, &dataPathError{path: path, err: err}
 	}
 	canonicalRoot, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
 		return nil, err
 	}
-	// Create and re-chmod the leaf directory only; existing parents may be
-	// shared/user-configured (mirrors memory.PrepareDBFile's stance).
-	dir := filepath.Dir(path)
+	// The compatibility lease writes beside the configured path too. Validate
+	// it before any creation, even when the DB symlink points outside the root.
+	if err := validatePathOutsideWorkspace(path+".lock", root); err != nil {
+		return nil, &dataPathError{path: path + ".lock", err: err}
+	}
+	dir := filepath.Dir(disk)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("golem: create checkpoint dir %q: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("golem: chmod checkpoint dir %q: %w", dir, err)
-	}
-	lease, err := acquireFlockLease(path + ".lock")
+	lease, err := acquireCheckpointLease(path, disk)
 	if err != nil {
-		if errors.Is(err, errIndexWriterLeaseHeld) {
-			// The line names golem's own lock file (#917).
-			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(path+".lock") + ")"},
-				"%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
-		}
 		return nil, err
 	}
-	db, err := memory.OpenHardenedDB(ctx, path)
+	// Only harden the configured, dedicated leaf directory. A final DB symlink
+	// or a symlinked leaf directory may point into a shared directory whose
+	// existing permissions must be preserved. Wait until the lease is held so
+	// a refused canonical-path contender cannot chmod that shared directory.
+	dir = filepath.Dir(path)
+	info, err := os.Lstat(dir)
 	if err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: stat checkpoint dir %q: %w", dir, err), lease.Close())
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, errors.Join(fmt.Errorf("golem: chmod checkpoint dir %q: %w", dir, err), lease.Close())
+		}
+	}
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, errors.Join(err, lease.Close())
+	}
+	db, err := sql.Open("sqlite", target.DSN)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: open checkpoint db %q: %w", disk, err), lease.Close())
+	}
+	db.SetMaxOpenConns(1)
+	if err := sqlitedsn.CheckMainFile(ctx, db, disk); err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: open checkpoint db %q: %w", disk, err), db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
+	}
+	if err := sqlitedsn.EnableWAL(ctx, db); err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: checkpoint db PRAGMA journal_mode=WAL: %w", err), db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
+	}
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
+		return nil, errors.Join(err, db.Close(), lease.Close())
 	}
 	s := &checkpointStore{
 		db:             db,
-		dbPath:         path,
+		dbPath:         disk,
 		lease:          lease,
 		workspaceHash:  agenttools.ContentHash([]byte(canonicalRoot)),
 		maxCheckpoints: defaultMaxCheckpoints,
 		maxPriorBytes:  defaultMaxPriorBytes,
 	}
 	fail := func(err error) (*checkpointStore, error) {
-		return nil, errors.Join(err, db.Close(), memory.SecureDBFiles(path), lease.Close())
+		return nil, errors.Join(err, db.Close(), memory.SecureResolvedDBFiles(disk), lease.Close())
 	}
 	// The single connection relies on ON DELETE CASCADE for checkpoint_files.
 	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
@@ -173,10 +203,64 @@ func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointS
 	if err := s.migrate(ctx); err != nil {
 		return fail(err)
 	}
-	if err := memory.SecureDBFiles(path); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		return nil, errors.Join(err, db.Close(), lease.Close())
 	}
 	return s, nil
+}
+
+// checkpointLease holds the canonical lock and, when it names a different
+// file, the configured-path lock used by older Golem processes.
+type checkpointLease struct {
+	*flockLease
+	legacy *flockLease
+}
+
+// Close releases both leases, including when one release fails.
+func (l *checkpointLease) Close() error {
+	if l == nil {
+		return nil
+	}
+	return errors.Join(l.legacy.Close(), l.flockLease.Close())
+}
+
+func acquireCheckpointLease(path, disk string) (*checkpointLease, error) {
+	acquire := func(lockPath string) (*flockLease, error) {
+		lease, err := acquireFlockLease(lockPath)
+		if errors.Is(err, errIndexWriterLeaseHeld) {
+			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(lockPath) + ")"},
+				"%w (lock %s)", errCheckpointLeaseHeld, lockPath)
+		}
+		return lease, err
+	}
+	canonical, err := acquire(disk + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	lease := &checkpointLease{flockLease: canonical}
+	legacyPath := path + ".lock"
+	if path != disk {
+		// Parent symlinks and hard links can make distinct names refer to the
+		// canonical lock's inode. A second flock would contend with ourselves.
+		legacyInfo, err := os.Stat(legacyPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.Join(fmt.Errorf("golem: stat checkpoint lock %q: %w", legacyPath, err), lease.Close())
+		}
+		if err == nil {
+			canonicalInfo, err := canonical.file.Stat()
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("golem: stat checkpoint lock %q: %w", disk+".lock", err), lease.Close())
+			}
+			if os.SameFile(legacyInfo, canonicalInfo) {
+				return lease, nil
+			}
+		}
+		lease.legacy, err = acquire(legacyPath)
+		if err != nil {
+			return nil, errors.Join(err, lease.Close())
+		}
+	}
+	return lease, nil
 }
 
 // migrate steps the schema to the current version in one transaction per
@@ -277,7 +361,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 }
 
 // secure re-chmods the DB file and sidecars (the #237 per-write invariant).
-func (s *checkpointStore) secure() error { return memory.SecureDBFiles(s.dbPath) }
+func (s *checkpointStore) secure() error { return memory.SecureResolvedDBFiles(s.dbPath) }
 
 // Close releases the DB handle and the workspace lease, joining both errors.
 func (s *checkpointStore) Close() error {
