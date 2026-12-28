@@ -633,12 +633,21 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			Index: step, Response: resp, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency,
 		})
 		res.Events = append(res.Events, EventRecord{Step: step, Kind: "step"})
-		// #436 spec D6: the observer gets its own copy of the tool calls, so a
-		// scribble there cannot change what the tool-call gate and Invoke see.
+		// Keep the recovery target by value before publishing the step. The
+		// observer owns its tool calls and both views of the route (#436, #832).
+		var actualModel provider.ModelKey
+		if modelResult.RouteOutcome != nil {
+			actualModel = modelResult.RouteOutcome.ActualModel
+		}
+		publishedRoute := cloneRouteOutcome(modelResult.RouteOutcome)
 		published := resp
 		published.ToolCalls = cloneToolCalls(resp.ToolCalls)
+		published.RouteOutcome = publishedRoute
+		if resp.RouteOutcome != modelResult.RouteOutcome {
+			published.RouteOutcome = cloneRouteOutcome(resp.RouteOutcome)
+		}
 		if err := obs.OnStep(ctx, StepEvent{
-			Index: step, Response: published, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency, StartedAt: modelStart,
+			Index: step, Response: published, RouteOutcome: publishedRoute, Pressure: pressure, Latency: modelLatency, StartedAt: modelStart,
 		}); err != nil {
 			return res, err
 		}
@@ -709,13 +718,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				// #832: pin that follow-up to the model that produced the reasoning.
 				recovering = true
 				recoveryPriorResp = resp
-				if modelResult.RouteOutcome != nil &&
-					modelResult.RouteOutcome.ActualModel.Provider != "" &&
-					modelResult.RouteOutcome.ActualModel.Model != "" {
-					recoveryPin = modelResult.RouteOutcome.ActualModel
-				} else {
-					recoveryPin = provider.ModelKey{}
-				}
+				recoveryPin = actualModel
 				continue
 			}
 			state.Messages = append(state.Messages, assistantMessage(resp))

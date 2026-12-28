@@ -24,6 +24,7 @@ import (
 // mirrors agent.planExecutor (which is unexported, so we redeclare it here).
 type chatStreamer interface {
 	ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error
+	Outcome() *provider.RouteOutcome
 }
 
 // observedWriteTimeout bounds passive real-run capability observation writes
@@ -200,6 +201,12 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		return nil
 	})
 	execErr := plan.ExecuteChatStream(ctx, wrapped)
+	// A clean EOF without Done still has a finalized route. Recovery needs
+	// that route even when passive evidence recording is disabled.
+	planOutcome := plan.Outcome()
+	if execErr == nil && outcome == nil {
+		outcome = planOutcome
+	}
 	final := getFinal()
 	final.RouteOutcome = outcome
 	if m.obs != nil {
@@ -207,10 +214,7 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		// aborted on the Done chunk, ExecuteChatStream finalized the outcome
 		// with AttemptStatusUnknown, whereas the pre-callback chunk carried
 		// the pending AttemptStatusSucceeded outcome.
-		var recordOutcome *provider.RouteOutcome
-		if op, ok := plan.(interface{ Outcome() *provider.RouteOutcome }); ok {
-			recordOutcome = op.Outcome()
-		}
+		recordOutcome := planOutcome
 		if recordOutcome == nil {
 			recordOutcome = outcome
 		}

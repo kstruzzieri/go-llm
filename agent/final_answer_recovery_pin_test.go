@@ -197,61 +197,96 @@ func TestFinalAnswerRecoveryPinsReasoningModelAcrossPreferredChain(t *testing.T)
 		}
 	})
 
-	t.Run("recovery pins to reasoning model 1 with zero tools", func(t *testing.T) {
-		_, _, reasoner, fast, caller := newTwoModelPinHarness(
-			t,
-			func(_ context.Context, call int, _ provider.ChatRequest, fn func(provider.ChatResponse) error) error {
-				if call == 0 {
-					if err := fn(provider.ChatResponse{Thinking: "The code word is PELICAN."}); err != nil {
+	for _, tc := range []struct {
+		name          string
+		withoutDone   bool
+		observerRoute func(StepEvent) *provider.RouteOutcome
+	}{
+		{name: "recovery pins to reasoning model 1 with zero tools"},
+		{name: "reasoning stream ends without Done", withoutDone: true},
+		{name: "observer clears step route", observerRoute: func(e StepEvent) *provider.RouteOutcome { return e.RouteOutcome }},
+		{name: "observer clears response route", observerRoute: func(e StepEvent) *provider.RouteOutcome { return e.Response.RouteOutcome }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, reasoner, fast, caller := newTwoModelPinHarness(
+				t,
+				func(_ context.Context, call int, _ provider.ChatRequest, fn func(provider.ChatResponse) error) error {
+					if call == 0 {
+						if err := fn(provider.ChatResponse{Thinking: "The code word is PELICAN."}); err != nil || tc.withoutDone {
+							return err
+						}
+						return fn(provider.ChatResponse{Done: true})
+					}
+					if err := fn(provider.ChatResponse{Content: "PELICAN"}); err != nil {
 						return err
 					}
 					return fn(provider.ChatResponse{Done: true})
+				},
+				func(_ context.Context, _ int, _ provider.ChatRequest, fn func(provider.ChatResponse) error) error {
+					if err := fn(provider.ChatResponse{Content: "WRONG_MODEL"}); err != nil {
+						return err
+					}
+					return fn(provider.ChatResponse{Done: true})
+				},
+			)
+			var obs Observer
+			if tc.observerRoute != nil {
+				obs = &pinTestObserver{onStep: func(_ context.Context, e StepEvent) error {
+					if e.Index == 0 {
+						route := tc.observerRoute(e)
+						if route == nil || len(route.Attempts) != 1 {
+							t.Fatalf("missing reasoning route or attempt: %+v", route)
+						}
+						route.ActualModel = provider.ModelKey{}
+						route.Attempts[0].Key = provider.ModelKey{}
+					}
+					return nil
+				}}
+			}
+			invoked := 0
+			o := New(caller, ContextManager{})
+			res, err := o.Run(context.Background(), Request{
+				Goal:                      recoveryGoal,
+				Tools:                     []Tool{spyTool{invoked: &invoked}},
+				MaxSteps:                  5,
+				RecoverThinkingOnlyAnswer: true,
+			}, obs)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if res.Answer != "PELICAN" || res.StopReason != Completed {
+				t.Fatalf("Answer=%q StopReason=%v, want PELICAN / completed", res.Answer, res.StopReason)
+			}
+			if len(res.Steps) != 2 {
+				t.Fatalf("steps = %d, want 2", len(res.Steps))
+			}
+			first := res.Steps[0]
+			want := provider.ModelKey{Provider: "reasoner", Model: "tool-model"}
+			for _, route := range []*provider.RouteOutcome{first.RouteOutcome, first.Response.RouteOutcome} {
+				if route == nil || route.ActualModel != want || len(route.Attempts) != 1 || route.Attempts[0].Key != want {
+					t.Errorf("recorded reasoning route = %+v, want one attempt by %v", route, want)
 				}
-				if err := fn(provider.ChatResponse{Content: "PELICAN"}); err != nil {
-					return err
-				}
-				return fn(provider.ChatResponse{Done: true})
-			},
-			func(_ context.Context, _ int, _ provider.ChatRequest, fn func(provider.ChatResponse) error) error {
-				if err := fn(provider.ChatResponse{Content: "WRONG_MODEL"}); err != nil {
-					return err
-				}
-				return fn(provider.ChatResponse{Done: true})
-			},
-		)
-		invoked := 0
-		o := New(caller, ContextManager{})
-		res, err := o.Run(context.Background(), Request{
-			Goal:                      recoveryGoal,
-			Tools:                     []Tool{spyTool{invoked: &invoked}},
-			MaxSteps:                  5,
-			RecoverThinkingOnlyAnswer: true,
-		}, nil)
-		if err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if res.Answer != "PELICAN" || res.StopReason != Completed {
-			t.Fatalf("Answer=%q StopReason=%v, want PELICAN / completed", res.Answer, res.StopReason)
-		}
-		if got := len(fast.requests()); got != 0 {
-			t.Fatalf("fast/chat-only received %d calls, want 0", got)
-		}
-		reqs := reasoner.requests()
-		if len(reqs) != 2 {
-			t.Fatalf("reasoner calls = %d, want 2", len(reqs))
-		}
-		if len(reqs[0].Tools) != 1 {
-			t.Errorf("step 0 tools = %d, want 1", len(reqs[0].Tools))
-		}
-		if len(reqs[1].Tools) != 0 {
-			t.Errorf("recovery step tools = %d, want 0", len(reqs[1].Tools))
-		}
-		if n := len(reqs[1].Messages); n < 2 ||
-			reqs[1].Messages[n-2].Role != "assistant" || reqs[1].Messages[n-2].Content != recoveryPlaceholder ||
-			reqs[1].Messages[n-1].Role != "user" || reqs[1].Messages[n-1].Content != recoveryNudge {
-			t.Errorf("recovery messages missing placeholder/nudge tail: %+v", reqs[1].Messages)
-		}
-	})
+			}
+			if got := len(fast.requests()); got != 0 {
+				t.Fatalf("fast/chat-only received %d calls, want 0", got)
+			}
+			reqs := reasoner.requests()
+			if len(reqs) != 2 {
+				t.Fatalf("reasoner calls = %d, want 2", len(reqs))
+			}
+			if len(reqs[0].Tools) != 1 {
+				t.Errorf("step 0 tools = %d, want 1", len(reqs[0].Tools))
+			}
+			if len(reqs[1].Tools) != 0 {
+				t.Errorf("recovery step tools = %d, want 0", len(reqs[1].Tools))
+			}
+			if n := len(reqs[1].Messages); n < 2 ||
+				reqs[1].Messages[n-2].Role != "assistant" || reqs[1].Messages[n-2].Content != recoveryPlaceholder ||
+				reqs[1].Messages[n-1].Role != "user" || reqs[1].Messages[n-1].Content != recoveryNudge {
+				t.Errorf("recovery messages missing placeholder/nudge tail: %+v", reqs[1].Messages)
+			}
+		})
+	}
 
 	t.Run("open circuit breaker on model 1 terminates cleanly without contacting model 2", func(t *testing.T) {
 		for _, tc := range []struct {

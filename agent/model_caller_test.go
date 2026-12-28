@@ -60,6 +60,8 @@ type fakePlan struct {
 	outcome *provider.RouteOutcome
 }
 
+func (p fakePlan) Outcome() *provider.RouteOutcome { return p.outcome }
+
 func (p fakePlan) ExecuteChatStream(_ context.Context, fn func(provider.ChatResponse) error) error {
 	if err := fn(provider.ChatResponse{Content: "Hel"}); err != nil {
 		return err

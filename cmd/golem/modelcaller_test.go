@@ -29,6 +29,8 @@ type fakePlan struct {
 	outcome *provider.RouteOutcome
 }
 
+func (p fakePlan) Outcome() *provider.RouteOutcome { return p.outcome }
+
 func (p fakePlan) ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error {
 	return fn(provider.ChatResponse{Content: "hi", RouteOutcome: p.outcome})
 }
@@ -153,6 +155,8 @@ func TestChainModelCaller_EmptyUseCaseDefaultsAgent(t *testing.T) {
 }
 
 type fakeChatStreamer struct{ content string }
+
+func (fakeChatStreamer) Outcome() *provider.RouteOutcome { return nil }
 
 func (f fakeChatStreamer) ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error {
 	return fn(provider.ChatResponse{Content: f.content})

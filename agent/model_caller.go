@@ -59,6 +59,7 @@ func UseCaseRequirements() map[string]provider.Capability {
 // abstracting it lets tests fake the streaming execution.
 type planExecutor interface {
 	ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error
+	Outcome() *provider.RouteOutcome
 }
 
 type routerModelCaller struct {
@@ -125,6 +126,11 @@ func (m *routerModelCaller) Chat(ctx context.Context, req provider.ChatRequest,
 		return nil
 	})
 	execErr := plan.ExecuteChatStream(ctx, wrapped)
+	// A clean EOF can leave us with reasoning but no Done chunk. The plan
+	// still identifies the model that served the stream, including a fallback.
+	if execErr == nil && outcome == nil {
+		outcome = plan.Outcome()
+	}
 	final := getFinal()
 	final.RouteOutcome = outcome
 	return ModelResult{Response: final, RouteOutcome: outcome}, execErr
