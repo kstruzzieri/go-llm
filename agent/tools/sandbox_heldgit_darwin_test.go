@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -92,6 +94,59 @@ func foldingWorkspace(t *testing.T) string {
 	return ws
 }
 
+// On macOS runners hdiutil can report a busy device while creating a fresh
+// image. Retry only that setup failure, before any attachment or assertions.
+func retryAPFSCreate(create func() ([]byte, error)) ([]byte, error) {
+	const busy = "hdiutil: create failed - Resource busy"
+	for attempt := 1; ; attempt++ {
+		out, err := create()
+		if err == nil || attempt >= 3 || !strings.HasSuffix(strings.TrimSpace(string(out)), busy) {
+			return out, err
+		}
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+}
+
+func TestRetryAPFSCreate(t *testing.T) {
+	const busy = "hdiutil: create failed - Resource busy\n"
+	for _, tc := range []struct {
+		name      string
+		failure   string
+		failures  int
+		wantCalls int
+		wantErr   bool
+	}{
+		{"ready", "", 0, 1, false},
+		{"busy then ready", busy, 2, 3, false},
+		{"still busy", busy, 3, 3, true},
+		{"other failure", "hdiutil: create failed - Permission denied\n", 1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				failure := errors.New("exit status 1")
+				calls := 0
+				out, err := retryAPFSCreate(func() ([]byte, error) {
+					calls++
+					if calls <= tc.failures {
+						return []byte(tc.failure), failure
+					}
+					return []byte("created"), nil
+				})
+				if calls != tc.wantCalls {
+					t.Fatalf("create called %d times, want %d", calls, tc.wantCalls)
+				}
+				if tc.wantErr {
+					if !errors.Is(err, failure) || string(out) != tc.failure {
+						t.Fatalf("lost hdiutil failure: %q, %v", out, err)
+					}
+				} else if err != nil || string(out) != "created" {
+					t.Fatalf("create = %q, %v, want success", out, err)
+				}
+			})
+		})
+	}
+}
+
 // apfsVolume attaches a fresh disposable APFS image (case-sensitive when
 // sensitive is set) at a new directory under parent and returns the mount
 // point, proven by stat to sit on its own device with the requested case
@@ -104,7 +159,10 @@ func apfsVolume(t *testing.T, parent string, sensitive bool) string {
 		fsName = "Case-sensitive APFS"
 	}
 	img := filepath.Join(t.TempDir(), "v.dmg")
-	if out, err := exec.Command("hdiutil", "create", "-size", "16m", "-fs", fsName, "-volname", "t885", "-ov", img).CombinedOutput(); err != nil {
+	out, err := retryAPFSCreate(func() ([]byte, error) {
+		return exec.Command("hdiutil", "create", "-size", "16m", "-fs", fsName, "-volname", "t885", "-ov", img).CombinedOutput()
+	})
+	if err != nil {
 		t.Fatalf("hdiutil create %s: %v\n%s", fsName, err, out)
 	}
 	mnt := filepath.Join(parent, "mnt")
@@ -117,7 +175,7 @@ func apfsVolume(t *testing.T, parent string, sensitive bool) string {
 			t.Errorf("hdiutil detach %s: %v\n%s", target, err, out)
 		}
 	})
-	out, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "on", "-mountpoint", mnt, img).CombinedOutput()
+	out, err = exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "on", "-mountpoint", mnt, img).CombinedOutput()
 	if err != nil {
 		t.Fatalf("hdiutil attach: %v\n%s", err, out)
 	}
