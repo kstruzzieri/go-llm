@@ -477,8 +477,11 @@ func TestMCPTrustDerivedAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := "env GOLEM_MCP_TRUST_DESCRIPTION=first " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
-	second := "env GOLEM_MCP_TRUST_DESCRIPTION=second " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
+	// The stdio allowlist strips TestMain's GORACE setting. Restore it
+	// in these fixtures so each server shutdown avoids the exit sleep.
+	const server = "env GORACE=atexit_sleep_ms=0 GOLEM_MCP_TRUST_DESCRIPTION="
+	first := server + "first " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
+	second := server + "second " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
 	servers, err := parseMCPServers([]string{first, second}, nil)
 	if err != nil {
 		t.Fatal(err)

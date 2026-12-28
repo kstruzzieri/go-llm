@@ -34,12 +34,13 @@ func TestModelCallCapabilities(t *testing.T) {
 
 func TestUseCaseRequirements(t *testing.T) {
 	want := map[string]provider.Capability{
-		"agent":      provider.CapChat | provider.CapStream | provider.CapToolCall,
-		"planning":   provider.CapChat | provider.CapStream | provider.CapToolCall,
-		"chat":       provider.CapChat | provider.CapStream,
-		"analysis":   provider.CapChat | provider.CapStream,
-		"embedding":  provider.CapEmbed,
-		"completion": provider.CapGenerate | provider.CapInsert,
+		"agent":       provider.CapChat | provider.CapStream | provider.CapToolCall,
+		"planning":    provider.CapChat | provider.CapStream | provider.CapToolCall,
+		"chat":        provider.CapChat | provider.CapStream,
+		"analysis":    provider.CapChat | provider.CapStream,
+		"code-review": provider.CapChat | provider.CapStream,
+		"embedding":   provider.CapEmbed,
+		"completion":  provider.CapGenerate | provider.CapInsert,
 	}
 	got := UseCaseRequirements()
 	if !reflect.DeepEqual(got, want) {

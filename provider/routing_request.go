@@ -75,6 +75,38 @@ func (k RouteKind) String() string {
 }
 
 // ---------------------------------------------------------------------------
+// SelfReviewPolicy
+// ---------------------------------------------------------------------------
+
+// SelfReviewPolicy controls how the router handles a candidate that matches
+// one of RoutingRequest.AuthorModels (#847).
+type SelfReviewPolicy int
+
+const (
+	// SelfReviewAllow permits routing to a model that matches AuthorModels
+	// while stamping SelfReview on the resulting RoutePlan and RouteOutcome
+	// so callers can surface self-review visibility before and after execution.
+	SelfReviewAllow SelfReviewPolicy = iota
+	// SelfReviewRefuse refuses routing whenever normal candidate selection
+	// (or an execution-time fallback after an infrastructure failure) would
+	// select a model matching AuthorModels, without silently downgrading to a
+	// lower-priority fallback candidate.
+	SelfReviewRefuse
+)
+
+// String returns the human-readable name of the self-review policy.
+func (p SelfReviewPolicy) String() string {
+	switch p {
+	case SelfReviewAllow:
+		return "allow"
+	case SelfReviewRefuse:
+		return "refuse"
+	default:
+		return "unknown"
+	}
+}
+
+// ---------------------------------------------------------------------------
 // RoutingRequest
 // ---------------------------------------------------------------------------
 
@@ -160,6 +192,14 @@ type RoutingRequest struct {
 	// router_chain.go), so StickyKey is not invoked under PreferredChain
 	// regardless of whether Provider is set.
 	Provider string
+	// SelfReviewPolicy controls whether the router permits (and labels) or
+	// refuses a candidate that matches AuthorModels (#847). The zero value is
+	// SelfReviewAllow.
+	SelfReviewPolicy SelfReviewPolicy
+	// AuthorModels lists the canonical identities of models known to have
+	// authored the material being reviewed (#847). When empty, self-review
+	// checks are inactive.
+	AuthorModels []ModelIdentity
 	// DryRun, when true, returns the routing decision without executing the request.
 	DryRun bool
 }

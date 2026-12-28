@@ -45,12 +45,13 @@ func ModelCallCapabilities(hasTools bool) provider.Capability {
 // it safely.
 func UseCaseRequirements() map[string]provider.Capability {
 	return map[string]provider.Capability{
-		"agent":      ModelCallCapabilities(true),
-		"planning":   ModelCallCapabilities(true),
-		"chat":       ModelCallCapabilities(false),
-		"analysis":   ModelCallCapabilities(false),
-		"embedding":  provider.CapEmbed,
-		"completion": provider.CapGenerate | provider.CapInsert,
+		"agent":       ModelCallCapabilities(true),
+		"planning":    ModelCallCapabilities(true),
+		"chat":        ModelCallCapabilities(false),
+		"analysis":    ModelCallCapabilities(false),
+		"code-review": ModelCallCapabilities(false),
+		"embedding":   provider.CapEmbed,
+		"completion":  provider.CapGenerate | provider.CapInsert,
 	}
 }
 
