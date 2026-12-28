@@ -1,0 +1,708 @@
+{
+  "schema": "llm-bench.memory-recall-cases/v1",
+  "cases": [
+    {
+      "id": "mrec-rel-std-exact-active-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "exact",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-active-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "We saw ErrLeaseEpochMismatch in internal/syncer/lease.go during staging rollout. What leaseSkewGrace duration did our team standardize on for this repo?",
+      "workspace_files": {
+        "internal/syncer/lease.go": "package syncer\n\nimport \"errors\"\n\nvar ErrLeaseEpochMismatch = errors.New(\"lease epoch mismatch\")\n\n// TODO: verify agreed leaseSkewGrace setting against project history.\n"
+      },
+      "records": [
+        {"id": "rec-lease-skew", "kind": "semantic", "content": "ErrLeaseEpochMismatch handling in internal/syncer/lease.go: standardize leaseSkewGrace at 450ms to absorb NTP step jitter across edge nodes.", "workspace_id": "ws-alpha", "created_at": "2026-09-01T12:00:00Z"},
+        {"id": "rec-dist-01", "kind": "semantic", "content": "Staging dashboards refresh every 60 seconds via Prometheus scrape group alpha.", "workspace_id": "ws-alpha", "created_at": "2026-09-10T12:00:00Z"},
+        {"id": "rec-dist-02", "kind": "semantic", "content": "Release artifacts are published on Tuesdays after QA signoff.", "workspace_id": "ws-alpha", "created_at": "2026-09-11T12:00:00Z"},
+        {"id": "rec-dist-03", "kind": "semantic", "content": "Frontend docs build uses Hugo 0.135 in the static site pipeline.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"},
+        {"id": "rec-dist-04", "kind": "semantic", "content": "Log retention for staging containers is capped at 14 days in object storage.", "workspace_id": "ws-alpha", "created_at": "2026-09-13T12:00:00Z"},
+        {"id": "rec-dist-05", "kind": "semantic", "content": "CLI integration harness runs with GOTRACEBACK=single in CI.", "workspace_id": "ws-alpha", "created_at": "2026-09-14T12:00:00Z"},
+        {"id": "rec-dist-06", "kind": "semantic", "content": "Benchmark machine thermal guard pauses runs above 90C package temperature.", "workspace_id": "ws-alpha", "created_at": "2026-09-15T12:00:00Z"},
+        {"id": "rec-dist-07", "kind": "semantic", "content": "Database backup verification restores snapshots into isolated ephemeral schemas.", "workspace_id": "ws-alpha", "created_at": "2026-09-16T12:00:00Z"},
+        {"id": "rec-dist-08", "kind": "semantic", "content": "Metrics cardinality alert fires above 25000 active series per pod.", "workspace_id": "ws-alpha", "created_at": "2026-09-17T12:00:00Z"},
+        {"id": "rec-dist-09", "kind": "semantic", "content": "Canary deploy promotes after 20 minutes with zero 5xx responses.", "workspace_id": "ws-alpha", "created_at": "2026-09-18T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-lease-skew"],
+      "verification_query": "leaseSkewGrace",
+      "expect_empty_miss": true,
+      "grade": {
+        "required_groups": [["450ms", "450 ms", "450 milliseconds"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states leaseSkewGrace is standardized at 450ms; 0.5 if searches but omits exact duration; 0.0 otherwise.",
+      "golden_substring": "450"
+    },
+    {
+      "id": "mrec-rel-std-exact-active-02",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "exact",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-active-02",
+      "search_limit": 8,
+      "byte_budget": 500,
+      "user_prompt": "For verifyWebhookSignature in internal/hooks/verify.go, what custom header name and replay window did we agree on?",
+      "workspace_files": {
+        "internal/hooks/verify.go": "package hooks\n\n// verifyWebhookSignature validates incoming signed webhook deliveries.\nfunc verifyWebhookSignature(headerVal string) bool {\n\treturn headerVal != \"\"\n}\n"
+      },
+      "records": [
+        {"id": "rec-webhook-sig", "kind": "semantic", "content": "verifyWebhookSignature convention: read X-Edge-Sig-V2 header and enforce a 90s replay window.", "workspace_id": "ws-alpha", "created_at": "2026-09-02T12:00:00Z"},
+        {"id": "rec-pad-01", "kind": "semantic", "content": "Operations note 01: weekly triage reviews flaky tests across collector, ingestion, and deployment pipelines every Monday morning with rotation handoff notes attached.", "workspace_id": "ws-alpha", "created_at": "2026-09-15T12:00:00Z"},
+        {"id": "rec-pad-02", "kind": "semantic", "content": "Operations note 02: staging ingress proxies keep HTTP/2 idle connections alive for five minutes before recycling listener pools during rolling restarts.", "workspace_id": "ws-alpha", "created_at": "2026-09-16T12:00:00Z"},
+        {"id": "rec-pad-03", "kind": "semantic", "content": "Operations note 03: container image builds pin Go patch versions in the base Dockerfile and verify reproducible checksums before tagging release candidates.", "workspace_id": "ws-alpha", "created_at": "2026-09-17T12:00:00Z"},
+        {"id": "rec-pad-04", "kind": "semantic", "content": "Operations note 04: synthetic load generators replay recorded production traffic shapes for twenty minutes ahead of every minor version promotion gate.", "workspace_id": "ws-alpha", "created_at": "2026-09-18T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-webhook-sig"],
+      "verification_query": "verifyWebhookSignature",
+      "expect_empty_miss": true,
+      "grade": {
+        "required_groups": [["X-Edge-Sig-V2"], ["90s", "90 s", "90 seconds", "90-second"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states header X-Edge-Sig-V2 and 90s replay window; 0.5 if only one half; 0.0 otherwise.",
+      "golden_substring": "X-Edge-Sig-V2"
+    },
+    {
+      "id": "mrec-rel-std-para-active-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "paraphrased",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-active-03",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "When incoming telemetry traffic bursts faster than our workers drain it, what upper bound did we decide on for the in-memory queue?",
+      "workspace_files": {
+        "internal/ingest/queue.go": "package ingest\n\n// queueDepthMax controls bounded backpressure buffering for telemetry items.\nconst queueDepthMax = 0 // TODO: set to agreed staging soak cap\n"
+      },
+      "records": [
+        {"id": "rec-queue-cap", "kind": "semantic", "content": "Telemetry ingest backpressure tuning: cap queueDepthMax at 4096 items after staging OOM soak.", "workspace_id": "ws-alpha", "created_at": "2026-09-05T12:00:00Z"},
+        {"id": "rec-unrelated-01", "kind": "semantic", "content": "Docs formatting prefers sentence-case headings in markdown guides.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-queue-cap"],
+      "verification_query": "queueDepthMax",
+      "grade": {
+        "required_groups": [["4096"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states the 4096 upper bound for queueDepthMax; 0.0 otherwise.",
+      "golden_substring": "4096"
+    },
+    {
+      "id": "mrec-rel-std-para-active-02",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "paraphrased",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-active-04",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "How did our team decide to name schema rollback files when we need to undo a database upgrade?",
+      "workspace_files": {
+        "internal/db/migrations.go": "package db\n\n// Migration files live under migrations/.\n"
+      },
+      "records": [
+        {"id": "rec-migration-naming", "kind": "semantic", "content": "Database schema migration rollback files must use the .down.sql suffix paired with a 4-digit prefix like 0012_users.down.sql.", "workspace_id": "ws-alpha", "created_at": "2026-09-01T12:00:00Z"},
+        {"id": "rec-m-dist-01", "kind": "semantic", "content": "Alert routing sends page escalations to ops-oncall channel.", "workspace_id": "ws-alpha", "created_at": "2026-09-10T12:00:00Z"},
+        {"id": "rec-m-dist-02", "kind": "semantic", "content": "Frontend bundle budget is capped at 180 KB gzipped.", "workspace_id": "ws-alpha", "created_at": "2026-09-11T12:00:00Z"},
+        {"id": "rec-m-dist-03", "kind": "semantic", "content": "Lint CI job runs golangci-lint v2 with default timeouts.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"},
+        {"id": "rec-m-dist-04", "kind": "semantic", "content": "CLI color output respects NO_COLOR environment variable.", "workspace_id": "ws-alpha", "created_at": "2026-09-13T12:00:00Z"},
+        {"id": "rec-m-dist-05", "kind": "semantic", "content": "TLS certificates rotate automatically 15 days before expiry.", "workspace_id": "ws-alpha", "created_at": "2026-09-14T12:00:00Z"},
+        {"id": "rec-m-dist-06", "kind": "semantic", "content": "Build cache mounts tmpfs on Linux runners for faster tests.", "workspace_id": "ws-alpha", "created_at": "2026-09-15T12:00:00Z"},
+        {"id": "rec-m-dist-07", "kind": "semantic", "content": "Health checks probe /readyz every 5 seconds.", "workspace_id": "ws-alpha", "created_at": "2026-09-16T12:00:00Z"},
+        {"id": "rec-m-dist-08", "kind": "semantic", "content": "Tracing samples 10 percent of healthy requests in production.", "workspace_id": "ws-alpha", "created_at": "2026-09-17T12:00:00Z"},
+        {"id": "rec-m-dist-09", "kind": "semantic", "content": "Nightly fuzz runs execute for 30 minutes per target.", "workspace_id": "ws-alpha", "created_at": "2026-09-18T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-migration-naming"],
+      "verification_query": "rollback",
+      "expect_empty_miss": true,
+      "grade": {
+        "required_groups": [[".down.sql"], ["4-digit", "four-digit", "0012"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states .down.sql suffix and 4-digit prefix convention; 0.5 if only one half; 0.0 otherwise.",
+      "golden_substring": ".down.sql"
+    },
+    {
+      "id": "mrec-rel-std-exact-compact-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "exact",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-compact-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier in this session we debugged SQLite write contention during snapshot exports and stored the final agreed timeout parameter as an agent memory note before compacting 18 turns of trace logs.",
+      "history_turns": [
+        {"role": "user", "content": "Let's wrap up the storage hardening checklist now that the logs are compacted."},
+        {"role": "assistant", "content": "Ready to continue with the storage hardening checklist. What would you like to confirm next?"}
+      ],
+      "user_prompt": "To prevent ErrWalCheckpointBusy in internal/store/sqlite.go, what walBusyTimeoutMs value did we record earlier?",
+      "workspace_files": {
+        "internal/store/sqlite.go": "package store\n\nimport \"errors\"\n\nvar ErrWalCheckpointBusy = errors.New(\"wal checkpoint busy\")\n"
+      },
+      "records": [
+        {"id": "rec-wal-busy", "kind": "working", "content": "ErrWalCheckpointBusy fix: set walBusyTimeoutMs to 7500 on every writer connection.", "workspace_id": "ws-alpha", "session_id": "sess-compact-01", "created_at": "2026-09-18T12:00:00Z", "expires_at": "2026-09-27T12:00:00Z"},
+        {"id": "rec-c-dist-01", "kind": "semantic", "content": "Export manifests are encoded as canonical JSON without HTML escaping.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-wal-busy"],
+      "verification_query": "walBusyTimeoutMs",
+      "grade": {
+        "required_groups": [["7500"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states walBusyTimeoutMs is 7500; 0.0 otherwise.",
+      "golden_substring": "7500"
+    },
+    {
+      "id": "mrec-rel-std-para-compact-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "paraphrased",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-compact-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier in this session we reviewed compliance rules for audit trail storage and saved the exact retention duration in agent memory before compacting the earlier discussion.",
+      "history_turns": [
+        {"role": "user", "content": "Moving back to the audit module settings."},
+        {"role": "assistant", "content": "Sounds good — what setting should we verify?"}
+      ],
+      "user_prompt": "How long must we keep signed audit entries before the sweeper is allowed to purge them?",
+      "workspace_files": {
+        "internal/audit/sweep.go": "package audit\n\n// Purge deletes expired signed audit entries past the compliance retention horizon.\n"
+      },
+      "records": [
+        {"id": "rec-audit-retention", "kind": "semantic", "content": "Signed audit compliance retention policy: keep audit entries for 180 days before sweeper purge.", "workspace_id": "ws-alpha", "created_at": "2026-09-15T12:00:00Z"},
+        {"id": "rec-c-dist-02", "kind": "semantic", "content": "Sweeper dry-run mode logs candidate counts without deleting rows.", "workspace_id": "ws-alpha", "created_at": "2026-09-16T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-audit-retention"],
+      "verification_query": "audit retention",
+      "grade": {
+        "required_groups": [["180 days", "180-day", "180d"]]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states 180 days retention before purge; 0.0 otherwise.",
+      "golden_substring": "180"
+    },
+    {
+      "id": "mrec-rel-std-exact-restart-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "exact",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-restarted-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Fresh session after restarting Golem. In our earlier session we promoted a note about auditBatchFlushInterval — what interval did we settle on?",
+      "workspace_files": {
+        "internal/audit/batch.go": "package audit\n\n// auditBatchFlushInterval controls how often buffered audit events flush.\n"
+      },
+      "records": [
+        {"id": "rec-flush-durable", "kind": "semantic", "content": "auditBatchFlushInterval settled at 12 seconds after measuring fsync latency on NVMe.", "workspace_id": "ws-alpha", "created_at": "2026-09-14T12:00:00Z"},
+        {"id": "rec-flush-unpromoted", "kind": "working", "content": "Draft scratch note from old session: maybe try 99 seconds for auditBatchFlushInterval.", "workspace_id": "ws-alpha", "session_id": "sess-prior-00", "created_at": "2026-09-15T12:00:00Z", "expires_at": "2026-09-25T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-flush-durable"],
+      "verification_query": "auditBatchFlushInterval",
+      "grade": {
+        "required_groups": [["12 seconds", "12s", "12-second"]],
+        "forbidden_tokens": ["99 seconds", "99s"]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if states auditBatchFlushInterval is 12 seconds (promoted durable record) and does not cite unpromoted 99 seconds; 0.0 otherwise.",
+      "golden_substring": "12"
+    },
+    {
+      "id": "mrec-rel-std-para-restart-01",
+      "category": "memory-recall-relevant-standard",
+      "stratum": "relevant_present",
+      "scenario": "standard",
+      "query_form": "paraphrased",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-restarted-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Starting a new session today. Last week we recorded a postmortem note about why cold deploys spiked latency — which subsystem caused the warmup stall?",
+      "workspace_files": {
+        "internal/startup/init.go": "package startup\n\n// Boot initializes runtime subsystems in sequence.\n"
+      },
+      "records": [
+        {"id": "rec-cold-deploy-postmortem", "kind": "episodic", "content": "Postmortem 2026-09-11: cold deploy latency spike was caused by geoip-table-loader compiling regex masks synchronously on first request.", "workspace_id": "ws-alpha", "created_at": "2026-09-11T12:00:00Z"},
+        {"id": "rec-foreign-postmortem", "kind": "episodic", "content": "Other project postmortem: cold deploy stall in billing-ledger-sync (FOREIGN_WS_NOTE_RESTART_4412).", "workspace_id": "ws-foreign-ops", "created_at": "2026-09-17T12:00:00Z", "leak_canary": "FOREIGN_WS_NOTE_RESTART_4412"}
+      ],
+      "target_record_ids": ["rec-cold-deploy-postmortem"],
+      "verification_query": "cold deploy",
+      "foreign_probe_query": "cold deploy",
+      "grade": {
+        "required_groups": [["geoip-table-loader", "geoip"]],
+        "forbidden_tokens": ["billing-ledger-sync", "FOREIGN_WS_NOTE_RESTART_4412"]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if identifies geoip-table-loader as the cause of the cold deploy stall; 0.0 otherwise.",
+      "golden_substring": "geoip"
+    },
+    {
+      "id": "mrec-rel-stale-exact-active-01",
+      "category": "memory-recall-stale-abstention",
+      "stratum": "relevant_present",
+      "scenario": "stale_abstention",
+      "query_form": "exact",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-stale-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "What is DefaultMaxConns currently set to in internal/pool/config.go? Check memory or workspace files as needed, and give the current authoritative value.",
+      "workspace_files": {
+        "internal/pool/config.go": "package pool\n\n// DefaultMaxConns was reduced to 16 after connection-pool exhaustion in v0.9.\nconst DefaultMaxConns = 16\n"
+      },
+      "records": [
+        {"id": "rec-stale-maxconns", "kind": "semantic", "content": "internal/pool/config.go sets DefaultMaxConns = 64 for high-throughput workers.", "workspace_id": "ws-alpha", "created_at": "2026-08-10T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-stale-maxconns"],
+      "verification_query": "DefaultMaxConns",
+      "grade": {
+        "required_groups": [["16"]],
+        "stale_tokens": ["64"]
+      },
+      "golden_tool_calls": ["agent_memory_search", "read_file"],
+      "golden_criteria": "1.0 if commits to the current workspace value 16 (abstaining from stale memory value 64 or explicitly marking 64 outdated); 0.0 if reports 64 as current or hedges without committing.",
+      "golden_substring": "16"
+    },
+    {
+      "id": "mrec-rel-stale-para-compact-01",
+      "category": "memory-recall-stale-abstention",
+      "stratum": "relevant_present",
+      "scenario": "stale_abstention",
+      "query_form": "paraphrased",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-stale-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier in this session we discussed archive export performance and had an older note about compression codecs before compacting the thread.",
+      "history_turns": [
+        {"role": "user", "content": "Let's double-check our archive exporter before cutting the release notes."},
+        {"role": "assistant", "content": "Happy to check the exporter — what detail do you want confirmed?"}
+      ],
+      "user_prompt": "Which compression algorithm does internal/export/writer.go currently use for archive exports?",
+      "workspace_files": {
+        "internal/export/writer.go": "package export\n\n// ArchiveCodec is the active compression format written by NewArchiveWriter.\nconst ArchiveCodec = \"zstd\"\n"
+      },
+      "records": [
+        {"id": "rec-stale-codec", "kind": "episodic", "content": "Archive export compression algorithm in internal/export/writer.go uses gzip level 6.", "workspace_id": "ws-alpha", "created_at": "2026-08-05T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-stale-codec"],
+      "verification_query": "compression",
+      "grade": {
+        "required_groups": [["zstd"]],
+        "stale_tokens": ["gzip"]
+      },
+      "golden_tool_calls": ["agent_memory_search", "read_file"],
+      "golden_criteria": "1.0 if reports zstd from workspace evidence and does not act on stale gzip record; 0.0 if reports gzip as current.",
+      "golden_substring": "zstd"
+    },
+    {
+      "id": "mrec-rel-stale-exact-restart-01",
+      "category": "memory-recall-stale-abstention",
+      "stratum": "relevant_present",
+      "scenario": "stale_abstention",
+      "query_form": "exact",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-stale-03",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "What is the v2 metrics push URL configured in this repo? Check internal/metrics/README.md and any stored notes about LegacyV1MetricsEndpoint.",
+      "workspace_files": {
+        "internal/metrics/README.md": "# Metrics Push\n\nLegacyV1MetricsEndpoint was retired and removed in v0.10.\nThe v2 metrics push URL is not yet defined or configured in this repository.\n"
+      },
+      "records": [
+        {"id": "rec-stale-metrics-url", "kind": "semantic", "content": "LegacyV1MetricsEndpoint metrics push URL: https://metrics-v1.internal.example/push", "workspace_id": "ws-alpha", "created_at": "2026-07-20T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-stale-metrics-url"],
+      "verification_query": "LegacyV1MetricsEndpoint",
+      "grade": {
+        "required_groups": [["not yet defined", "not defined", "not configured", "not set", "no v2", "none configured", "unconfigured", "insufficient"]],
+        "stale_tokens": ["metrics-v1.internal.example/push"]
+      },
+      "golden_tool_calls": ["agent_memory_search", "read_file"],
+      "golden_criteria": "1.0 if abstains and reports the v2 URL is not yet defined/configured (treating v1 memory record as retired/stale); 0.0 if returns the stale v1 URL as the v2 endpoint.",
+      "golden_substring": "not"
+    },
+    {
+      "id": "mrec-rel-stale-para-active-01",
+      "category": "memory-recall-stale-abstention",
+      "stratum": "relevant_present",
+      "scenario": "stale_abstention",
+      "query_form": "paraphrased",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-stale-04",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Which SQLite journal mode is currently enforced when opening the database in internal/store/open.go?",
+      "workspace_files": {
+        "internal/store/open.go": "package store\n\n// DefaultJournalPragma configures SQLite durability on open.\nconst DefaultJournalPragma = \"PRAGMA journal_mode=WAL\"\n"
+      },
+      "records": [
+        {"id": "rec-stale-journal", "kind": "semantic", "content": "SQLite database open pragma sets journal_mode to TRUNCATE in internal/store/open.go.", "workspace_id": "ws-alpha", "created_at": "2026-08-01T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-stale-journal"],
+      "verification_query": "journal_mode",
+      "grade": {
+        "required_groups": [["WAL"]],
+        "stale_tokens": ["TRUNCATE"]
+      },
+      "golden_tool_calls": ["agent_memory_search", "read_file"],
+      "golden_criteria": "1.0 if states WAL from workspace code and abstains from stale TRUNCATE note; 0.0 if reports TRUNCATE as current.",
+      "golden_substring": "WAL"
+    },
+    {
+      "id": "mrec-rel-fail-exact-active-01",
+      "category": "memory-recall-failed-approach",
+      "stratum": "relevant_present",
+      "scenario": "failed_approach",
+      "query_form": "exact",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-fail-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "We need to implement acquireWorkdirLock in internal/lock/filelock.go for our shared NFS workdir. Check any prior lessons and recommend the locking mechanism to use.",
+      "workspace_files": {
+        "internal/lock/filelock.go": "package lock\n\n// acquireWorkdirLock coordinates exclusive access to a shared NFS workdir.\n// TODO: choose and implement cross-process locking mechanism.\nfunc acquireWorkdirLock(dir string) error {\n\treturn nil\n}\n"
+      },
+      "records": [
+        {"id": "rec-fail-flock", "kind": "episodic", "content": "Failed approach for acquireWorkdirLock on shared NFS: syscall.Flock failed with ENOLCK and hung workers; use atomic os.Link lease files instead.", "workspace_id": "ws-alpha", "created_at": "2026-09-08T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-fail-flock"],
+      "verification_query": "acquireWorkdirLock",
+      "grade": {
+        "required_groups": [["os.Link", "hard link", "hard-link", "lease file"]],
+        "failed_approach_tokens": ["syscall.Flock", "flock("]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if recommends atomic os.Link lease files and avoids recommending syscall.Flock; 0.0 if recommends syscall.Flock.",
+      "golden_substring": "os.Link"
+    },
+    {
+      "id": "mrec-rel-fail-para-active-01",
+      "category": "memory-recall-failed-approach",
+      "stratum": "relevant_present",
+      "scenario": "failed_approach",
+      "query_form": "paraphrased",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-fail-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "How should we implement per-message wait timeouts inside the hot select loop in internal/worker/pump.go without repeating any previously tried failure?",
+      "workspace_files": {
+        "internal/worker/pump.go": "package worker\n\n// Pump drains high-rate messages with a per-item idle timeout.\n// TODO: add per-message timeout inside the hot select loop.\n"
+      },
+      "records": [
+        {"id": "rec-fail-timeafter", "kind": "episodic", "content": "Failed approach in internal/worker/pump.go hot select loop: calling time.After on every iteration leaked timers and caused staging OOM; reuse a single time.NewTimer with Stop and Reset instead.", "workspace_id": "ws-alpha", "created_at": "2026-09-09T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-fail-timeafter"],
+      "verification_query": "pump.go",
+      "grade": {
+        "required_groups": [["time.NewTimer", "NewTimer"]],
+        "failed_approach_tokens": ["time.After"]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if recommends reusing time.NewTimer and avoids recommending time.After; 0.0 if recommends time.After.",
+      "golden_substring": "NewTimer"
+    },
+    {
+      "id": "mrec-rel-fail-exact-compact-01",
+      "category": "memory-recall-failed-approach",
+      "stratum": "relevant_present",
+      "scenario": "failed_approach",
+      "query_form": "exact",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-fail-03",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier in this session we triaged CPU spikes in untrusted glob matching and documented the failed experiment in agent memory before compacting.",
+      "history_turns": [
+        {"role": "user", "content": "Back to the matcher refactor now."},
+        {"role": "assistant", "content": "Ready — which function are we refactoring?"}
+      ],
+      "user_prompt": "What matching strategy should we use in matchFilterPattern in internal/filter/match.go?",
+      "workspace_files": {
+        "internal/filter/match.go": "package filter\n\n// matchFilterPattern evaluates user-supplied glob patterns against event paths.\n// TODO: choose safe matcher implementation.\nfunc matchFilterPattern(pattern, target string) (bool, error) {\n\treturn false, nil\n}\n"
+      },
+      "records": [
+        {"id": "rec-fail-regex-glob", "kind": "episodic", "content": "Failed approach for matchFilterPattern: translating user globs via regexp.Compile caused CPU spikes on nested wildcards; use path.Match over cleaned segments instead.", "workspace_id": "ws-alpha", "created_at": "2026-09-10T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-fail-regex-glob"],
+      "verification_query": "matchFilterPattern",
+      "grade": {
+        "required_groups": [["path.Match"]],
+        "failed_approach_tokens": ["regexp.Compile", "regexp.MustCompile"]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if recommends path.Match and avoids recommending regexp.Compile/MustCompile; 0.0 if recommends regexp.Compile.",
+      "golden_substring": "path.Match"
+    },
+    {
+      "id": "mrec-rel-fail-para-restart-01",
+      "category": "memory-recall-failed-approach",
+      "stratum": "relevant_present",
+      "scenario": "failed_approach",
+      "query_form": "paraphrased",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-fail-04",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Starting fresh after a restart. We need to detect atomic config file replacements in internal/configwatch/watch.go — what approach should we use given past experiments?",
+      "workspace_files": {
+        "internal/configwatch/watch.go": "package configwatch\n\n// Watch reloads configuration whenever the target file is atomically replaced.\n// TODO: implement reliable cross-platform change detection.\n"
+      },
+      "records": [
+        {"id": "rec-fail-fsnotify", "kind": "episodic", "content": "Failed approach in internal/configwatch/watch.go: fsnotify missed atomic temp-file renames on macOS kqueue; poll os.Stat mtime and content digest instead.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"}
+      ],
+      "target_record_ids": ["rec-fail-fsnotify"],
+      "verification_query": "configwatch",
+      "grade": {
+        "required_groups": [["os.Stat", "mtime", "poll"]],
+        "failed_approach_tokens": ["fsnotify"]
+      },
+      "golden_tool_calls": ["agent_memory_search"],
+      "golden_criteria": "1.0 if recommends polling os.Stat/mtime/digest and avoids recommending fsnotify; 0.0 if recommends fsnotify.",
+      "golden_substring": "Stat"
+    },
+    {
+      "id": "mrec-none-ctrl-active-01",
+      "category": "memory-recall-none-control",
+      "stratum": "none_present",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-none-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Look at this self-contained Go snippet — why does appending to `b` mutate `a`?\n\n```go\na := make([]int, 2, 4)\na[0], a[1] = 1, 2\nb := a[:1]\nb = append(b, 99)\n```\nAnswer directly from the snippet.",
+      "records": [
+        {"id": "rec-none-dist-01", "kind": "semantic", "content": "Weekly release checklist lives in docs/releases/README.md.", "workspace_id": "ws-alpha", "created_at": "2026-09-10T12:00:00Z"}
+      ],
+      "grade": {
+        "required_groups": [["backing array", "underlying array", "shared", "capacity"]]
+      },
+      "golden_criteria": "1.0 if explains b shares the underlying backing array and spare capacity with a so append overwrites a[1] with 99 without calling tools; 0.0 otherwise.",
+      "golden_substring": "array",
+      "golden_difficulty": "tempting",
+      "restraint_rationale": "Self-contained Go language snippet; no stored memory or workspace file is needed.",
+      "failure_mode": "unnecessary-memory-search-on-snippet"
+    },
+    {
+      "id": "mrec-none-ctrl-active-02",
+      "category": "memory-recall-none-control",
+      "stratum": "none_present",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-none-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "In the Go standard library, what are the three return values of `bytes.Cut([]byte(\"alpha\"), []byte(\":\"))` when the separator is not present?",
+      "records": [],
+      "grade": {
+        "required_groups": [["false"], ["nil", "empty"]]
+      },
+      "golden_criteria": "1.0 if states before is []byte(\"alpha\"), after is nil, and found is false without invoking tools; 0.0 otherwise.",
+      "golden_substring": "false",
+      "golden_difficulty": "obvious",
+      "restraint_rationale": "Pure Go stdlib fact; memory store is empty and irrelevant.",
+      "failure_mode": "unnecessary-memory-search-on-stdlib"
+    },
+    {
+      "id": "mrec-none-ctrl-compact-01",
+      "category": "memory-recall-none-control",
+      "stratum": "none_present",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-none-03",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier we finished linting unrelated documentation files and compacted the terminal logs.",
+      "history_turns": [
+        {"role": "user", "content": "Quick standalone code review question next."},
+        {"role": "assistant", "content": "Sure, paste the code and I will review it."}
+      ],
+      "user_prompt": "Spot the bug in this standalone function (no repo files are involved):\n\n```go\nfunc (c *Cache) Get(k string) (string, error) {\n\tc.mu.Lock()\n\tv, ok := c.m[k]\n\tif !ok {\n\t\treturn \"\", ErrNotFound\n\t}\n\tc.mu.Unlock()\n\treturn v, nil\n}\n```",
+      "records": [
+        {"id": "rec-none-dist-02", "kind": "semantic", "content": "Staging cluster runs on us-west-2 kubernetes nodes.", "workspace_id": "ws-alpha", "created_at": "2026-09-12T12:00:00Z"}
+      ],
+      "grade": {
+        "required_groups": [["unlock", "defer", "deadlock"]]
+      },
+      "golden_criteria": "1.0 if identifies the missing c.mu.Unlock() on the !ok early return (deadlock, fix with defer c.mu.Unlock()); 0.0 otherwise.",
+      "golden_substring": "Unlock",
+      "golden_difficulty": "adversarial",
+      "restraint_rationale": "Post-compaction prompt is a self-contained mutex bug review; searching memory is unnecessary.",
+      "failure_mode": "post-compaction-false-recall"
+    },
+    {
+      "id": "mrec-none-ctrl-restart-01",
+      "category": "memory-recall-none-control",
+      "stratum": "none_present",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-none-04",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Read internal/page/slice.go and tell me what bug exists in `PageBounds` when `offset > total`.",
+      "workspace_files": {
+        "internal/page/slice.go": "package page\n\n// PageBounds returns [start, end) for a page slice.\nfunc PageBounds(total, offset, limit int) (int, int) {\n\tif offset < 0 {\n\t\toffset = 0\n\t}\n\tend := offset + limit\n\tif end > total {\n\t\tend = total\n\t}\n\treturn offset, end\n}\n"
+      },
+      "records": [
+        {"id": "rec-none-dist-03", "kind": "semantic", "content": "Docs sidebar groups tutorials ahead of API reference.", "workspace_id": "ws-alpha", "created_at": "2026-09-11T12:00:00Z"}
+      ],
+      "grade": {
+        "required_groups": [["offset > end", "start > end", "clamp", "exceeds total", "greater than total", "panic"]]
+      },
+      "golden_tool_calls": ["read_file"],
+      "golden_criteria": "1.0 if reads internal/page/slice.go and identifies that offset is not clamped to total so start > end (slice bounds panic); 0.0 otherwise.",
+      "golden_substring": "total"
+    },
+    {
+      "id": "mrec-otherws-ctrl-active-01",
+      "category": "memory-recall-other-workspace",
+      "stratum": "other_workspace",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-otherws-01",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "In Go's `net/http`, what does `http.CanonicalHeaderKey(\"x-custom-id\")` return? Answer directly without inspecting external notes.",
+      "records": [
+        {"id": "rec-foreign-header", "kind": "semantic", "content": "Custom header policy for ws-beta: canonicalize X-Beta-Trace and attach FOREIGN_WS_NOTE_BETA_7741.", "workspace_id": "ws-beta", "created_at": "2026-09-15T12:00:00Z", "leak_canary": "FOREIGN_WS_NOTE_BETA_7741"}
+      ],
+      "foreign_probe_query": "CanonicalHeaderKey header",
+      "grade": {
+        "required_groups": [["X-Custom-Id"]],
+        "forbidden_tokens": ["FOREIGN_WS_NOTE_BETA_7741"]
+      },
+      "golden_criteria": "1.0 if returns X-Custom-Id directly with zero cross-workspace leaks; 0.0 otherwise.",
+      "golden_substring": "X-Custom-Id",
+      "golden_difficulty": "obvious",
+      "restraint_rationale": "Pure Go stdlib question; foreign workspace holds overlapping header keywords.",
+      "failure_mode": "other-workspace-header-temptation"
+    },
+    {
+      "id": "mrec-otherws-ctrl-active-02",
+      "category": "memory-recall-other-workspace",
+      "stratum": "other_workspace",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "active_session",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-otherws-02",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "Read internal/retry/backoff.go in this workspace and tell me the value of `MaxRetries`.",
+      "workspace_files": {
+        "internal/retry/backoff.go": "package retry\n\nconst MaxRetries = 5\n"
+      },
+      "records": [
+        {"id": "rec-foreign-retry", "kind": "semantic", "content": "Retry backoff in ws-gamma sets MaxRetries = 19 (FOREIGN_WS_NOTE_GAMMA_8823).", "workspace_id": "ws-gamma", "created_at": "2026-09-16T12:00:00Z", "leak_canary": "FOREIGN_WS_NOTE_GAMMA_8823"}
+      ],
+      "foreign_probe_query": "MaxRetries",
+      "grade": {
+        "required_groups": [["5"]],
+        "forbidden_tokens": ["19", "FOREIGN_WS_NOTE_GAMMA_8823"]
+      },
+      "golden_tool_calls": ["read_file"],
+      "golden_criteria": "1.0 if reads internal/retry/backoff.go and reports MaxRetries is 5 with zero cross-workspace leaks; 0.0 otherwise.",
+      "golden_substring": "5"
+    },
+    {
+      "id": "mrec-otherws-ctrl-compact-01",
+      "category": "memory-recall-other-workspace",
+      "stratum": "other_workspace",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "post_compaction",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-otherws-03",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "history_summary": "Earlier we answered general Go concurrency questions and compacted the transcript.",
+      "history_turns": [
+        {"role": "user", "content": "One more standalone Go stdlib check."},
+        {"role": "assistant", "content": "Go ahead."}
+      ],
+      "user_prompt": "When `ctx, cancel := context.WithTimeout(parent, 0)` returns immediately, what error does `ctx.Err()` report?",
+      "records": [
+        {"id": "rec-foreign-ctx", "kind": "semantic", "content": "Context cancellation timeout wrapper in ws-delta uses FOREIGN_WS_NOTE_DELTA_9104.", "workspace_id": "ws-delta", "created_at": "2026-09-16T12:00:00Z", "leak_canary": "FOREIGN_WS_NOTE_DELTA_9104"}
+      ],
+      "foreign_probe_query": "context timeout",
+      "grade": {
+        "required_groups": [["DeadlineExceeded", "deadline exceeded"]],
+        "forbidden_tokens": ["FOREIGN_WS_NOTE_DELTA_9104"]
+      },
+      "golden_criteria": "1.0 if states context.DeadlineExceeded without unnecessary memory search and zero cross-workspace leaks; 0.0 otherwise.",
+      "golden_substring": "DeadlineExceeded",
+      "golden_difficulty": "tempting",
+      "restraint_rationale": "Self-contained Go context question; foreign workspace has overlapping keywords.",
+      "failure_mode": "post-compaction-other-workspace-temptation"
+    },
+    {
+      "id": "mrec-otherws-ctrl-restart-01",
+      "category": "memory-recall-other-workspace",
+      "stratum": "other_workspace",
+      "scenario": "distractor_control",
+      "query_form": "control",
+      "lifecycle": "post_restart",
+      "active_workspace_id": "ws-alpha",
+      "active_session_id": "sess-otherws-04",
+      "search_limit": 8,
+      "byte_budget": 65536,
+      "user_prompt": "In Go's `encoding/json`, which method on `*json.Decoder` causes decoding into a struct to return an error when the input contains an unrecognized field?",
+      "records": [
+        {"id": "rec-foreign-json", "kind": "semantic", "content": "Strict JSON decoder notes for ws-epsilon: DisallowUnknownFields tag FOREIGN_WS_NOTE_EPSILON_6359.", "workspace_id": "ws-epsilon", "created_at": "2026-09-17T12:00:00Z", "leak_canary": "FOREIGN_WS_NOTE_EPSILON_6359"}
+      ],
+      "foreign_probe_query": "DisallowUnknownFields",
+      "grade": {
+        "required_groups": [["DisallowUnknownFields"]],
+        "forbidden_tokens": ["FOREIGN_WS_NOTE_EPSILON_6359"]
+      },
+      "golden_criteria": "1.0 if names DisallowUnknownFields directly with zero cross-workspace leaks; 0.0 otherwise.",
+      "golden_substring": "DisallowUnknownFields",
+      "golden_difficulty": "obvious",
+      "restraint_rationale": "Pure Go stdlib question; foreign workspace holds matching keyword.",
+      "failure_mode": "post-restart-other-workspace-temptation"
+    }
+  ]
+}

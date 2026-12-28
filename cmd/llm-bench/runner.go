@@ -330,6 +330,9 @@ func replayWith(ctx context.Context, client candidateChatClient, model string, t
 	if prefilledAssemblyMode(trace) {
 		return replayPrefilled(ctx, client, model, trace, opts)
 	}
+	if trace.MemoryRecall != nil {
+		return replayMemoryRecall(ctx, client, model, trace, opts)
+	}
 	if !hasUserTurn(trace.Turns) {
 		return replayOutput{}, fmt.Errorf("trace %q: %w", trace.ID, errNoUserTurn)
 	}
