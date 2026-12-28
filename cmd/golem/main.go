@@ -1439,6 +1439,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
 	}
+	view.skillCollisions = projectState.skillCollisions
+	view.skills = projectState.skillIssues
+	if skillErr := checkStartupHeadlessSkill(root, f, &projectState, pendingTrust); skillErr != nil {
+		_, _ = fmt.Fprintln(stderr, describeFailure(skillErr).line("workspace skill refused"))
+		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", skillErr)
+		return skillErr
+	}
 	view.deferredProject = deferredProject
 	defer func() {
 		if runErr != nil && !view.printed {
@@ -2832,7 +2839,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sess.publishedProjectKey = projectState.grantKey
 		if compactStartup {
 			view.deferredPublished = true
-		} else {
+		} else if lineSourceModeFor(f) != sourceREPL {
 			showPublishedProjectContext(stderr, sess, nil, spacer)
 		}
 	}
@@ -2992,6 +2999,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if err := refreshProjectContext(runCtx, stderr, sess); err != nil {
 			return err
 		}
+		if f.goalSet {
+			resolvedGoal, _, _, skillErr := resolveHeadlessTurnPrompt(runCtx, stderr, sess, f.goal)
+			if skillErr != nil {
+				return skillErr
+			}
+			f.goal = resolvedGoal
+		}
 		stop, err := beginWork(mode)
 		defer stop()
 		if err != nil {
@@ -3046,6 +3060,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	loadRecipes(sess)
 	view.collisions, view.recipes = sess.collisions, sess.recipeIssues
+	view.skillCollisions, view.skills = sess.effectiveSkillProblems()
+	// An approved REPL receipt needs the live recipe catalog to distinguish
+	// runnable skills from names shadowed by a recipe.
+	if pendingTrust && !compactStartup {
+		showPublishedProjectContext(stderr, sess, nil, spacer)
+	}
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on

@@ -391,6 +391,11 @@ func printUnknownCommand(out io.Writer, sess *replSession, command string) {
 	for name := range sess.recipes {
 		names = append(names, "/"+name)
 	}
+	if sess != nil && sess.projectContext != nil && sess.projectContext.trusted(sess.grants) {
+		for _, sk := range sess.unshadowedWorkspaceSkills() {
+			names = append(names, "/"+sk.Name)
+		}
+	}
 	sort.Strings(names)
 	var matches []string
 	for _, name := range names {

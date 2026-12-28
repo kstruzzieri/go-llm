@@ -18,7 +18,8 @@ import (
 //     GEMINI.md and their local and override variants, the legacy rules files)
 //     plus the MCP and OpenCode configs that name commands to launch.
 //   - Folders holding other agents' settings, hooks, rules, commands and
-//     skills; a hook or plugin there runs code.
+//     skills (including .agents for workspace Agent Skills); a hook or plugin
+//     there runs code.
 //   - Golem's own files: .golem.json carries the post-write verify argv, and
 //     models.json is discovered from the working directory and its base_url
 //     decides where every prompt is sent. .agent holds proof state.
@@ -28,7 +29,7 @@ var harnessPaths = []string{
 	"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md",
 	".cursorrules", ".windsurfrules", ".clinerules", ".mcp.json",
 	"opencode.json", "opencode.jsonc", ".golem.json", "models.json",
-	".claude", ".cursor", ".windsurf", ".gemini", ".codex", ".opencode", ".agent",
+	".claude", ".cursor", ".windsurf", ".gemini", ".codex", ".opencode", ".agent", ".agents",
 	".github/copilot-instructions.md", ".github/instructions", ".github/prompts",
 	".github/agents", ".github/hooks", ".github/copilot",
 	".vscode/mcp.json", ".vscode/settings.json",
