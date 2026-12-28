@@ -156,103 +156,6 @@ func (r unixRunner) Run(ctx context.Context, spec execSpec) (execResult, error) 
 	return res, nil
 }
 
-// openFDIdentity snapshots a pinned descriptor's open-file identity on Unix
-// platforms without Linux's kcmp(KCMP_FILE) (or when kcmp is unavailable).
-// Holding a private FD_CLOEXEC duplicate open keeps the kernel object alive so
-// pipe addresses, socket inodes, and Darwin kernel-control units cannot be
-// recycled before the identity check completes.
-type openFDIdentity struct {
-	dev          uint64
-	ino          uint64
-	mode         uint32
-	statusFlags  int
-	peer         fdPeerIdentity
-	identifiable bool
-}
-
-func snapshotOpenFD(fd int) (openFDIdentity, bool) {
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return openFDIdentity{}, false
-	}
-	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
-	if err != nil {
-		return openFDIdentity{}, false
-	}
-	peer, peerIdentifiable, peerOK := snapshotFDPeer(fd, uint32(st.Mode))
-	if !peerOK {
-		return openFDIdentity{}, false
-	}
-	return openFDIdentity{
-		dev:          uint64(st.Dev),
-		ino:          uint64(st.Ino),
-		mode:         uint32(st.Mode),
-		statusFlags:  fl,
-		peer:         peer,
-		identifiable: st.Ino != 0 || peerIdentifiable,
-	}, true
-}
-
-func matchesOpenFDIdentity(want openFDIdentity, fd int) bool {
-	if !want.identifiable {
-		return false
-	}
-	got, ok := snapshotOpenFD(fd)
-	if !ok || !got.identifiable {
-		return false
-	}
-	return got.dev == want.dev &&
-		got.ino == want.ino &&
-		got.mode == want.mode &&
-		got.statusFlags == want.statusFlags &&
-		got.peer == want.peer
-}
-
-// repairInheritableFD pins fd with a private FD_CLOEXEC duplicate before
-// calling maySetCloexec outside syscall.ForkLock (preventing recursive RLock
-// deadlocks when maySetCloexec calls kernelControlID), then re-verifies under
-// ForkLock.Lock that fd still refers to the exact same open file description
-// before calling F_SETFD. If fd was closed or reused, the replacement
-// descriptor is left untouched and the audit fails closed (#711).
-func repairInheritableFD(backend string, fd int, maySetCloexec func(fd int) bool) (bool, error) {
-	pin, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 3)
-	if errors.Is(err, unix.EBADF) {
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("tools: %s audit fd %d: %w", backend, fd, err)
-	}
-	defer func() { _ = unix.Close(pin) }()
-
-	pinID, hasPinID := snapshotOpenFD(pin)
-	if !maySetCloexec(pin) {
-		return false, nil
-	}
-
-	syscall.ForkLock.Lock()
-	curFlags, getErr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-	var same bool
-	if getErr == nil {
-		same = sameOpenFileDescription(pin, pinID, hasPinID, fd)
-	}
-	var setErr error
-	if getErr == nil && same && curFlags&unix.FD_CLOEXEC == 0 {
-		_, setErr = unix.FcntlInt(uintptr(fd), unix.F_SETFD, curFlags|unix.FD_CLOEXEC)
-	}
-	syscall.ForkLock.Unlock()
-
-	if getErr != nil {
-		return false, fmt.Errorf("tools: %s mark fd %d close-on-exec: %w", backend, fd, getErr)
-	}
-	if !same {
-		return false, fmt.Errorf("tools: %s mark fd %d close-on-exec: descriptor changed before repair", backend, fd)
-	}
-	if setErr != nil {
-		return false, fmt.Errorf("tools: %s mark fd %d close-on-exec: %w", backend, fd, setErr)
-	}
-	return true, nil
-}
-
 // rejectInheritableFDs lists this process's descriptor directory (dir:
 // /proc/self/fd on Linux, /dev/fd on macOS) immediately before a native spawn
 // and fails closed on any descriptor above stdio without FD_CLOEXEC. The
@@ -260,15 +163,17 @@ func repairInheritableFD(backend string, fd int, maySetCloexec func(fd int) bool
 // Seatbelt command starts with POSIX_SPAWN_CLOEXEC_DEFAULT, so only stdio
 // reaches it and the audit is a second line there. Neither backend re-checks
 // writes or connects through an already-open descriptor against its policy.
-// maySetCloexec, when non-nil, identifies descriptors that may be marked
-// close-on-exec instead of refused; it must refuse on any doubt. An entry
-// gone by inspection (EBADF: closed during the scan, or the listing's own
-// descriptor) is ignored. The audit changes no other descriptor flags and
-// never closes an audited descriptor. The names are read without stat:
-// fdescfs cannot stat some descriptors, a kqueue among them. Under bwrap the
+// maySkip, when non-nil, identifies a known descriptor that the selected
+// spawner unconditionally excludes in the child, including any replacement
+// at the same number. It must refuse on any doubt and run outside ForkLock.
+// The audit never duplicates, closes, or changes an audited descriptor,
+// since even closing a duplicate can release the host's POSIX record locks.
+// An entry gone by inspection (EBADF: closed during the scan, or the listing's
+// own descriptor) is ignored. The names are read without stat because fdescfs
+// cannot stat some descriptors, a kqueue among them. Under bwrap the
 // scan and the spawn are not one kernel-atomic operation; that residual
 // interval is the documented D10 limitation.
-func rejectInheritableFDs(backend, dir string, maySetCloexec func(fd int) bool) error {
+func rejectInheritableFDs(backend, dir string, maySkip func(fd int) bool) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("tools: %s audit inherited fds: %w", backend, err)
@@ -312,14 +217,8 @@ func rejectInheritableFDs(backend, dir string, maySetCloexec func(fd int) bool) 
 		if flags&unix.FD_CLOEXEC != 0 {
 			continue
 		}
-		if maySetCloexec != nil {
-			repaired, repairErr := repairInheritableFD(backend, fd, maySetCloexec)
-			if repairErr != nil {
-				return repairErr
-			}
-			if repaired {
-				continue
-			}
+		if maySkip != nil && maySkip(fd) {
+			continue
 		}
 		return fmt.Errorf("tools: %s refuses to spawn with inheritable host fd %d (missing FD_CLOEXEC); "+
 			"it was inherited from the process that launched this agent, which must set FD_CLOEXEC "+

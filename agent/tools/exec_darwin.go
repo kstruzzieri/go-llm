@@ -165,15 +165,17 @@ const seatbeltNetsrcControl = "com.apple.netsrc"
 const sysprotoControl = 2
 
 // seatbeltRejectInheritableFDs is the shared descriptor audit over macOS's
-// per-process descriptor directory (#576). It marks libSystem's netsrc control
-// socket close-on-exec, preserving the parent's resolver while preventing
-// children from using or disrupting its socket. Every other descriptor is
-// refused, including other kernel controls (a leaked utun socket is IP egress).
+// per-process descriptor directory (#576). It exempts libSystem's netsrc
+// socket because nativeSpawn always excludes non-stdio descriptors in the
+// child (POSIX_SPAWN_CLOEXEC_DEFAULT), even when a host concurrently replaces
+// the recognized socket. The audit leaves parent descriptors and locks intact.
+// Every other inheritable descriptor is refused, including other kernel
+// controls (a leaked utun socket is IP egress).
 func seatbeltRejectInheritableFDs() error {
 	return rejectInheritableFDs("seatbelt", "/dev/fd", netsrcControlSocket(kernelControlID, unix.Getpeername))
 }
 
-// netsrcControlSocket identifies descriptors the audit may mark close-on-exec:
+// netsrcControlSocket identifies resolver sockets the audit may exempt:
 // fd is a kernel control socket (AF_SYSTEM/AF_SYS_CONTROL, hence
 // SYSPROTO_CONTROL) connected to the netsrc control, whose id is
 // resolved at most once per audit. A family match alone is never enough,
@@ -198,37 +200,6 @@ func netsrcControlSocket(controlID func(string) (uint32, error), peer func(int) 
 		ctl, ok := sa.(*unix.SockaddrCtl)
 		return ok && ctl.ID == id
 	}
-}
-
-// fdPeerIdentity captures a Darwin kernel-control socket's connected peer
-// (control ID and kernel-unique unit number). While the audit holds its
-// private FD_CLOEXEC pin open, XNU cannot free the socket or assign the same
-// (ctlID, ctlUnit) pair to another descriptor (#711).
-type fdPeerIdentity struct {
-	isCtl   bool
-	ctlID   uint32
-	ctlUnit uint32
-}
-
-func snapshotFDPeer(fd int, mode uint32) (fdPeerIdentity, bool, bool) {
-	if mode&unix.S_IFMT != unix.S_IFSOCK {
-		return fdPeerIdentity{}, false, true
-	}
-	sa, err := unix.Getpeername(fd)
-	if err != nil {
-		if errors.Is(err, unix.ENOTCONN) || errors.Is(err, unix.EOPNOTSUPP) {
-			return fdPeerIdentity{}, false, true
-		}
-		return fdPeerIdentity{}, false, false
-	}
-	if ctl, ok := sa.(*unix.SockaddrCtl); ok && ctl.ID != 0 && ctl.Unit != 0 {
-		return fdPeerIdentity{isCtl: true, ctlID: ctl.ID, ctlUnit: ctl.Unit}, true, true
-	}
-	return fdPeerIdentity{}, false, true
-}
-
-func sameOpenFileDescription(_ int, pinID openFDIdentity, hasPinID bool, fd int) bool {
-	return hasPinID && matchesOpenFDIdentity(pinID, fd)
 }
 
 // kernelControlID resolves a kernel control's id (CTLIOCGINFO) through a

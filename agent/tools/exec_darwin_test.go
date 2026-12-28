@@ -2890,32 +2890,6 @@ func leakFD(t *testing.T, fd int) int {
 	return fd
 }
 
-// inheritableHostFDs lists the descriptors above stdio a child would
-// inherit, read without the audit's code.
-func inheritableHostFDs(t *testing.T) []int {
-	t.Helper()
-	f, err := os.Open("/dev/fd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	names, err := f.Readdirnames(-1)
-	_ = f.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fds []int
-	for _, name := range names {
-		var fd int
-		if _, err := fmt.Sscan(name, &fd); err != nil || fd <= 2 {
-			continue
-		}
-		if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil && flags&unix.FD_CLOEXEC == 0 {
-			fds = append(fds, fd)
-		}
-	}
-	return fds
-}
-
 // seatbeltShellSpec runs script under /bin/sh in ws.
 func seatbeltShellSpec(t *testing.T, ws, script string) execSpec {
 	t.Helper()
@@ -2996,7 +2970,7 @@ func TestSeatbeltValidateSandboxRefusesInheritableFD(t *testing.T) {
 	}
 }
 
-// The netsrc repair keys on the control's id, never on the socket family:
+// The netsrc exemption keys on the control's id, never on the socket family:
 // another kernel control a launcher leaks (here com.apple.network.statistics,
 // which an unprivileged process can connect; utun_control, IP egress, needs
 // root) is refused like any other descriptor.
@@ -3068,8 +3042,8 @@ func TestSeatbeltNetsrcNotInherited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
-		t.Errorf("construction left netsrc inheritable: flags=%d err=%v", flags, err)
+	if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags != 0 {
+		t.Errorf("construction changed parent netsrc: flags=%d err=%v, want unchanged flags", flags, err)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -3083,10 +3057,7 @@ func TestSeatbeltNetsrcNotInherited(t *testing.T) {
 	}
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background=%t", background), func(t *testing.T) {
-			// Also repair resolver sockets created after backend construction.
-			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
-				t.Fatal(err)
-			}
+			// An exempt resolver socket stays open in the parent on each spawn.
 			if background {
 				out := &lockedBuffer{}
 				proc, err := backend.Start(spec, out, out)
@@ -3104,6 +3075,9 @@ func TestSeatbeltNetsrcNotInherited(t *testing.T) {
 				if err != nil || res.ExitCode != 0 || !strings.Contains(string(res.Stdout), "HELPER-OK: netsrc closed") {
 					t.Fatalf("foreground result=%+v err=%v stdout=%s", res, err, res.Stdout)
 				}
+			}
+			if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags != 0 {
+				t.Errorf("spawn changed parent netsrc: flags=%d err=%v, want unchanged flags", flags, err)
 			}
 			query()
 		})
@@ -3204,7 +3178,7 @@ func TestSeatbeltExecRestrictedToAllowances(t *testing.T) {
 
 // libSystem's resolver leaves a non-CLOEXEC com.apple.netsrc control socket in
 // the process after a lookup that returns several addresses; "localhost"
-// (::1 and 127.0.0.1) is one. The audit repairs it without breaking DNS or commands.
+// (::1 and 127.0.0.1) is one. Child-side exclusion preserves DNS and commands.
 func TestSeatbeltRunsAfterLocalhostLookup(t *testing.T) {
 	requireSeatbeltCapability(t)
 	if _, err := net.LookupHost("localhost"); err != nil {
@@ -3214,17 +3188,17 @@ func TestSeatbeltRunsAfterLocalhostLookup(t *testing.T) {
 	if res.ExitCode != 0 || string(res.Stdout) != "hi\n" {
 		t.Fatalf("exit=%d stdout=%q stderr=%q, want exit 0 and \"hi\\n\"", res.ExitCode, res.Stdout, res.Stderr)
 	}
-	if fds := inheritableHostFDs(t); len(fds) != 0 {
-		t.Fatalf("command left inheritable descriptors: %v", fds)
+	if err := seatbeltRejectInheritableFDs(); err != nil {
+		t.Fatalf("audit after localhost lookup = %v, want only known excluded descriptors", err)
 	}
 	if _, err := net.LookupHost("localhost"); err != nil {
-		t.Fatalf("LookupHost(localhost) after repair: %v", err)
+		t.Fatalf("LookupHost(localhost) after command: %v", err)
 	}
 }
 
-// The repair refuses on any doubt: a getpeername or id-resolution error,
+// The exemption refuses on any doubt: a getpeername or id-resolution error,
 // a peer that is not a kernel control, or another control's id.
-func TestSeatbeltNetsrcRepairRefusesOnDoubt(t *testing.T) {
+func TestSeatbeltNetsrcExemptionRefusesOnDoubt(t *testing.T) {
 	const netsrc = 7
 	errBoom := errors.New("boom")
 	idOK := func(name string) (uint32, error) {
@@ -3254,10 +3228,10 @@ func TestSeatbeltNetsrcRepairRefusesOnDoubt(t *testing.T) {
 	}
 	t.Run("id resolved once per audit", func(t *testing.T) {
 		calls := 0
-		mayRepair := netsrcControlSocket(func(string) (uint32, error) { calls++; return netsrc, nil },
+		maySkip := netsrcControlSocket(func(string) (uint32, error) { calls++; return netsrc, nil },
 			func(int) (unix.Sockaddr, error) { return &unix.SockaddrCtl{ID: netsrc}, nil })
-		mayRepair(3)
-		mayRepair(4)
+		maySkip(3)
+		maySkip(4)
 		if calls != 1 {
 			t.Fatalf("id resolutions = %d, want 1", calls)
 		}

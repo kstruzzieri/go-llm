@@ -48,7 +48,7 @@ func platformTestSetup() {
 	}
 }
 
-func TestInheritedFDAuditRejectsCloseOnExecFailure(t *testing.T) {
+func TestInheritedFDAuditClosedExemptDescriptor(t *testing.T) {
 	dir := t.TempDir()
 	fd, err := syscall.Open(dir, syscall.O_RDONLY, 0)
 	if err != nil {
@@ -68,12 +68,12 @@ func TestInheritedFDAuditRejectsCloseOnExecFailure(t *testing.T) {
 		closed = true
 		return true
 	})
-	if err == nil {
-		t.Fatal("audit accepted an allowed repair whose F_SETFD cannot succeed")
+	if err != nil {
+		t.Fatalf("audit of a closed exempt descriptor = %v, want no repair attempt", err)
 	}
 }
 
-func TestInheritedFDAuditRejectsReusedDescriptor(t *testing.T) {
+func TestInheritedFDAuditPreservesReusedDescriptor(t *testing.T) {
 	cases := []struct {
 		name  string
 		setup func(t *testing.T, dir string) (fd int, replace func(targetFD int) func(), cleanup func())
@@ -183,8 +183,8 @@ func TestInheritedFDAuditRejectsReusedDescriptor(t *testing.T) {
 			if extraCleanup != nil {
 				defer extraCleanup()
 			}
-			if err == nil || !strings.Contains(err.Error(), "descriptor changed before repair") {
-				t.Fatalf("err = %v, want descriptor-changed refusal", err)
+			if err != nil {
+				t.Fatalf("audit with child-side descriptor exclusion = %v, want no parent repair", err)
 			}
 			flags, ferr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 			if ferr != nil {
@@ -197,8 +197,8 @@ func TestInheritedFDAuditRejectsReusedDescriptor(t *testing.T) {
 	}
 }
 
-func TestInheritedFDAuditRepairAndRefusalBehaviorUnchanged(t *testing.T) {
-	t.Run("allowed unchanged descriptor is repaired", func(t *testing.T) {
+func TestInheritedFDAuditExemptionAndRefusal(t *testing.T) {
+	t.Run("exempt descriptor is unchanged", func(t *testing.T) {
 		fdDir := t.TempDir()
 		f := filepath.Join(t.TempDir(), "target")
 		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
@@ -213,14 +213,14 @@ func TestInheritedFDAuditRepairAndRefusalBehaviorUnchanged(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := rejectInheritableFDs("test", fdDir, func(int) bool { return true }); err != nil {
-			t.Fatalf("unchanged allowed fd failed repair: %v", err)
+			t.Fatalf("exempt fd was refused: %v", err)
 		}
 		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if flags&unix.FD_CLOEXEC == 0 {
-			t.Fatalf("repaired fd %d missing FD_CLOEXEC", fd)
+		if flags != 0 {
+			t.Fatalf("exempt fd %d flags = %#x, want unchanged flags", fd, flags)
 		}
 	})
 
@@ -261,7 +261,7 @@ func TestInheritedFDAuditRepairAndRefusalBehaviorUnchanged(t *testing.T) {
 }
 
 // TestInheritedFDAuditConcurrentForkLockNoDeadlock proves that calling
-// maySetCloexec outside syscall.ForkLock (when maySetCloexec itself takes
+// maySkip outside syscall.ForkLock (when maySkip itself takes
 // ForkLock.RLock, as Darwin's kernelControlID does) cannot deadlock against
 // concurrent ForkLock.Lock writers (os/exec, nativeCmd.Start) or os.Pipe.
 func TestInheritedFDAuditConcurrentForkLockNoDeadlock(t *testing.T) {
@@ -315,15 +315,13 @@ func TestInheritedFDAuditConcurrentForkLockNoDeadlock(t *testing.T) {
 	}()
 
 	done := make(chan error, 1)
+	calls := 0
 	go func() {
 		for range 40 {
-			// Clear FD_CLOEXEC so each iteration exercises the slow path and
-			// invokes maySetCloexec (which takes ForkLock.RLock like kernelControlID).
-			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
-				done <- err
-				return
-			}
+			// The audit leaves FD_CLOEXEC clear, so every iteration exercises
+			// maySkip's ForkLock.RLock as kernelControlID does.
 			err := rejectInheritableFDs("test", fdDir, func(int) bool {
+				calls++
 				syscall.ForkLock.RLock()
 				runtime.Gosched()
 				syscall.ForkLock.RUnlock()
@@ -343,6 +341,12 @@ func TestInheritedFDAuditConcurrentForkLockNoDeadlock(t *testing.T) {
 		wg.Wait()
 		if err != nil {
 			t.Fatalf("concurrent audit failed: %v", err)
+		}
+		if calls != 40 {
+			t.Errorf("concurrent audit callback calls = %d, want 40", calls)
+		}
+		if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags != 0 {
+			t.Errorf("F_GETFD(%d) after concurrent audit = %d, %v; want unchanged flags", fd, flags, err)
 		}
 	case <-time.After(5 * time.Second):
 		close(stop)
