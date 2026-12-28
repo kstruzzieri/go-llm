@@ -518,7 +518,7 @@ func finishMutatedStaging(ctx context.Context, store *rag.SQLiteStore, staging i
 			"golem: refusing to publish an unusable index (sources=%d, vector spaces=%v, legacy=%v); a generation must keep at least one source",
 			stats.TotalSources, probe.KnownIDs, probe.HasUnknown)
 	}
-	if err := chmodIndexDBFiles(staging.dbPath); err != nil {
+	if err := chmodIndexStoreDBFiles(ctx, store, staging.dbPath); err != nil {
 		return err
 	}
 	status, errorCount := "complete", 0

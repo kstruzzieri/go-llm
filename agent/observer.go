@@ -17,7 +17,8 @@ type Observer interface {
 	OnToken(ctx context.Context, e TokenEvent) error
 }
 
-// StepEvent reports a completed model turn.
+// StepEvent reports a completed model turn. Tool calls and route outcomes
+// are private copies. Mutating them cannot change the recorded step or routing.
 type StepEvent struct {
 	Index        int
 	Response     provider.ChatResponse

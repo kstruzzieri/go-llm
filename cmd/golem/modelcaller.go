@@ -24,6 +24,7 @@ import (
 // mirrors agent.planExecutor (which is unexported, so we redeclare it here).
 type chatStreamer interface {
 	ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error
+	Outcome() *provider.RouteOutcome
 }
 
 // observedWriteTimeout bounds passive real-run capability observation writes
@@ -169,7 +170,17 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		RequiredCaps:   agent.ModelCallCapabilities(len(req.Tools) > 0),
 		SessionID:      req.SessionID,
 	}
-	if len(m.chain) > 0 {
+	if req.Provider != "" && req.Model != "" {
+		if strings.Contains(req.Provider, "/") {
+			return agent.ModelResult{}, fmt.Errorf("golem: invalid pinned provider %q", req.Provider)
+		}
+		pinned := req.Provider + "/" + req.Model
+		if len(m.chain) > 0 && !chainAdmitsPin(m.chain, req.Provider, req.Model) {
+			return agent.ModelResult{}, fmt.Errorf("golem: pinned model %q is not in preferred chain", pinned)
+		}
+		rr.PreferredChain = []string{pinned}
+		rr.StrictChain = true
+	} else if len(m.chain) > 0 {
 		rr.PreferredChain = m.chain
 		rr.StrictChain = true
 	}
@@ -190,6 +201,12 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		return nil
 	})
 	execErr := plan.ExecuteChatStream(ctx, wrapped)
+	// A clean EOF without Done still has a finalized route. Recovery needs
+	// that route even when passive evidence recording is disabled.
+	planOutcome := plan.Outcome()
+	if execErr == nil && outcome == nil {
+		outcome = planOutcome
+	}
 	final := getFinal()
 	final.RouteOutcome = outcome
 	if m.obs != nil {
@@ -197,10 +214,7 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		// aborted on the Done chunk, ExecuteChatStream finalized the outcome
 		// with AttemptStatusUnknown, whereas the pre-callback chunk carried
 		// the pending AttemptStatusSucceeded outcome.
-		var recordOutcome *provider.RouteOutcome
-		if op, ok := plan.(interface{ Outcome() *provider.RouteOutcome }); ok {
-			recordOutcome = op.Outcome()
-		}
+		recordOutcome := planOutcome
 		if recordOutcome == nil {
 			recordOutcome = outcome
 		}
@@ -216,6 +230,16 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 		m.obs.record(plan, recordOutcome, sentReq, final, execErr)
 	}
 	return agent.ModelResult{Response: final, RouteOutcome: outcome}, execErr
+}
+
+func chainAdmitsPin(chain []string, providerName, modelName string) bool {
+	qualified := providerName + "/" + modelName
+	for _, sel := range chain {
+		if sel == qualified || (!strings.Contains(sel, "/") && sel == modelName) {
+			return true
+		}
+	}
+	return false
 }
 
 // capChecker is the narrow subset of *provider.ModelRegistry the preflight needs.

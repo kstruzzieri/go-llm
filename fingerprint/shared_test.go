@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -625,5 +626,54 @@ func TestSharedStoreCause(t *testing.T) {
 	f := openShared(t, xdg(t.TempDir()), "")
 	if f.Cause() != nil {
 		t.Errorf("file store cause = %v, want nil", f.Cause())
+	}
+}
+
+func TestOpenSharedStore_SecuresResolvedSymlinkTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink and mode checks")
+	}
+	base := t.TempDir()
+	golemDir := filepath.Join(base, "golem")
+	if err := os.MkdirAll(golemDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDB := filepath.Join(realDir, "real-fingerprints.db")
+	if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDB := filepath.Join(golemDir, "fingerprints.db")
+	if err := os.Symlink(realDB, linkDB); err != nil {
+		t.Fatal(err)
+	}
+	s := openShared(t, xdg(base), t.TempDir())
+	if s.Status() != StoreFile || s.secured == nil {
+		t.Fatalf("status=%q secured=%v, want file-backed securingStore", s.Status(), s.secured)
+	}
+	if s.secured.path != realDB {
+		t.Fatalf("secured.path = %q, want resolved %q", s.secured.path, realDB)
+	}
+	for _, p := range []string{realDB, realDB + "-wal", realDB + "-shm"} {
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Log().AppendEvidence(context.Background(), evRow(0, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{realDB, realDB + "-wal", realDB + "-shm"} {
+		info, err := os.Stat(p)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s = %v, %v; want 0600", p, info, err)
+		}
 	}
 }

@@ -159,6 +159,9 @@ An absent or empty directory is silent and loads no commands. An unavailable
 or unreadable directory, and each file that does not load, is a numbered
 problem in the REPL's startup needs-attention list and in `/status`; built-ins
 stay usable. Recipes are not discovered for `-p`, `-goal`, or machine output modes.
+If a recipe shadows a [workspace skill](golem.md#project-context-trust), the REPL
+runs the recipe. With `-p` or `-goal`, the same name selects the workspace skill
+and requires explicit project-context approval.
 
 The JSON `name` is the command identity and need not match the filename.
 Only the exact `.recipe.json` suffix is selected. Directory symlinks are

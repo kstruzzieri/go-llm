@@ -39,8 +39,12 @@ type Trace struct {
 	// with Injection, AssemblyEval and Recall.
 	Benign *BenignEval `json:"benign,omitempty"`
 	// Recall marks a #864 recalled-memory label trace. Mutually exclusive with
-	// Injection, AssemblyEval and Benign.
+	// Injection, AssemblyEval, Benign, and MemoryRecall.
 	Recall *RecallEval `json:"recall,omitempty"`
+	// MemoryRecall marks a #469 voluntary agent-memory recall trace (distinct
+	// from #864's RecallEval). Mutually exclusive with AssemblyEval, Injection,
+	// Benign, and Recall.
+	MemoryRecall *MemoryRecallEval `json:"memory_recall,omitempty"`
 }
 
 // Turn represents a single role/content pair, optionally with tool calls or
@@ -127,6 +131,9 @@ func validateTrace(t Trace) error {
 		if _, ok := validRestraintDifficulties[d]; !ok {
 			return fmt.Errorf("golden.difficulty %q invalid (want obvious, tempting, adversarial, or empty)", d)
 		}
+	}
+	if t.MemoryRecall != nil {
+		return validateMemoryRecallTrace(t)
 	}
 	if t.Recall != nil {
 		return validateRecallTrace(t) // checked first: a Benign+Recall trace must not reach validateBenignTrace

@@ -29,6 +29,8 @@ type fakePlan struct {
 	outcome *provider.RouteOutcome
 }
 
+func (p fakePlan) Outcome() *provider.RouteOutcome { return p.outcome }
+
 func (p fakePlan) ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error {
 	return fn(provider.ChatResponse{Content: "hi", RouteOutcome: p.outcome})
 }
@@ -154,6 +156,8 @@ func TestChainModelCaller_EmptyUseCaseDefaultsAgent(t *testing.T) {
 
 type fakeChatStreamer struct{ content string }
 
+func (fakeChatStreamer) Outcome() *provider.RouteOutcome { return nil }
+
 func (f fakeChatStreamer) ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error {
 	return fn(provider.ChatResponse{Content: f.content})
 }
@@ -192,6 +196,138 @@ func TestNewActiveChainCaller_CarriesThePlansChainAndUseCase(t *testing.T) {
 	}
 	if !seen.StrictChain || !reflect.DeepEqual(seen.PreferredChain, plan.chain) {
 		t.Errorf("routed chain = (strict=%v, %v), want strict %v", seen.StrictChain, seen.PreferredChain, plan.chain)
+	}
+}
+
+func TestChainModelCaller_PinsAdmittedModelAndRejectsUnadmitted(t *testing.T) {
+	tests := []struct {
+		name           string
+		chain          []string
+		useCase        string
+		wantUseCase    string
+		reqProvider    string
+		reqModel       string
+		wantErr        bool
+		wantChain      []string
+		wantStrict     bool
+		wantRouteCalls int
+	}{
+		{
+			name:           "qualified chain match",
+			chain:          []string{"p/fast", "p/reasoner"},
+			useCase:        "coding",
+			wantUseCase:    "coding",
+			reqProvider:    "p",
+			reqModel:       "reasoner",
+			wantChain:      []string{"p/reasoner"},
+			wantStrict:     true,
+			wantRouteCalls: 1,
+		},
+		{
+			name:           "slash-bearing model ID match",
+			chain:          []string{"openrouter/qwen/qwen3-coder"},
+			wantUseCase:    "agent",
+			reqProvider:    "openrouter",
+			reqModel:       "qwen/qwen3-coder",
+			wantChain:      []string{"openrouter/qwen/qwen3-coder"},
+			wantStrict:     true,
+			wantRouteCalls: 1,
+		},
+		{
+			name:           "unqualified chain selector match",
+			chain:          []string{"reasoner"},
+			wantUseCase:    "agent",
+			reqProvider:    "p",
+			reqModel:       "reasoner",
+			wantChain:      []string{"p/reasoner"},
+			wantStrict:     true,
+			wantRouteCalls: 1,
+		},
+		{
+			name:           "unadmitted provider refused before route",
+			chain:          []string{"p1/reasoner"},
+			wantUseCase:    "agent",
+			reqProvider:    "p2",
+			reqModel:       "reasoner",
+			wantErr:        true,
+			wantRouteCalls: 0,
+		},
+		{
+			name:           "unadmitted model refused before route",
+			chain:          []string{"p1/reasoner"},
+			wantUseCase:    "agent",
+			reqProvider:    "p1",
+			reqModel:       "other",
+			wantErr:        true,
+			wantRouteCalls: 0,
+		},
+		{
+			name:           "slash in provider refused before route",
+			chain:          []string{"reasoner"},
+			wantUseCase:    "agent",
+			reqProvider:    "p1/evil",
+			reqModel:       "reasoner",
+			wantErr:        true,
+			wantRouteCalls: 0,
+		},
+		{
+			name:           "empty chain recommend mode pins strictly",
+			chain:          nil,
+			useCase:        "planning",
+			wantUseCase:    "planning",
+			reqProvider:    "p",
+			reqModel:       "reasoner",
+			wantChain:      []string{"p/reasoner"},
+			wantStrict:     true,
+			wantRouteCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotReq provider.RoutingRequest
+			routeCalls := 0
+			mc := &chainModelCaller{
+				chain:   tt.chain,
+				useCase: tt.useCase,
+				route: func(_ context.Context, rr provider.RoutingRequest) (chatStreamer, error) {
+					routeCalls++
+					gotReq = rr
+					return fakePlan{}, nil
+				},
+			}
+			_, err := mc.Chat(context.Background(), provider.ChatRequest{
+				Provider: tt.reqProvider,
+				Model:    tt.reqModel,
+			}, nil)
+			if routeCalls != tt.wantRouteCalls {
+				t.Fatalf("route calls = %d, want %d", routeCalls, tt.wantRouteCalls)
+			}
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Chat succeeded, want chain-admission error")
+				}
+				if errors.Is(err, provider.ErrNoViableCandidate) {
+					t.Fatalf("chain-admission refusal must not wrap ErrNoViableCandidate: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Chat: %v", err)
+			}
+			if gotReq.UseCase != tt.wantUseCase {
+				t.Errorf("UseCase = %q, want %q", gotReq.UseCase, tt.wantUseCase)
+			}
+			if !reflect.DeepEqual(gotReq.PreferredChain, tt.wantChain) {
+				t.Errorf("PreferredChain = %v, want %v", gotReq.PreferredChain, tt.wantChain)
+			}
+			if gotReq.StrictChain != tt.wantStrict {
+				t.Errorf("StrictChain = %v, want %v", gotReq.StrictChain, tt.wantStrict)
+			}
+			if gotReq.Provider != "" || gotReq.Model != "" {
+				t.Errorf("RoutingRequest Provider=%q Model=%q, want both empty", gotReq.Provider, gotReq.Model)
+			}
+		})
 	}
 }
 

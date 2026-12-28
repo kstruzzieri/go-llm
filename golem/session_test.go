@@ -986,7 +986,7 @@ func TestRuntimeWarningsAreTyped(t *testing.T) {
 		}
 		var warnings []error
 		r := &Runtime{onWarning: func(err error) { warnings = append(warnings, err) }}
-		r.secureThreadStore(&threadStore{db: db, path: path})
+		r.secureThreadStore(&threadStore{db: db, path: resolved})
 		if len(warnings) != 1 {
 			t.Fatalf("warnings = %v, want one", warnings)
 		}
