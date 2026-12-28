@@ -190,7 +190,7 @@ func ParseSkillFrontMatter(raw string) (SkillFrontMatter, string, error) {
 		i++
 
 		if key != "name" && key != "description" {
-			nextIdx, err := skipUnknownFrontMatterValue(fmLines, i)
+			nextIdx, err := skipUnknownFrontMatterValue(valRest, fmLines, i)
 			if err != nil {
 				return SkillFrontMatter{}, "", err
 			}
@@ -240,14 +240,21 @@ func validFrontMatterKey(key string) bool {
 	return true
 }
 
-func skipUnknownFrontMatterValue(lines []string, next int) (int, error) {
+func isSequenceItem(line string) bool {
+	return line == "-" || strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "-\t")
+}
+
+func skipUnknownFrontMatterValue(rest string, lines []string, next int) (int, error) {
+	// YAML permits a sequence at the same indentation as its key when
+	// there is no inline value. Stop at the next top-level mapping key.
+	allowSequence := strings.TrimSpace(stripYAMLInlineComment(rest)) == ""
 	i := next
 	for i < len(lines) {
 		line := lines[i]
 		if strings.HasPrefix(line, "\t") {
 			return 0, errors.New("projectcontext: skill front matter forbids leading tab indentation")
 		}
-		if strings.TrimSpace(line) == "" {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") || (allowSequence && isSequenceItem(line)) {
 			i++
 			continue
 		}
@@ -500,7 +507,7 @@ func parsePlainScalarYAML(firstRaw string, lines []string, next int) (string, in
 			i++
 			continue
 		}
-		if !hasContent && (contTrim == "-" || strings.HasPrefix(contTrim, "- ") || strings.HasPrefix(contTrim, "-\t")) {
+		if !hasContent && isSequenceItem(contTrim) {
 			return "", 0, errors.New("sequence is not allowed for scalar field")
 		}
 		piece := strings.TrimRight(stripYAMLInlineComment(contTrim), " \t")

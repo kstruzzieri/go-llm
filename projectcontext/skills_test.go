@@ -74,6 +74,13 @@ func TestParseSkillFrontMatter(t *testing.T) {
 			wantBody: "Follow docs/review.md.",
 		},
 		{
+			name:     "indentless sequence under unknown key",
+			raw:      "---\nname: wrap\nallowed-tools: # ignored\n- read_file\n# more entries\n- name: search\n  description: nested\n-\n  name: nested\ndescription: Actual description\n---\nReview.\n",
+			wantName: "wrap",
+			wantDesc: "Actual description",
+			wantBody: "Review.\n",
+		},
+		{
 			name:     "quoted scalars and comments",
 			raw:      "---\n# leading comment\nname: \"check-1\" # inline\ndescription: 'Check ''strict'' rules # kept'\n---\nBody line.\n",
 			wantName: "check-1",
@@ -131,6 +138,9 @@ func TestParseSkillFrontMatter(t *testing.T) {
 		{"bidi RLM", "---\nname: x\ndescription: a\u200fb\n---\nbody\n"},
 		{"literal block scalar", "---\nname: x\ndescription: |\n  line1\n  line2\n---\nbody\n"},
 		{"sequence on description", "---\nname: x\ndescription:\n  - one\n---\nbody\n"},
+		{"indentless sequence on description", "---\nname: x\ndescription:\n- one\n---\nbody\n"},
+		{"sequence after unknown scalar", "---\nname: x\nextra: value\n- one\ndescription: y\n---\nbody\n"},
+		{"duplicate after ignored sequence", "---\nname: x\nextra:\n- one\nname: x\ndescription: y\n---\nbody\n"},
 		{"inline sequence on description", "---\nname: x\ndescription: [one]\n---\nbody\n"},
 		{"tab indentation", "---\nname: x\n\tdescription: y\n---\nbody\n"},
 		{"invalid UTF-8", "---\nname: x\ndescription: y\n---\n\xff\n"},

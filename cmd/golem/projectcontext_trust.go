@@ -172,7 +172,7 @@ func showProjectContext(out io.Writer, state projectContextState, cause error, s
 	if !state.hasContent() {
 		return false
 	}
-	return spacer.writeBlock(out, projectContextManifestWithSkills(state.docs, state.skills, state.digest, nil, false, scripted)) == nil && out != io.Discard
+	return spacer.writeBlock(out, projectContextManifestWithSkills(state.docs, state.skills, state.digest, nil, nil, scripted)) == nil && out != io.Discard
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
@@ -291,7 +291,7 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 	}
 	if cause == nil && !s.hasContent() {
 		// Asked for explicitly, so the empty result is shown.
-		_, _ = io.WriteString(out, projectContextManifestWithSkills(nil, nil, s.digest, nil, false, sess.projectContextScripted))
+		_, _ = io.WriteString(out, projectContextManifest(nil, s.digest, nil, sess.projectContextScripted))
 	} else {
 		showPublishedProjectContext(out, sess, cause, nil)
 	}
@@ -335,7 +335,13 @@ func showPublishedProjectContext(out io.Writer, sess *replSession, cause error, 
 			}
 		}
 	}
-	manifest := projectContextManifestWithSkills(s.docs, s.skills, s.digest, statuses, true, sess.projectContextScripted)
+	skillStatus := func(name string) string {
+		if _, shadowed := sess.recipes[name]; shadowed {
+			return "shadowed by user recipe /" + name
+		}
+		return "on /" + name
+	}
+	manifest := projectContextManifestWithSkills(s.docs, s.skills, s.digest, statuses, skillStatus, sess.projectContextScripted)
 	_ = spacer.writeBlock(out, manifest+"project context approved: "+formatProjectContextDigest(s.digest)+"\n")
 }
 
@@ -638,10 +644,10 @@ func projectContextOmissionCost(n int) int {
 }
 
 func projectContextManifest(docs []projectcontext.Document, digest [32]byte, statuses []projectContextRetention, scripted bool) string {
-	return projectContextManifestWithSkills(docs, nil, digest, statuses, false, scripted)
+	return projectContextManifestWithSkills(docs, nil, digest, statuses, nil, scripted)
 }
 
-func projectContextManifestWithSkills(docs []projectcontext.Document, skills []projectcontext.Skill, digest [32]byte, statuses []projectContextRetention, approved, scripted bool) string {
+func projectContextManifestWithSkills(docs []projectcontext.Document, skills []projectcontext.Skill, digest [32]byte, statuses []projectContextRetention, skillStatus func(string) string, scripted bool) string {
 	if len(docs) == 0 && len(skills) == 0 {
 		return "project context: no documents\n"
 	}
@@ -658,8 +664,8 @@ func projectContextManifestWithSkills(docs []projectcontext.Document, skills []p
 	}
 	for _, sk := range skills {
 		status := "not injected"
-		if approved {
-			status = "on /" + sk.Name
+		if skillStatus != nil {
+			status = skillStatus(sk.Name)
 		}
 		_, _ = fmt.Fprintf(&b, "workspace skill /%s %s: %d bytes, sha256:%x, %s\n",
 			sk.Name, strconv.QuoteToGraphic(strings.ToValidUTF8(sk.Path, "\ufffd")), sk.Size, sk.Hash, status)

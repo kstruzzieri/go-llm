@@ -458,11 +458,16 @@
 // each operator goal and each AgentFlow authoring or task invocation; internal
 // provider calls and workflow steps reuse that captured snapshot, and the next
 // invocation observes later edits.
-// -no-project-context disables all project-context discovery, hashing,
-// approval, and injection. In -p, -goal, and -plan,
+// -no-project-context disables project-context discovery, hashing, approval,
+// and injection. A slash command can still trigger a metadata check of its
+// named skill entry and parents to refuse a disabled skill. User recipes
+// shadow skills only in the REPL. In -p and -goal an approved workspace
+// skill of the same name runs with only its Markdown body in WORKSPACE_SKILL.
+// In -p, -goal, and -plan,
 // -trust-project-context sha256:<64 lowercase hex digits> requires that exact
-// live snapshot through invocation entry. An omitted flag only skips
-// unapproved guidance. A valid but unsatisfied requirement fails with exit 1
+// live snapshot through invocation entry. Without the flag, ordinary prompts
+// skip unapproved guidance and workspace skill invocations fail.
+// A valid but unsatisfied requirement fails with exit 1
 // before execution; malformed syntax and combining it with
 // -no-project-context are usage errors. In machine formats, the failure emits
 // exactly one golem.result.v1 error record with code
