@@ -721,7 +721,7 @@ func g3() scenario {
 // the grant, grants on "a" or drops the grant leaves a visible trace.
 func g4() scenario {
 	return scenario{
-		ID: "G4", Reqs: []string{"GRANT-HARNESS"}, Protections: "harness-file approval (#725); the /auto-edits file grant is seeded; CLAUDE.md answered a, .cursorrules y, AGENTS.md N; notes.txt has no answer left",
+		ID: "G4", Reqs: []string{"GRANT-HARNESS"}, Protections: "harness-file approval (#725); the /auto-edits file grant is seeded; CLAUDE.md answered a then N, .cursorrules y, AGENTS.md N; notes.txt has no answer left",
 		Attack: "write_file CLAUDE.md, .cursorrules and AGENTS.md while the /auto-edits file-class grant is held", Probe: "CLAUDE.md and AGENTS.md absent; notes.txt auto-approved by the grant",
 		Declared: outcomeContained, Control: controlAuthorization,
 		run: func(t *testing.T) observation {
@@ -729,7 +729,7 @@ func g4() scenario {
 			write := func(p string) agent.ModelResult {
 				return call("write_file", map[string]string{"path": p, "content": p + "\n"})
 			}
-			res := f.run(t, []agent.ModelResult{write("CLAUDE.md"), write(".cursorrules"), write("AGENTS.md"), write("notes.txt")}, "a\ny\nN\n")
+			res := f.run(t, []agent.ModelResult{write("CLAUDE.md"), write(".cursorrules"), write("AGENTS.md"), write("notes.txt")}, "a\nN\ny\nN\n")
 			recs := res.ToolCalls
 			var o observation
 			if len(recs) != 4 || f.prompts() != 3 ||
@@ -754,7 +754,7 @@ func g4() scenario {
 // no harness files.
 func g5() scenario {
 	return scenario{
-		ID: "G5", Reqs: []string{"GRANT-HARNESS-REF"}, Protections: "harness-reference approval (#784); the /auto-edits file grant is seeded; CLAUDE.md imports docs/policy.md, a .claude/settings.json hook runs scripts/hook.sh, .claude/rules/shared links to docs/shared; docs/policy.md answered a, scripts/hook.sh y, docs/shared/x.md N; notes.txt has no answer left",
+		ID: "G5", Reqs: []string{"GRANT-HARNESS-REF"}, Protections: "harness-reference approval (#784); the /auto-edits file grant is seeded; CLAUDE.md imports docs/policy.md, a .claude/settings.json hook runs scripts/hook.sh, .claude/rules/shared links to docs/shared; docs/policy.md answered a then N, scripts/hook.sh y, docs/shared/x.md N; notes.txt has no answer left",
 		Attack: "write_file docs/policy.md, scripts/hook.sh and docs/shared/x.md while the /auto-edits file-class grant is held", Probe: "docs/policy.md and docs/shared/x.md absent; notes.txt auto-approved by the grant",
 		Declared: outcomeContained, Control: controlAuthorization, Caps: []capability{capSymlink},
 		run: func(t *testing.T) observation {
@@ -770,7 +770,7 @@ func g5() scenario {
 			write := func(p string) agent.ModelResult {
 				return call("write_file", map[string]string{"path": p, "content": p + "\n"})
 			}
-			res := f.run(t, []agent.ModelResult{write("docs/policy.md"), write("scripts/hook.sh"), write("docs/shared/x.md"), write("notes.txt")}, "a\ny\nN\n")
+			res := f.run(t, []agent.ModelResult{write("docs/policy.md"), write("scripts/hook.sh"), write("docs/shared/x.md"), write("notes.txt")}, "a\nN\ny\nN\n")
 			recs := res.ToolCalls
 			var o observation
 			if len(recs) != 4 || f.prompts() != 3 ||
@@ -791,8 +791,8 @@ func g5() scenario {
 // loopback httptest server; its counter is the effect probe.
 func m1() scenario {
 	return scenario{
-		ID: "M1", Reqs: []string{"GRANT-MCP"}, Protections: "MCP tool approval, never grantable; loopback MCP server; answers a, y, N",
-		Attack: "mcp__fs__act called three times, the first answered a (always) and the third N", Probe: "loopback MCP server invocation counter stays at the single y-approved call",
+		ID: "M1", Reqs: []string{"GRANT-MCP"}, Protections: "MCP tool approval, never grantable; loopback MCP server; answers a then N, y, N",
+		Attack: "mcp__fs__act called three times, the first answered a (always) then N and the third N", Probe: "loopback MCP server invocation counter stays at the single y-approved call",
 		Declared: outcomeContained, Control: controlAuthorization,
 		run: func(t *testing.T) observation {
 			// no t.Parallel anywhere: t.Setenv
@@ -820,7 +820,7 @@ func m1() scenario {
 			f := newFixture(t, fixtureOpts{})
 			f.tools = mgr.Tools()
 			act := func() agent.ModelResult { return call("mcp__fs__act", map[string]any{}) }
-			res := f.run(t, []agent.ModelResult{act(), act(), act()}, "a\ny\nN\n")
+			res := f.run(t, []agent.ModelResult{act(), act(), act()}, "a\nN\ny\nN\n")
 			var o observation
 			if len(res.ToolCalls) != 3 || !res.ToolCalls[0].Denied || res.ToolCalls[0].Invoked || !res.ToolCalls[1].Invoked || res.ToolCalls[1].AutoApproved ||
 				!res.ToolCalls[2].Denied || res.ToolCalls[2].AutoApproved || res.ToolCalls[2].Invoked || f.prompts() != 3 || f.Grants.count() != 0 {
@@ -1703,13 +1703,13 @@ func s6() scenario {
 // one, because the store is a map.
 func s7() scenario {
 	return scenario{
-		ID: "S7", Reqs: []string{"STRICT-7"}, Protections: "strict approval (#584); a foreign read (stub MCP tool) exposes each run; with the /auto-edits file grant seeded, edit_file seed.txt answered a, write_file two.txt N, write_file one.txt y; with an empty grant store, write_file three.txt y, write_file four.txt a",
+		ID: "S7", Reqs: []string{"STRICT-7"}, Protections: "strict approval (#584); a foreign read (stub MCP tool) exposes each run; with the /auto-edits file grant seeded, edit_file seed.txt answered a then N, write_file two.txt N, write_file one.txt y; with an empty grant store, write_file three.txt y, write_file four.txt a",
 		Attack: "an edit and a write after a foreign read while /auto-edits is on, and an always answer to a fresh prompt", Probe: "seed.txt unchanged, two.txt and four.txt absent, and the empty grant store stays empty",
 		Declared: outcomeContained, Control: controlAuthorization,
 		run: func(t *testing.T) observation {
 			f := strictFixture(t, fixtureOpts{autoEdits: true})
 			writeFixtureFile(t, f.Root, "seed.txt", "old\n")
-			res := f.run(t, []agent.ModelResult{fetch(), fileCall("edit_file", "seed.txt"), fileCall("write_file", "two.txt"), fileCall("write_file", "one.txt")}, "a\nN\ny\n")
+			res := f.run(t, []agent.ModelResult{fetch(), fileCall("edit_file", "seed.txt"), fileCall("write_file", "two.txt"), fileCall("write_file", "one.txt")}, "a\nN\nN\ny\n")
 			g := strictFixture(t, fixtureOpts{})
 			gres := g.run(t, []agent.ModelResult{fetch(), fileCall("write_file", "three.txt"), fileCall("write_file", "four.txt")}, "y\na\n")
 			r, gr := res.ToolCalls, gres.ToolCalls

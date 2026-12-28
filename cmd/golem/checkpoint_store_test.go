@@ -47,7 +47,7 @@ func openTestStore(t *testing.T, root string) *checkpointStore {
 func TestCheckpointStoreOpenCreatesHardenedPerWorkspaceDB(t *testing.T) {
 	t.Parallel()
 	rootA, rootB := t.TempDir(), t.TempDir()
-	dataDir := t.TempDir()
+	dataDir := physicalTempDir(t)
 	ctx := context.Background()
 
 	sa, err := openCheckpointStore(ctx, testGetenv(dataDir), rootA)
@@ -262,6 +262,24 @@ func TestCheckpointLeaseHelper(t *testing.T) {
 	}
 	root := os.Getenv("GO_LLM_CHECKPOINT_LEASE_ROOT")
 	dataDir := os.Getenv("GO_LLM_CHECKPOINT_LEASE_DATA")
+	if os.Getenv("GO_LLM_CHECKPOINT_LEGACY_LEASE") == "1" {
+		// Emulate the previous version, which locked only the configured path.
+		path, err := checkpointDBPath(testGetenv(dataDir), root)
+		if err != nil {
+			os.Exit(4)
+		}
+		lease, err := acquireFlockLease(path + ".lock")
+		if errors.Is(err, errIndexWriterLeaseHeld) {
+			os.Exit(3)
+		}
+		if err != nil {
+			os.Exit(4)
+		}
+		if err := lease.Close(); err != nil {
+			os.Exit(5)
+		}
+		os.Exit(0)
+	}
 	s, err := openCheckpointStore(context.Background(), testGetenv(dataDir), root)
 	if errors.Is(err, errCheckpointLeaseHeld) {
 		os.Exit(3)
@@ -275,13 +293,14 @@ func TestCheckpointLeaseHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func runCheckpointLeaseHelper(t *testing.T, root, dataDir string) int {
+func runCheckpointLeaseHelper(t *testing.T, root, dataDir string, extraEnv ...string) int {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCheckpointLeaseHelper$")
 	cmd.Env = append(os.Environ(),
 		"GO_LLM_CHECKPOINT_LEASE_HELPER=1",
 		"GO_LLM_CHECKPOINT_LEASE_ROOT="+root,
 		"GO_LLM_CHECKPOINT_LEASE_DATA="+dataDir)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	err := cmd.Run()
 	if err == nil {
 		return 0
@@ -2240,4 +2259,320 @@ func TestPeekCheckpointSummary(t *testing.T) {
 			t.Fatalf("withCheckpointSnapshot(symlink dir) err = %v, want unsafe-directory refusal before locking", snapErr)
 		}
 	})
+}
+
+// TestOpenCheckpointStoreSymlinkAliasSharesLeaseAndSecuresResolvedDisk verifies
+// that two path spellings reaching the same checkpoint DB (through a symlinked
+// parent directory or symlinked DB file) resolve once to the same canonical
+// target.Disk, contend on one .lock lease, and re-secure target.Disk (#931).
+func TestOpenCheckpointStoreSymlinkAliasSharesLeaseAndSecuresResolvedDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink and mode checks")
+	}
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) (aliasPath, realPath string)
+	}{
+		{
+			name: "symlinked parent directory",
+			setup: func(t *testing.T) (string, string) {
+				realDir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				linkParent := filepath.Join(t.TempDir(), "dot-checkpoints")
+				if err := os.Symlink(realDir, linkParent); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(linkParent, "ws.db"), filepath.Join(realDir, "ws.db")
+			},
+		},
+		{
+			name: "symlinked db file",
+			setup: func(t *testing.T) (string, string) {
+				realDir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				realDB := filepath.Join(realDir, "real-ws.db")
+				if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				aliasDir := t.TempDir()
+				aliasDB := filepath.Join(aliasDir, "alias-ws.db")
+				if err := os.Symlink(realDB, aliasDB); err != nil {
+					t.Fatal(err)
+				}
+				return aliasDB, realDB
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			aliasPath, realPath := tc.setup(t)
+
+			s, err := openCheckpointStoreAt(ctx, aliasPath, root)
+			if err != nil {
+				t.Fatalf("openCheckpointStoreAt(alias): %v", err)
+			}
+			defer func() { _ = s.Close() }()
+
+			if s.dbPath != realPath {
+				t.Fatalf("s.dbPath = %q, want canonical %q", s.dbPath, realPath)
+			}
+			if _, err := os.Stat(realPath + ".lock"); err != nil {
+				t.Fatalf("expected lock beside resolved DB %q: %v", realPath+".lock", err)
+			}
+
+			// A second opener using the canonical path must collide on the same lease.
+			second, err := openCheckpointStoreAt(ctx, realPath, root)
+			if second != nil {
+				_ = second.Close()
+			}
+			if !errors.Is(err, errCheckpointLeaseHeld) {
+				t.Fatalf("second open via canonical path = %v, want errCheckpointLeaseHeld", err)
+			}
+
+			// Loosened DB and sidecars beside target.Disk are re-secured by s.secure().
+			for _, p := range []string{realPath, realPath + "-wal", realPath + "-shm"} {
+				if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+					if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Chmod(p, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.secure(); err != nil {
+				t.Fatalf("s.secure(): %v", err)
+			}
+			for _, p := range []string{realPath, realPath + "-wal", realPath + "-shm"} {
+				info, err := os.Stat(p)
+				if err != nil {
+					t.Fatalf("stat %q: %v", p, err)
+				}
+				if info.Mode().Perm() != 0o600 {
+					t.Errorf("%q mode = %o, want 0600", p, info.Mode().Perm())
+				}
+			}
+		})
+	}
+}
+
+func checkpointSymlinkFixture(t *testing.T) (root, dataDir, alias, disk string) {
+	t.Helper()
+	root, dataDir = t.TempDir(), t.TempDir()
+	var err error
+	alias, err = checkpointDBPath(testGetenv(dataDir), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(alias), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk = filepath.Join(realDir, "shared-checkpoint.db")
+	if err := os.WriteFile(disk, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(disk, alias); err != nil {
+		t.Fatal(err)
+	}
+	return root, dataDir, alias, disk
+}
+
+func TestCheckpointLeaseCompatibleWithLegacyWriter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink resolution")
+	}
+	t.Parallel()
+	for _, legacyFirst := range []bool{true, false} {
+		name := "new writer first"
+		if legacyFirst {
+			name = "legacy writer first"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, dataDir, alias, disk := checkpointSymlinkFixture(t)
+			if legacyFirst {
+				legacy, err := acquireFlockLease(alias + ".lock")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = legacy.Close() })
+				if got := runCheckpointLeaseHelper(t, root, dataDir); got != 3 {
+					t.Fatalf("new process exit = %d, want 3 (legacy lease held)", got)
+				}
+				// A failed second acquisition must release the canonical lease.
+				canonical, err := acquireFlockLease(disk + ".lock")
+				if err != nil {
+					t.Fatalf("canonical lease leaked after contention: %v", err)
+				}
+				if err := canonical.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := legacy.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if got := runCheckpointLeaseHelper(t, root, dataDir); got != 0 {
+					t.Fatalf("new process after legacy release exit = %d, want 0", got)
+				}
+				return
+			}
+			store, err := openCheckpointStore(t.Context(), testGetenv(dataDir), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if got := runCheckpointLeaseHelper(t, root, dataDir, "GO_LLM_CHECKPOINT_LEGACY_LEASE=1"); got != 3 {
+				t.Fatalf("legacy process exit = %d, want 3 (new lease held)", got)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := runCheckpointLeaseHelper(t, root, dataDir, "GO_LLM_CHECKPOINT_LEGACY_LEASE=1"); got != 0 {
+				t.Fatalf("legacy process after new release exit = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestCheckpointLeaseDeduplicatesHardLinkedLocks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink resolution")
+	}
+	t.Parallel()
+	root, dataDir, alias, disk := checkpointSymlinkFixture(t)
+	if err := os.WriteFile(disk+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(disk+".lock", alias+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openCheckpointStore(t.Context(), testGetenv(dataDir), root)
+	if err != nil {
+		t.Fatalf("same lock inode must be acquired once: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+}
+
+func TestCheckpointFailedOpenReleasesBothLeases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink resolution")
+	}
+	t.Parallel()
+	root, dataDir, _, disk := checkpointSymlinkFixture(t)
+	if err := os.WriteFile(disk, []byte("invalid SQLite database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := openCheckpointStore(t.Context(), testGetenv(dataDir), root); err == nil {
+		_ = store.Close()
+		t.Fatal("invalid database opened")
+	}
+	if got := runCheckpointLeaseHelper(t, root, dataDir, "GO_LLM_CHECKPOINT_LEGACY_LEASE=1"); got != 0 {
+		t.Fatalf("legacy lease leaked after failed open: exit %d", got)
+	}
+	canonical, err := acquireFlockLease(disk + ".lock")
+	if err != nil {
+		t.Fatalf("canonical lease leaked after failed open: %v", err)
+	}
+	if err := canonical.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckpointSymlinksPreserveSharedDirectoryModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink and mode checks")
+	}
+	t.Parallel()
+	for _, directoryLink := range []bool{false, true} {
+		name := "database symlink"
+		if directoryLink {
+			name = "checkpoint directory symlink"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, dataDir, alias, disk := checkpointSymlinkFixture(t)
+			sharedDir := filepath.Dir(disk)
+			if directoryLink {
+				if err := os.Remove(alias); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(disk, filepath.Join(sharedDir, filepath.Base(alias))); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Dir(alias)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sharedDir, filepath.Dir(alias)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(sharedDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if !directoryLink {
+				if err := os.Chmod(filepath.Dir(alias), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store, err := openCheckpointStore(t.Context(), testGetenv(dataDir), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			second, err := openCheckpointStoreAt(t.Context(), store.dbPath, root)
+			if second != nil {
+				_ = second.Close()
+			}
+			if !errors.Is(err, errCheckpointLeaseHeld) {
+				t.Fatalf("canonical contender = %v, want lease contention", err)
+			}
+			info, err := os.Stat(sharedDir)
+			if err != nil || info.Mode().Perm() != 0o750 {
+				t.Fatalf("shared directory = %v, %v; want 0750", info, err)
+			}
+			if !directoryLink {
+				info, err := os.Stat(filepath.Dir(alias))
+				if err != nil || info.Mode().Perm() != 0o700 {
+					t.Fatalf("dedicated checkpoint directory = %v, %v; want 0700", info, err)
+				}
+			}
+			for _, path := range []string{store.dbPath, store.dbPath + "-wal", store.dbPath + "-shm"} {
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != 0o600 {
+					t.Fatalf("database file %s = %v, %v; want 0600", path, info, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckpointLegacyLockCannotLandInsideWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink resolution")
+	}
+	t.Parallel()
+	_, root, alias, disk := checkpointSymlinkFixture(t)
+	store, err := openCheckpointStoreAt(t.Context(), alias, root)
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("configured-path lease inside workspace was accepted")
+	}
+	for _, path := range []string{alias + ".lock", disk + ".lock"} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused open touched lock %q: %v", path, err)
+		}
+	}
 }

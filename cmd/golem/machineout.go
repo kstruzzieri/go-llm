@@ -152,7 +152,8 @@ func (w *machineWriter) buildResult(res agent.Result, runErr error) headlessResu
 		}
 		code := resultCodeInvalidRequest
 		var trustErr *projectContextTrustError
-		if errors.As(runErr, &trustErr) {
+		var skillTrustErr *skillUntrustedError
+		if errors.As(runErr, &trustErr) || errors.As(runErr, &skillTrustErr) {
 			code = "project_context_untrusted"
 		}
 		rec.Error = &headlessResultError{Code: code, Message: msg}

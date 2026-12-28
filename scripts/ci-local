@@ -27,7 +27,18 @@ goes to a fresh mktemp file. Either way the path is printed.
 USAGE
 }
 
+phase=""
+finish_phase() {
+  if [ -n "$phase" ]; then
+    printf 'ci-local: %s took %ss\n' "$phase" "$((SECONDS - phase_started))" >&2
+    phase=""
+  fi
+}
+
 section() {
+  finish_phase
+  phase="$1"
+  phase_started=$SECONDS
   printf '\n==> %s\n' "$1"
 }
 
@@ -208,7 +219,7 @@ detect_effective_cpus() {
   fi
 }
 
-run_smoke_cmd() {
+run_child() {
   local child="" rc=0
   trap 'if [ -n "$child" ]; then kill -HUP "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 129' HUP
   trap 'if [ -n "$child" ]; then kill -INT "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 130' INT
@@ -229,34 +240,34 @@ run_smoke_lane() {
   case "$1" in
     windows/amd64)
       export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
-      run_smoke_cmd go vet ./... || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go vet ./... || return $?
       ;;
     darwin/amd64)
       export GOOS=darwin GOARCH=amd64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
-      run_smoke_cmd go vet ./... || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go vet ./... || return $?
       ;;
     darwin/arm64)
       export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
-      run_smoke_cmd go vet ./... || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go vet ./... || return $?
       ;;
     freebsd/amd64)
       export GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0
-      run_smoke_cmd go vet ./... || return $?
+      run_child go vet ./... || return $?
       ;;
     windows/arm64)
       export GOOS=windows GOARCH=arm64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
       ;;
     linux/amd64)
       export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
       ;;
     linux/arm64)
       export GOOS=linux GOARCH=arm64 CGO_ENABLED=0
-      run_smoke_cmd go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
+      run_child go build -buildvcs=false -o /dev/null ./cmd/golem ./cmd/go-llm-mcp || return $?
       ;;
     *)
       printf 'ci-local: unknown compile smoke lane: %s\n' "$1" >&2
@@ -348,7 +359,6 @@ run_cross_platform_compile_smoke() {
   smoke_pids=()
   smoke_waiter_pid=""
   smoke_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ci-local-smoke.XXXXXXXX")"
-  trap 'cleanup_smoke_tmp' EXIT
   trap 'reap_smoke_workers 129' HUP
   trap 'reap_smoke_workers 130' INT
   trap 'reap_smoke_workers 143' TERM
@@ -409,16 +419,31 @@ run_cross_platform_compile_smoke() {
     i=$((i + 1))
   done
 
-  trap - HUP INT TERM EXIT
+  trap - HUP INT TERM
   cleanup_smoke_tmp
   smoke_pids=()
   smoke_waiter_pid=""
   return "$first_rc"
 }
 
+trap 'finish_phase; cleanup_smoke_tmp' EXIT
+
+# Linked worktrees share this Docker volume. Lock the directory itself so
+# interrupted containers leave no stale lock file and every tree still runs.
+if [ "${CI_LOCAL_DOCKER-}" = 1 ]; then
+  require_cmd flock
+  exec 9<"${GOCACHE:?missing Docker build cache}"
+  if ! flock -n 9; then
+    section "waiting for another Docker CI run"
+    run_child flock 9
+  fi
+fi
+
 if [ "$mode" = compile-smoke ]; then
   section "compile smoke"
   run_cross_platform_compile_smoke "$smoke_jobs"
+  finish_phase
+  trap - EXIT
   exit 0
 fi
 
@@ -499,13 +524,74 @@ golangci-lint fmt --diff
 section "lint"
 golangci-lint run
 
+stop_full() {
+  local code="$1" pid
+  trap - HUP INT TERM
+  for pid in "$race_pid" "$compile_pid"; do
+    [ -n "$pid" ] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "$race_pid" "$compile_pid"; do
+    [ -n "$pid" ] || continue
+    wait "$pid" 2>/dev/null || true
+  done
+  exit "$code"
+}
+
+# Reserve a quarter of Docker's CPUs for the host prerequisite and the
+# cross builds. Each smoke worker gets one CPU. Leave small machines and
+# explicit GOMAXPROCS settings on the sequential path.
+run_full_parallel() {
+  local cpus="$1" compile_cpus=$(( $1 / 4 ))
+  local race_pid="" compile_pid="" race_rc=0 compile_rc=0
+  if [ "$smoke_jobs" -gt "$compile_cpus" ]; then
+    smoke_jobs="$compile_cpus"
+  fi
+  finish_phase
+  trap 'stop_full 129' HUP
+  trap 'stop_full 130' INT
+  trap 'stop_full 143' TERM
+  (
+    trap 'finish_phase; cleanup_smoke_tmp' EXIT
+    section "host test compile"
+    export GOMAXPROCS="$compile_cpus"
+    run_child go test -run '^$' ./...
+    section "compile smoke"
+    export GOMAXPROCS=1
+    run_cross_platform_compile_smoke "$smoke_jobs"
+  ) &
+  compile_pid=$!
+  section "race tests"
+  GOMAXPROCS=$((cpus - compile_cpus)) go test -race -timeout 30m ./... &
+  race_pid=$!
+  wait "$race_pid" || race_rc=$?
+  race_pid=""
+  finish_phase
+  wait "$compile_pid" || compile_rc=$?
+  compile_pid=""
+  trap - HUP INT TERM
+  if [ "$race_rc" -ne 0 ]; then
+    return "$race_rc"
+  fi
+  return "$compile_rc"
+}
+
+if [ "$mode" = full ] && [ "${CI_LOCAL_DOCKER-}" = 1 ] && [ -z "${GOMAXPROCS-}" ]; then
+  cpus="$(detect_effective_cpus)"
+  if [ "${cpus:-0}" -ge 4 ]; then
+    run_full_parallel "$cpus"
+    exit 0
+  fi
+fi
+
 section "race tests"
 # Go's 10-minute default per test binary is too short for cmd/golem under
 # -race on a macOS host (about 14 minutes measured); docs/local-ci.md.
 go test -race -timeout 30m ./...
 
 if [ "$mode" = "full" ]; then
-  section "compile smoke"
+  section "host test compile"
   go test -run '^$' ./...
+  section "compile smoke"
   run_cross_platform_compile_smoke "$smoke_jobs"
 fi

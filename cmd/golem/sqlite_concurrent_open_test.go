@@ -19,6 +19,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
+	"github.com/kstruzzieri/go-llm/rag"
 )
 
 type closeFunc func() error
@@ -458,6 +459,50 @@ func TestChmodIndexDBFilesFollowsTheFileSQLiteOpens(t *testing.T) {
 	link := filepath.Join(dir, "index.db")
 	sqlitetest.Symlink(t, target, link)
 	if err := chmodIndexDBFiles(link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{target, target + "-wal", target + "-shm"} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s = %v, %v; want 0600", p, info, err)
+		}
+	}
+}
+
+// TestChmodIndexStoreDBFilesSecuresOpenedFile verifies that chmodIndexStoreDBFiles
+// secures the resolved file SQLite actually opened via PRAGMA database_list
+// without re-resolving the raw symlink path (#931).
+func TestChmodIndexStoreDBFilesSecuresOpenedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file mode bits are not portable on Windows")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "real-index.db")
+	if err := os.WriteFile(target, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "index-link.db")
+	sqlitetest.Symlink(t, target, link)
+
+	store, err := rag.NewSQLiteStore(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	for _, p := range []string{target, target + "-wal", target + "-shm"} {
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := chmodIndexStoreDBFiles(t.Context(), store, link); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{target, target + "-wal", target + "-shm"} {

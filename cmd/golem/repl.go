@@ -55,6 +55,7 @@ type replSession struct {
 	recipes             map[string]recipe.Recipe
 	recipeHint          *recipeInvocationHint
 	recipeExec          *recipeExecutionHint
+	skillInvoke         *skillInvocation
 	secretMatcher       func(string) bool
 	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
 	canary              *canaryBinding
@@ -185,6 +186,13 @@ type replSession struct {
 	records *memory.MemoryRecordStore // nil => agent memory disabled (-agent-memory absent or open failed)
 
 	lastModel string // last routed ActualModel for /model
+	// Multi-author tracking and git dirty attribution for self-review
+	// visibility and refusal (#847). Retained across /model set and /use;
+	// reset on /new and /clear; reloaded on /resume.
+	authorModels          []provider.ModelIdentity
+	dirtyBaselineCaptured bool
+	attributedDirty       map[string]string
+	unattributedDirty     map[string]bool
 	// consultants is the loaded consultants.json, nil when /consult is
 	// disabled; advisory is the single staged consult receipt for the next
 	// goal only (#382).
@@ -386,12 +394,15 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		if line == "" {
 			continue
 		}
+		rawLine := line
 		var hint *recipeInvocationHint
 		var execHint *recipeExecutionHint
+		var skillInv *skillInvocation
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
 			execHint, sess.recipeExec = sess.recipeExec, nil
+			skillInv, sess.skillInvoke = sess.skillInvoke, nil
 			if err := sess.consentNotShown; err != nil {
 				return err
 			}
@@ -402,13 +413,15 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			if exit {
 				return nil
 			}
-			if forced == "" {
+			if forced == "" && skillInv == nil {
 				continue
 			}
-			// /edit's result is a forced model goal: it falls through to the
-			// recording and run below, bypassing slash dispatch exactly once
-			// even when it begins with "/".
-			line = forced
+			if forced != "" {
+				// /edit's result is a forced model goal: it falls through to the
+				// recording and run below, bypassing slash dispatch exactly once
+				// even when it begins with "/".
+				line = forced
+			}
 		}
 		// One UTF-8 boundary for every source. The editor rejects malformed
 		// bytes at the terminal, but the scanner and /edit never pass through
@@ -437,10 +450,16 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 		}
 		// Expand inline REPL context mentions (@file:<path>, @diff, @staged,
-		// @pr:<num>) before sending the turn (#945). Recall stores the user's
-		// unexpanded line so arrow-up history stays concise.
+		// @pr:<num>) before sending the turn (#945). For workspace skills,
+		// expand mentions ONLY on operator-typed <args> — never on SKILL.md
+		// bytes (#840). Recall stores the user's unexpanded line so arrow-up
+		// history stays concise.
+		mentionInput := line
+		if skillInv != nil {
+			mentionInput = skillInv.rawArgs
+		}
 		mentionCtx, cancelMentions := interruptContext(ctx, interrupts)
-		expanded, mentionErr := expandMentions(mentionCtx, out, sess, line)
+		expanded, mentionErr := expandMentions(mentionCtx, out, sess, mentionInput)
 		cancelMentions()
 		if mentionErr != nil {
 			if errors.Is(mentionErr, context.Canceled) {
@@ -450,16 +469,30 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 			continue
 		}
-		// Record accepted goals after inspection has had a chance to block
-		// sensitive content or abort on a canary. Unrelated failures retain
-		// existing history.
-		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, expanded.Prompt, src, turnRunOptions{
+		turnPrompt := expanded.Prompt
+		runOpts := turnRunOptions{
 			recipeHint:      hint,
 			recipeExec:      execHint,
 			foreignExposure: expanded.ForeignExposure,
-		})
+		}
+		recordLine := line
+		if skillInv != nil {
+			rendered, skillErr := renderWorkspaceSkillTurn(skillInv.skill, expanded.Prompt)
+			if skillErr != nil {
+				_, _ = fmt.Fprintln(out, describeFailure(skillErr).line("workspace skill could not be prepared"))
+				continue
+			}
+			turnPrompt = rendered
+			runOpts.skillName = skillInv.skill.Name
+			runOpts.skillGrantKey = skillInv.grantKey
+			recordLine = rawLine
+		}
+		// Record accepted goals after inspection has had a chance to block
+		// sensitive content or abort on a canary. Unrelated failures retain
+		// existing history.
+		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, turnPrompt, src, runOpts)
 		if !interceptor.SensitiveBlocked(runErr) && !canaryAborted(runErr) && !errors.Is(runErr, errRecipeHintRefused) {
-			src.RecordGoal(line)
+			src.RecordGoal(recordLine)
 			if sessionSaveRefused(runErr) {
 				_, _ = fmt.Fprintln(out, "The next turn uses the latest saved history, without this unsaved turn. Use /new for a separate session.")
 			}
@@ -493,7 +526,31 @@ var errOneShotFailed = errors.New("one-shot run failed")
 // a consumer always ends on a result line. The record, not the protocol
 // terminal event, completes the stream.
 func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan struct{}, sess *replSession, prompt string) error {
-	res, runErr := runOnce(ctx, stderr, interrupts, sess, prompt, nil)
+	resolveCtx, cancelResolve := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
+	resolvedPrompt, skillName, skillGrantKey, resolveErr := resolveHeadlessTurnPrompt(resolveCtx, stderr, sess, prompt)
+	cancelResolve()
+	var (
+		res    agent.Result
+		runErr error
+	)
+	if resolveErr != nil {
+		var skillUntrusted *skillUntrustedError
+		var skillRefused *skillRefusalError
+		switch {
+		case errors.As(resolveErr, &skillUntrusted):
+			_, _ = fmt.Fprintln(stderr, skillUntrusted.human())
+		case errors.As(resolveErr, &skillRefused):
+			_, _ = fmt.Fprintln(stderr, skillRefused.human())
+		default:
+			_, _ = fmt.Fprintln(stderr, projectContextRefreshLine(resolveErr))
+		}
+		runErr = resolveErr
+	} else {
+		res, runErr = runOnceWithOptions(ctx, stderr, interrupts, sess, resolvedPrompt, nil, turnRunOptions{
+			skillName:     skillName,
+			skillGrantKey: skillGrantKey,
+		})
+	}
 	if sess.machine != nil {
 		// Ordinary post-run local errors preserve the captured terminal result
 		// while failing the invocation. A detected canary is the exception:
@@ -714,6 +771,7 @@ var (
 	turnTraceLine           = turnLine{"warning: trace not written: ", "the trace file could not be written"}
 	turnErrorLine           = turnLine{"error: ", runFailedText}
 	turnSessionNotSavedLine = turnLine{"warning: ", "the session could not be saved"}
+	turnAuthorSaveLine      = turnLine{"warning: ", "session authors could not be saved"}
 	turnSessionRefreshLine  = turnLine{"warning: session state not refreshed: ", "the saved session could not be reloaded"}
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
@@ -723,11 +781,14 @@ var (
 type turnRunOptions struct {
 	recipeHint            *recipeInvocationHint
 	recipeExec            *recipeExecutionHint
+	skillName             string
+	skillGrantKey         string
 	foreignExposure       string
 	retainForeignExposure bool
 	historyProjection     *golemruntime.HistoryProjection
 	turnContext           []golemruntime.ContextItem
 	escalation            *escalationTurnOptions
+	reviewRun             bool
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -771,11 +832,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if esc == nil {
-		sess.lastGoal = line
 		if err := refreshProjectContext(runCtx, out, sess); err != nil {
 			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 			return agent.Result{}, err
 		}
+		if opts.skillGrantKey != "" {
+			if sess.projectContext == nil || !sess.projectContext.trusted(sess.grants) || sess.projectContext.grantKey != opts.skillGrantKey {
+				refusal := newSkillUntrustedRefusal(opts.skillName)
+				_, _ = fmt.Fprintln(out, refusal.human())
+				return agent.Result{}, refusal
+			}
+		}
+		sess.lastGoal = line
 	}
 
 	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
@@ -1030,6 +1098,11 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if tj := sess.turnJournal(); tj != nil {
 		wasAcquired = tj.acquired()
 	}
+	var preDirty map[string]string
+	var preDirtyOK bool
+	if !opts.reviewRun {
+		preDirty, preDirtyOK = sess.capturePreTurnGitBaseline(runCtx)
+	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
@@ -1229,8 +1302,23 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors := func() {
+		if opts.reviewRun || sensitiveBlock || canaryBlock {
+			return
+		}
+		var turnModels modelIdentityResolver
+		if esc != nil && esc.models != nil {
+			turnModels = esc.models
+		} else if resolver, ok := sess.selection.models.(modelIdentityResolver); ok {
+			turnModels = resolver
+		}
+		if err := sess.recordTurnAuthors(context.WithoutCancel(ctx), res, turnModels, preDirty, preDirtyOK); err != nil {
+			writeRunLine("%s", turnAuthorSaveLine.failureText(err))
+		}
+	}
 	if runErr != nil {
 		reloadRetained()
+		recordTurnAuthors()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
 			rend.checkpointHint(savedCP)
@@ -1255,6 +1343,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors()
 	rend.finalFooter(res, runDuration, turnPrices, savedCP)
 	return res, nil
 }
@@ -1339,6 +1428,7 @@ func lastRoutedModel(res agent.Result) string {
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
 	sess.recipeExec = nil
+	sess.skillInvoke = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
 	switch cmd {
@@ -1353,6 +1443,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if len(sess.recipes) != 0 {
 			_, _ = fmt.Fprintln(out, "recipe commands:")
 			printRecipeEntries(out, sess.recipes)
+		}
+		if skills := sess.unshadowedWorkspaceSkills(); len(skills) != 0 {
+			if sess.projectContext.trusted(sess.grants) {
+				_, _ = fmt.Fprintln(out, "workspace skill commands:")
+			} else {
+				_, _ = fmt.Fprintln(out, "workspace skill commands (approve with /trust to enable):")
+			}
+			printSkillEntries(out, skills)
 		}
 	case "/recipes":
 		handleRecipes(out, sess, fields)
@@ -1370,10 +1468,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
 			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
+			sess.resetAuthorState()
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
 			// Conversation deletion deliberately does not cascade into agent
@@ -1392,6 +1492,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
 			candidate := *sess.session
@@ -1400,6 +1501,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
+				sess.resetAuthorState()
 				sess.pressure = nil
 				_, _ = fmt.Fprintf(out, "session: %s (new)\n", sess.session.id)
 			}
@@ -1448,6 +1550,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			sess.pressure = nil
 			sess.advisory = nil
 			sess.recentFailures, sess.lastGoal = nil, ""
+			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":
@@ -1641,6 +1744,9 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	default:
 		if r, ok := sess.recipes[strings.TrimPrefix(cmd, "/")]; ok {
 			return invokeRecipe(out, sess, r, line, cmd), false
+		}
+		if invokeWorkspaceSkillSlash(ctx, out, sess, line, cmd) {
+			return "", false
 		}
 		printUnknownCommand(out, sess, cmd)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/internal/secretscan"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -121,7 +122,7 @@ func executeIndex(ctx context.Context, job indexJob) indexResult {
 		return fail(fmt.Errorf("corpus not usable (sources=%d, vector spaces=%v, legacy=%v); not writing index marker", stats.TotalSources, probe.KnownIDs, probe.HasUnknown),
 			fmt.Sprintf("corpus not usable (sources=%d, vector spaces=%d, legacy=%t); not writing index marker", stats.TotalSources, len(probe.KnownIDs), probe.HasUnknown))
 	}
-	if err := chmodIndexDBFiles(job.dbPath); err != nil {
+	if err := chmodIndexStoreDBFiles(ctx, job.store, job.dbPath); err != nil {
 		return fail(err, "the index database permissions could not be set")
 	}
 
@@ -217,6 +218,19 @@ func printCappedErrors(w io.Writer, errs []string, limit int) {
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+// chmodIndexStoreDBFiles secures the file SQLite actually opened on store's
+// main database without resolving the raw path again (#931).
+func chmodIndexStoreDBFiles(ctx context.Context, store *rag.SQLiteStore, fallbackPath string) error {
+	disk, err := sqlitedsn.MainFile(ctx, store.DB())
+	if err != nil {
+		return fmt.Errorf("golem: secure index db %q: %w", fallbackPath, err)
+	}
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
+		return fmt.Errorf("golem: secure index db %q: %w", disk, err)
+	}
+	return nil
 }
 
 func chmodIndexDBFiles(dbPath string) error {

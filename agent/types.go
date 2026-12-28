@@ -148,15 +148,20 @@ type Request struct {
 	// RecoverThinkingOnlyAnswer gives a run whose final step returns no tool
 	// calls, blank content and non-blank reasoning (the collected
 	// Response.Thinking) one more step, if one is left, to state its answer
-	// (#767). That step offers no tools, and its request alone ends with an
+	// (#767). That step offers no tools, and its request alone ends with a
 	// fixed placeholder assistant turn and a fixed user nudge. The tail is transient:
 	// State, Result.Messages and history never carry it, and it is priced
 	// into the step's input like any prompt text. Reasoning that a
 	// ModelCaller only streams, without returning it in Response.Thinking, is
-	// not recovered. A nested Run does not inherit it. The follow-up advertises
-	// no tools, so a router choosing by required capabilities may send it to a
-	// different model in a preferred chain than the one that produced the
-	// reasoning, as can already happen between any two steps.
+	// not recovered. A nested Run does not inherit it. When the reasoning
+	// step reports a routed provider and model (RouteOutcome.ActualModel), the
+	// follow-up stamps ChatRequest.Provider and ChatRequest.Model so
+	// router-backed callers pin it strictly to that model instead of routing
+	// to another model in a preferred chain (#832); if that pinned model is
+	// unavailable, Run finishes cleanly with an empty Answer and the reasoning
+	// step's StopReason rather than falling back to a model that never saw the
+	// reasoning, while caller cancellation, observer errors, and policy or auth
+	// refusals still return.
 	RecoverThinkingOnlyAnswer bool
 	// SoftLandOnStepCap gives a run that reaches MaxSteps without a final
 	// answer one bounded tool-free wrap-up call to summarize progress,

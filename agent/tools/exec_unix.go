@@ -163,15 +163,17 @@ func (r unixRunner) Run(ctx context.Context, spec execSpec) (execResult, error) 
 // Seatbelt command starts with POSIX_SPAWN_CLOEXEC_DEFAULT, so only stdio
 // reaches it and the audit is a second line there. Neither backend re-checks
 // writes or connects through an already-open descriptor against its policy.
-// maySetCloexec, when non-nil, identifies descriptors that may be marked
-// close-on-exec instead of refused; it must refuse on any doubt. An entry
-// gone by inspection (EBADF: closed during the scan, or the listing's own
-// descriptor) is ignored. The audit changes no other descriptor flags and
-// never closes an audited descriptor. The names are read without stat:
-// fdescfs cannot stat some descriptors, a kqueue among them. Under bwrap the
+// maySkip, when non-nil, identifies a known descriptor that the selected
+// spawner unconditionally excludes in the child, including any replacement
+// at the same number. It must refuse on any doubt and run outside ForkLock.
+// The audit never duplicates, closes, or changes an audited descriptor,
+// since even closing a duplicate can release the host's POSIX record locks.
+// An entry gone by inspection (EBADF: closed during the scan, or the listing's
+// own descriptor) is ignored. The names are read without stat because fdescfs
+// cannot stat some descriptors, a kqueue among them. Under bwrap the
 // scan and the spawn are not one kernel-atomic operation; that residual
 // interval is the documented D10 limitation.
-func rejectInheritableFDs(backend, dir string, maySetCloexec func(fd int) bool) error {
+func rejectInheritableFDs(backend, dir string, maySkip func(fd int) bool) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("tools: %s audit inherited fds: %w", backend, err)
@@ -199,10 +201,23 @@ func rejectInheritableFDs(backend, dir string, maySetCloexec func(fd int) bool) 
 		if flags&unix.FD_CLOEXEC != 0 {
 			continue
 		}
-		if maySetCloexec != nil && maySetCloexec(fd) {
-			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, flags|unix.FD_CLOEXEC); err != nil {
-				return fmt.Errorf("tools: %s mark fd %d close-on-exec: %w", backend, fd, err)
-			}
+		// Slow path: a concurrent os.Pipe, net.sysSocket, or kernelControlID
+		// call holds syscall.ForkLock.RLock across descriptor creation and
+		// F_SETFD(FD_CLOEXEC). Drain any active RLock holder before treating fd
+		// as inheritable. ForkLock is never held across os.Open or callbacks.
+		syscall.ForkLock.Lock()
+		flags, err = unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		syscall.ForkLock.Unlock()
+		if errors.Is(err, unix.EBADF) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("tools: %s audit fd %d: %w", backend, fd, err)
+		}
+		if flags&unix.FD_CLOEXEC != 0 {
+			continue
+		}
+		if maySkip != nil && maySkip(fd) {
 			continue
 		}
 		return fmt.Errorf("tools: %s refuses to spawn with inheritable host fd %d (missing FD_CLOEXEC); "+
