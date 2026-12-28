@@ -1165,3 +1165,329 @@ func TestRealExecPreviewKeepsOneLogicalLine(t *testing.T) {
 		t.Fatalf("approver key = %q, control plan key = %q", tap.key, control.ApprovalKey)
 	}
 }
+
+func TestReplApproverRepromptsOnMistypedInput(t *testing.T) {
+	cand := &agent.ApprovalCandidate{Key: "exec-prefix:v1:abc", Label: "go test"}
+	cases := []struct {
+		name           string
+		call           provider.ToolCall
+		key            string
+		grants         bool
+		prefix         *agent.ApprovalCandidate
+		allowPrefix    bool
+		wantRetry      string
+		forbidInRetry  []string
+		wantInitialSub string
+	}{
+		{
+			name:           "plain yes-no prompt",
+			call:           newCall(),
+			key:            "",
+			grants:         true,
+			wantRetry:      "Please answer y or n (Enter denies): ",
+			forbidInRetry:  []string{"a=", "y, a", "y, s"},
+			wantInitialSub: "Apply this change? [y/N] ",
+		},
+		{
+			name:           "exact grantable prompt",
+			call:           execCall(),
+			key:            "exec:v3:abc",
+			grants:         true,
+			wantRetry:      "Please answer y, a, or n (Enter denies): ",
+			forbidInRetry:  []string{"y, s"},
+			wantInitialSub: "Run this command? [y/N/a=always this command] ",
+		},
+		{
+			name:           "prefix grantable prompt",
+			call:           goTestCall([]string{"go", "test", "./agent"}),
+			key:            "exec:v3:abc",
+			grants:         true,
+			prefix:         cand,
+			allowPrefix:    true,
+			wantRetry:      "Please answer y, s, p, or n (Enter denies): ",
+			wantInitialSub: "Run this command? [y/s/p/N]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			var flushes int
+			ap := newReplApprover(newScannerSource(strings.NewReader("ky\ny\n"), &out), &out, false)
+			ap.beforeWrite = func() error { flushes++; return nil }
+			if tc.grants {
+				ap.grants = newApprovalGrants()
+			}
+			ap.allowPrefixGrants = tc.allowPrefix
+
+			d, err := ap.ApproveWithPrefix(context.Background(), tc.call, "PREVIEW\n", tc.key, tc.prefix, agent.RiskReport{})
+			if err != nil || !d.Approved || d.ViaGrant {
+				t.Fatalf("ky then y: d=%+v err=%v, want Approved=true ViaGrant=false", d, err)
+			}
+			if flushes != 1 {
+				t.Fatalf("beforeWrite calls = %d, want 1", flushes)
+			}
+			if ap.grants != nil && ap.grants.count() != 0 {
+				t.Fatalf("typo then y must store 0 grants, got %d", ap.grants.count())
+			}
+			got := out.String()
+			if strings.Count(got, "PREVIEW") != 1 {
+				t.Fatalf("preview rendered %d times, want 1:\n%q", strings.Count(got, "PREVIEW"), got)
+			}
+			if !strings.Contains(got, tc.wantInitialSub) {
+				t.Fatalf("missing initial prompt %q:\n%q", tc.wantInitialSub, got)
+			}
+			if !strings.Contains(got, tc.wantRetry) {
+				t.Fatalf("missing retry prompt %q:\n%q", tc.wantRetry, got)
+			}
+			_, afterInitial, ok := strings.Cut(got, tc.wantInitialSub)
+			if !ok {
+				t.Fatalf("missing initial prompt split:\n%q", got)
+			}
+			for _, bad := range tc.forbidInRetry {
+				if strings.Contains(afterInitial, bad) {
+					t.Fatalf("retry output offered unavailable choice %q:\n%q", bad, afterInitial)
+				}
+			}
+		})
+	}
+
+	t.Run("end-to-end typo then y runs once with no grant", func(t *testing.T) {
+		f := newFixture(t, fixtureOpts{})
+		res := f.runCall(t, f.approver("ky\ny\n"), "write_file", map[string]string{"path": "once.txt", "content": "ok\n"})
+		if len(res.ToolCalls) != 1 || !res.ToolCalls[0].Invoked || res.ToolCalls[0].Denied || res.ToolCalls[0].AutoApproved {
+			t.Fatalf("ToolCalls = %+v, want single prompted invocation", res.ToolCalls)
+		}
+		if got := readFile(t, filepath.Join(f.Root, "once.txt")); got != "ok\n" {
+			t.Fatalf("file = %q, want ok\\n", got)
+		}
+		if f.Grants.count() != 0 {
+			t.Fatalf("grants = %d, want 0", f.Grants.count())
+		}
+	})
+}
+
+func TestReplApproverRepromptsOnUnavailableGrantChoices(t *testing.T) {
+	cand := &agent.ApprovalCandidate{Key: "exec-prefix:v1:abc", Label: "go test"}
+
+	t.Run("p and s re-prompt on exact-only prompt without granting", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			in      string
+			wantOK  bool
+			wantErr error
+		}{
+			{"p then y", "p\ny\n", true, nil},
+			{"s then y", "s\ny\n", true, nil},
+			{"p then n", "p\nn\n", false, nil},
+			{"prefix then empty", "prefix\n\n", false, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var out strings.Builder
+				g := newApprovalGrants()
+				ap := newReplApprover(newScannerSource(strings.NewReader(tc.in), &out), &out, false)
+				ap.grants = g
+				ap.allowPrefixGrants = false // !prefixGrantable
+
+				d, err := ap.ApproveWithPrefix(context.Background(), goTestCall([]string{"go", "test", "."}), "preview\n", "exec:v3:1", cand, agent.RiskReport{})
+				if err != tc.wantErr || d.Approved != tc.wantOK {
+					t.Fatalf("in=%q: d=%+v err=%v, want Approved=%v err=%v", tc.in, d, err, tc.wantOK, tc.wantErr)
+				}
+				if g.count() != 0 {
+					t.Fatalf("in=%q must not store any grant, got %d", tc.in, g.count())
+				}
+				if !strings.Contains(out.String(), "Please answer y, a, or n (Enter denies): ") {
+					t.Fatalf("expected exact-only retry prompt, got:\n%q", out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("a, s, p re-prompt on ungrantable [y/N] prompts without granting", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			call provider.ToolCall
+			key  string
+		}{
+			{"harness write", newCall(), ""},
+			{"mcp tool", provider.ToolCall{ID: "m1", Type: "function", Function: provider.ToolCallFunction{Name: "mcp__fs__act"}}, "k"},
+			{"submit_plan", provider.ToolCall{ID: "p1", Type: "function", Function: provider.ToolCallFunction{Name: submitPlanToolName}}, "k"},
+			{"stop_command", stopCall(), ""},
+		} {
+			for _, bad := range []string{"a", "s", "p"} {
+				t.Run(tc.name+"_"+bad, func(t *testing.T) {
+					var out strings.Builder
+					g := newApprovalGrants()
+					ap := newReplApprover(newScannerSource(strings.NewReader(bad+"\ny\n"), &out), &out, false)
+					ap.grants = g
+					ap.allowPrefixGrants = true
+
+					d, err := ap.ApproveWithPrefix(context.Background(), tc.call, "preview\n", tc.key, cand, agent.RiskReport{})
+					if err != nil || !d.Approved || d.ViaGrant {
+						t.Fatalf("bad=%q then y: d=%+v err=%v", bad, d, err)
+					}
+					if g.count() != 0 {
+						t.Fatalf("bad=%q on ungrantable prompt stored %d grants", bad, g.count())
+					}
+					if !strings.Contains(out.String(), "Please answer y or n (Enter denies): ") {
+						t.Fatalf("expected [y/N] retry prompt, got:\n%q", out.String())
+					}
+					if strings.Contains(out.String(), "a=") {
+						t.Fatalf("ungrantable prompt must not mention a=:\n%q", out.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("ApproveFresh re-prompts on a/s/p with yes-no choices only", func(t *testing.T) {
+		for _, bad := range []string{"a", "s", "p"} {
+			var out strings.Builder
+			g := newApprovalGrants()
+			ap := newReplApprover(newScannerSource(strings.NewReader(bad+"\ny\n"), &out), &out, false)
+			ap.grants = g
+			ap.allowPrefixGrants = true
+
+			ok, err := ap.ApproveFresh(context.Background(), execCall(), "preview\n", true, agent.RiskReport{}, foreignExposure)
+			if err != nil || !ok {
+				t.Fatalf("ApproveFresh %q then y: ok=%v err=%v", bad, ok, err)
+			}
+			if g.count() != 0 {
+				t.Fatalf("ApproveFresh stored %d grants", g.count())
+			}
+			if !strings.Contains(out.String(), "Please answer y or n (Enter denies): ") {
+				t.Fatalf("expected yes-no retry prompt, got:\n%q", out.String())
+			}
+			if strings.Contains(out.String(), "a=") {
+				t.Fatalf("ApproveFresh must not mention a=:\n%q", out.String())
+			}
+		}
+	})
+}
+
+type scriptedAnswerSource struct {
+	answers []struct {
+		line string
+		ok   bool
+		err  error
+	}
+	prompts []string
+}
+
+func (s *scriptedAnswerSource) ReadGoal(context.Context, string) (string, bool, error) {
+	return "", false, nil
+}
+func (s *scriptedAnswerSource) ReadAnswer(_ context.Context, prompt string) (string, bool, error) {
+	s.prompts = append(s.prompts, prompt)
+	i := len(s.prompts) - 1
+	if i >= len(s.answers) {
+		return "", false, nil
+	}
+	a := s.answers[i]
+	return a.line, a.ok, a.err
+}
+func (s *scriptedAnswerSource) RecordGoal(string)  {}
+func (s *scriptedAnswerSource) IdleDisplay(string) {}
+func (s *scriptedAnswerSource) Close() error       { return nil }
+
+func TestReplApproverFailClosedAfterRepromptAndRetryCap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"explicit no", "no\n"},
+		{"typo then empty enter", "ky\n\n"},
+		{"typo then whitespace enter", "ky\n   \n"},
+		{"typo then n", "ky\nn\n"},
+		{"typo then no", "ky\nno\n"},
+		{"typo then eof", "ky\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			g := newApprovalGrants()
+			ap := newReplApprover(newScannerSource(strings.NewReader(tc.in), &out), &out, false)
+			ap.grants = g
+
+			d, err := ap.ApproveKeyed(context.Background(), execCall(), "preview\n", "exec:v3:1")
+			if err != nil || d.Approved {
+				t.Fatalf("in=%q: d=%+v err=%v, want denial with nil err", tc.in, d, err)
+			}
+			if g.count() != 0 {
+				t.Fatalf("in=%q stored %d grants", tc.in, g.count())
+			}
+		})
+	}
+
+	t.Run("ctrl-c on retry returns context.Canceled", func(t *testing.T) {
+		var out strings.Builder
+		src := &scriptedAnswerSource{
+			answers: []struct {
+				line string
+				ok   bool
+				err  error
+			}{
+				{line: "ky", ok: true},
+				{err: errInterrupted},
+			},
+		}
+		ap := newReplApprover(src, &out, false)
+		d, err := ap.ApproveKeyed(context.Background(), execCall(), "preview\n", "exec:v3:1")
+		if d.Approved || !errors.Is(err, context.Canceled) || errors.Is(err, errInterrupted) {
+			t.Fatalf("d=%+v err=%v, want denied with context.Canceled", d, err)
+		}
+		if len(src.prompts) != 2 {
+			t.Fatalf("prompts = %d, want 2", len(src.prompts))
+		}
+	})
+
+	t.Run("consent write error on retry aborts with errConsentNotShown", func(t *testing.T) {
+		var out strings.Builder
+		werr := questionNotShown(errors.New("broken pipe"))
+		src := &scriptedAnswerSource{
+			answers: []struct {
+				line string
+				ok   bool
+				err  error
+			}{
+				{line: "ky", ok: true},
+				{err: werr},
+			},
+		}
+		ap := newReplApprover(src, &out, false)
+		d, err := ap.ApproveKeyed(context.Background(), execCall(), "preview\n", "exec:v3:1")
+		if d.Approved || !errors.Is(err, errConsentNotShown) {
+			t.Fatalf("d=%+v err=%v, want denied with errConsentNotShown", d, err)
+		}
+	})
+
+	t.Run("bounded retry cap fails closed without reading further input", func(t *testing.T) {
+		var out strings.Builder
+		src := &scriptedAnswerSource{
+			answers: []struct {
+				line string
+				ok   bool
+				err  error
+			}{
+				{line: "bad1", ok: true},
+				{line: "bad2", ok: true},
+				{line: "bad3", ok: true},
+				{line: "bad4", ok: true},
+				{line: "y", ok: true}, // must never be consumed
+			},
+		}
+		ap := newReplApprover(src, &out, false)
+		ap.grants = newApprovalGrants()
+		d, err := ap.ApproveKeyed(context.Background(), execCall(), "preview\n", "exec:v3:1")
+		if err != nil || d.Approved {
+			t.Fatalf("exceeded retry cap: d=%+v err=%v, want denial with nil err", d, err)
+		}
+		if got, want := len(src.prompts), maxApprovalRetries+1; got != want {
+			t.Fatalf("ReadAnswer calls = %d, want %d (must not consume trailing y)", got, want)
+		}
+		if !strings.Contains(out.String(), "too many unrecognized responses; denied") {
+			t.Fatalf("missing cap-exceeded notice:\n%q", out.String())
+		}
+		if ap.grants.count() != 0 {
+			t.Fatalf("grants = %d, want 0", ap.grants.count())
+		}
+	})
+}

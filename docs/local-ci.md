@@ -25,6 +25,12 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 ```
 
 The Docker runner builds from `Dockerfile.ci`, mounts the repository at `/workspace`, and keeps named cache volumes for Go modules, Go build output, and golangci-lint data. The compose file pins the project name to `go-llm`, so linked worktrees share the same image and cache volumes as the main checkout.
+Compose sets `CI_LOCAL_DOCKER=1`. Inside the container, `ci-local` takes an
+exclusive `flock` on the shared Go build cache directory before starting
+checks. A second run waits for the first to finish, then checks its own tree.
+The lock releases when the processes exit, including on container removal.
+The runner reports queue time separately from each phase's elapsed seconds.
+
 Rebuilding from another branch replaces that shared image. The hook builds the
 image from the installed hook's trusted `Dockerfile.ci` before testing, but this does not
 isolate concurrent builds:
@@ -138,8 +144,17 @@ Local CI and all three Linux race shards use a 30-minute timeout per test binary
 
 `full` runs the pre-push suite plus:
 
-- `go test -run '^$' ./...` (serial host prerequisite; stops before any cross-platform lane on failure)
+- `go test -run '^$' ./...` (host prerequisite that must pass before any cross-platform lane starts)
 - the 7 cross-platform `(GOOS, GOARCH, CGO_ENABLED=0)` lanes (`windows/amd64`, `darwin/amd64`, and `darwin/arm64` running `go build` strictly before `go vet`, plus `freebsd/amd64` `go vet` and `windows/arm64`, `linux/amd64`, and `linux/arm64` `go build`) scheduled heaviest-first under `CI_LOCAL_SMOKE_JOBS` bounded workers (default `2`). When running more than one lane at once and `GOMAXPROCS` is unset, each worker budgets `GOMAXPROCS` to `floor(effective_cpus / workers)` (respecting Linux cgroup v2 CPU quotas) so concurrent Go builds do not oversubscribe small runners. `--mode compile-smoke` runs only these 7 cross-platform lanes. Lane output is replayed in lane order after earlier lanes finish, so each lane also prints one `ci-local: compile smoke lane <os>/<arch>: ok in <n>s` (or `failed (exit <code>) in <n>s`) line to stderr as soon as it ends.
+
+In Docker `full` mode with at least four effective CPUs and no explicit
+`GOMAXPROCS`, the race suite and host test compilation start together after
+lint. Compilation gets one quarter of the CPUs rounded down, with each
+cross-platform worker using one CPU and `CI_LOCAL_SMOKE_JOBS` capped at that
+budget. The race suite gets the remaining CPUs. Both must succeed. If both
+fail the runner returns the race exit code. Phase durations overlap, so
+adding them overstates wall time. Smaller containers and host runs keep
+the sequential phase order.
 
 The repository-wide test pass (`go test -race ./...` in `pre-push`/`full`, or
 `go test -count=1 ./...` in `docs`) owns discovery of platform-eligible unit

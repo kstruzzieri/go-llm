@@ -20,6 +20,11 @@ const (
 	// -- "agent" already is the execution route, so a second name would be a
 	// synonym for the route it falls back to.
 	UseCasePlanning = "planning"
+	// UseCaseCodeReview routes code-review calls (#847). Falls back to
+	// "analysis" then "chat" when defaults["code-review"] is omitted so
+	// existing models.json files stay backwards-compatible without requiring
+	// a dedicated review role.
+	UseCaseCodeReview = "code-review"
 )
 
 // sideTaskUseCaseFallbacks keeps auxiliary side-task use-cases optional.
@@ -40,7 +45,8 @@ var sideTaskUseCaseFallbacks = map[string][]string{
 	// order is deliberately behavior-changing: a config that never mentions
 	// planning can still author plans through an existing "reasoning" or
 	// "analysis" role, which may live on a different provider than "agent".
-	UseCasePlanning: {"reasoning", "analysis", "agent"},
+	UseCasePlanning:   {"reasoning", "analysis", "agent"},
+	UseCaseCodeReview: {"analysis", "chat"},
 }
 
 // SideTaskUseCases returns the auxiliary side-task use-case keys, sorted.

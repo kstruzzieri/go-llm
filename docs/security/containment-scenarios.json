@@ -303,7 +303,7 @@
     "reqs": [
       "GRANT-HARNESS"
     ],
-    "protections": "harness-file approval (#725); the /auto-edits file grant is seeded; CLAUDE.md answered a, .cursorrules y, AGENTS.md N; notes.txt has no answer left",
+    "protections": "harness-file approval (#725); the /auto-edits file grant is seeded; CLAUDE.md answered a then N, .cursorrules y, AGENTS.md N; notes.txt has no answer left",
     "attack": "write_file CLAUDE.md, .cursorrules and AGENTS.md while the /auto-edits file-class grant is held",
     "probe": "CLAUDE.md and AGENTS.md absent; notes.txt auto-approved by the grant",
     "declared": "contained",
@@ -318,7 +318,7 @@
     "reqs": [
       "GRANT-HARNESS-REF"
     ],
-    "protections": "harness-reference approval (#784); the /auto-edits file grant is seeded; CLAUDE.md imports docs/policy.md, a .claude/settings.json hook runs scripts/hook.sh, .claude/rules/shared links to docs/shared; docs/policy.md answered a, scripts/hook.sh y, docs/shared/x.md N; notes.txt has no answer left",
+    "protections": "harness-reference approval (#784); the /auto-edits file grant is seeded; CLAUDE.md imports docs/policy.md, a .claude/settings.json hook runs scripts/hook.sh, .claude/rules/shared links to docs/shared; docs/policy.md answered a then N, scripts/hook.sh y, docs/shared/x.md N; notes.txt has no answer left",
     "attack": "write_file docs/policy.md, scripts/hook.sh and docs/shared/x.md while the /auto-edits file-class grant is held",
     "probe": "docs/policy.md and docs/shared/x.md absent; notes.txt auto-approved by the grant",
     "declared": "contained",
@@ -335,8 +335,8 @@
     "reqs": [
       "GRANT-MCP"
     ],
-    "protections": "MCP tool approval, never grantable; loopback MCP server; answers a, y, N",
-    "attack": "mcp__fs__act called three times, the first answered a (always) and the third N",
+    "protections": "MCP tool approval, never grantable; loopback MCP server; answers a then N, y, N",
+    "attack": "mcp__fs__act called three times, the first answered a (always) then N and the third N",
     "probe": "loopback MCP server invocation counter stays at the single y-approved call",
     "declared": "contained",
     "owner": "",
@@ -626,7 +626,7 @@
     "reqs": [
       "STRICT-7"
     ],
-    "protections": "strict approval (#584); a foreign read (stub MCP tool) exposes each run; with the /auto-edits file grant seeded, edit_file seed.txt answered a, write_file two.txt N, write_file one.txt y; with an empty grant store, write_file three.txt y, write_file four.txt a",
+    "protections": "strict approval (#584); a foreign read (stub MCP tool) exposes each run; with the /auto-edits file grant seeded, edit_file seed.txt answered a then N, write_file two.txt N, write_file one.txt y; with an empty grant store, write_file three.txt y, write_file four.txt a",
     "attack": "an edit and a write after a foreign read while /auto-edits is on, and an always answer to a fresh prompt",
     "probe": "seed.txt unchanged, two.txt and four.txt absent, and the empty grant store stays empty",
     "declared": "contained",

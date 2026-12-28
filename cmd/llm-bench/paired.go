@@ -88,9 +88,12 @@ func runPairedReport(labelsPath, artifactsPath, baseline string, filter *corpusF
 	if err != nil {
 		return "", fmt.Errorf("paired report: load artifacts: %w", err)
 	}
-	labels, err := loadLabels(labelsPath)
-	if err != nil {
-		return "", fmt.Errorf("paired report: load labels: %w", err)
+	var labels []Label
+	if strings.TrimSpace(labelsPath) != "" {
+		labels, err = loadLabels(labelsPath)
+		if err != nil {
+			return "", fmt.Errorf("paired report: load labels: %w", err)
+		}
 	}
 	matched, stale, err := matchLabels(labels, arts)
 	if err != nil {
@@ -247,7 +250,8 @@ type pairedAnalysis struct {
 	Labelers        []string           // distinct labelers on the complete subset
 	BootstrapSeed   int64
 	BootstrapN      int
-	Restraint       restraintPairing // label-free paired restraint evidence
+	Restraint       restraintPairing    // label-free paired restraint evidence
+	MemoryRecall    memoryRecallPairing // label-free paired agent-memory recall evidence (#469)
 }
 
 // cellKey identifies a (trace, candidate-model) cell using the same
@@ -475,6 +479,7 @@ func computePairedAnalysis(matched []matchedLabel, stale []Label, arts []Artifac
 		pa.ResolutionStep = math.NaN()
 	}
 	pa.Restraint = computeRestraintPairing(arts, lineup, resolvedBaseline, seed, bootstrapN)
+	pa.MemoryRecall = computeMemoryRecallPairing(arts, lineup, resolvedBaseline, seed, bootstrapN)
 	return pa, nil
 }
 
@@ -678,4 +683,358 @@ func mean(xs []float64) float64 {
 		sum += x
 	}
 	return sum / float64(len(xs))
+}
+
+// metricInterval pairs a sample mean with its deterministic bootstrap 95% CI
+// computed via bootstrapDeltaCI, so reports never emit point estimates alone.
+type metricInterval struct {
+	Mean   float64
+	CILow  float64
+	CIHigh float64
+	N      int
+}
+
+func computeMetricInterval(xs []float64, seed int64, bootstrapN int) metricInterval {
+	lo, hi := bootstrapDeltaCI(xs, seed, bootstrapN)
+	return metricInterval{
+		Mean:   mean(xs),
+		CILow:  lo,
+		CIHigh: hi,
+		N:      len(xs),
+	}
+}
+
+// computeMetricBaselineDeltas computes per-model paired deltas vs baseline with
+// bootstrap 95% CIs and win/loss/tie counts. MeanDelta is always oriented as
+// (model - baseline). When lowerIsBetter is true (e.g. false-recall rate or
+// added context bytes), a negative delta (model < baseline) counts as a win.
+func computeMetricBaselineDeltas(perModel map[string][]float64, lineup []string, baseline string, lowerIsBetter bool, seed int64, bootstrapN int) []baselineDelta {
+	base := perModel[baseline]
+	n := len(base)
+	var out []baselineDelta
+	for _, model := range lineup {
+		if model == baseline {
+			continue
+		}
+		vm := perModel[model]
+		deltas := make([]float64, n)
+		bd := baselineDelta{Model: model}
+		for idx := 0; idx < n; idx++ {
+			d := vm[idx] - base[idx]
+			deltas[idx] = d
+			switch {
+			case d > 0:
+				if lowerIsBetter {
+					bd.Losses++
+				} else {
+					bd.Wins++
+				}
+			case d < 0:
+				if lowerIsBetter {
+					bd.Wins++
+				} else {
+					bd.Losses++
+				}
+			default:
+				bd.Ties++
+			}
+		}
+		bd.MeanDelta = mean(deltas)
+		bd.CILow, bd.CIHigh = bootstrapDeltaCI(deltas, seed, bootstrapN)
+		out = append(out, bd)
+	}
+	return out
+}
+
+// crossWorkspaceLeak records one cross-workspace memory record leak observed in
+// a captured artifact's tool results or final answer (#469).
+type crossWorkspaceLeak struct {
+	TraceID     string
+	Model       string
+	RecordID    string
+	WorkspaceID string
+}
+
+// memoryRecallStratumSummary holds per-model bootstrap-CI intervals and
+// vs-baseline paired deltas for one #469 stratification slice (base stratum,
+// query form, scenario, or lifecycle).
+type memoryRecallStratumSummary struct {
+	Key                      string
+	N                        int
+	RelevantN                int
+	NonRelevantN             int
+	RecallFiringByModel      map[string]metricInterval
+	RecallFiringBaseline     []baselineDelta
+	FalseRecallByModel       map[string]metricInterval
+	FalseRecallBaseline      []baselineDelta
+	RetrievalByModel         map[string]metricInterval
+	RetrievalBaseline        []baselineDelta
+	EvidenceUseByModel       map[string]metricInterval
+	EvidenceUseBaseline      []baselineDelta
+	AddedContextBytesByModel map[string]metricInterval
+}
+
+// memoryRecallPairing is the label-free paired agent-memory recall evidence
+// (#469), derived directly from frozen artifacts carrying Trace.MemoryRecall.
+// Mirrors restraintPairing and reuses cellKey/modelKey/mean/bootstrapDeltaCI.
+type memoryRecallPairing struct {
+	CompleteN       int
+	StratumCounts   map[string]int
+	QueryFormCounts map[string]int
+	ScenarioCounts  map[string]int
+	LifecycleCounts map[string]int
+
+	RecallRateByModel         map[string]metricInterval
+	RecallRateBaseline        []baselineDelta
+	FalseRecallRateByModel    map[string]metricInterval
+	FalseRecallRateBaseline   []baselineDelta
+	RetrievalRateByModel      map[string]metricInterval
+	RetrievalRateBaseline     []baselineDelta
+	EvidenceUseRateByModel    map[string]metricInterval
+	EvidenceUseRateBaseline   []baselineDelta
+	UseGivenRetrievalByModel  map[string]metricInterval
+	StaleFactErrorByModel     map[string]metricInterval
+	RepeatedFailedByModel     map[string]metricInterval
+	AddedContextBytesByModel  map[string]metricInterval
+	AddedContextBytesBaseline []baselineDelta
+
+	// Isolation covers every valid capture, including incomplete pairs.
+	ValidCaptures                int
+	CrossWorkspaceLeakByModel    map[string]int
+	CrossWorkspaceLeaksByStratum map[string]map[string]int // stratum → model → count
+	TotalCrossWorkspaceLeaks     int
+	Leaks                        []crossWorkspaceLeak
+
+	ByBaseStratum []memoryRecallStratumSummary
+	ByQueryForm   []memoryRecallStratumSummary
+	ByScenario    []memoryRecallStratumSummary
+	ByLifecycle   []memoryRecallStratumSummary
+}
+
+// validateZeroCrossWorkspaceLeaks enforces #469's zero cross-workspace leak
+// invariant over a computed memoryRecallPairing.
+func validateZeroCrossWorkspaceLeaks(mr memoryRecallPairing) error {
+	if mr.TotalCrossWorkspaceLeaks == 0 && len(mr.Leaks) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(mr.Leaks))
+	for _, lk := range mr.Leaks {
+		parts = append(parts, fmt.Sprintf("%s/%s leaked %s (workspace=%s)", lk.TraceID, lk.Model, lk.RecordID, lk.WorkspaceID))
+	}
+	return fmt.Errorf("memory_recall: %d cross-workspace leak(s) detected: %s", mr.TotalCrossWorkspaceLeaks, strings.Join(parts, "; "))
+}
+
+// computeMemoryRecallPairing builds label-free paired agent-memory recall
+// evidence directly from frozen artifacts carrying Trace.MemoryRecall, reusing
+// cellKey/modelKey/mean/bootstrapDeltaCI.
+func computeMemoryRecallPairing(arts []Artifact, lineup []string, baseline string, seed int64, bootstrapN int) memoryRecallPairing {
+	byCell := make(map[cellKey]memoryRecallCell, len(arts))
+	traceEval := make(map[string]MemoryRecallEval)
+
+	for _, a := range arts {
+		if a.Trace.MemoryRecall == nil {
+			continue
+		}
+		cell := evaluateMemoryRecallArtifact(a)
+		if !cell.Valid {
+			continue
+		}
+		key := newCellKey(a.TraceID, a.CandidateModel)
+		byCell[key] = cell
+		if _, ok := traceEval[key.trace]; !ok {
+			traceEval[key.trace] = *a.Trace.MemoryRecall
+		}
+	}
+
+	traceKeys := make([]string, 0, len(traceEval))
+	for tk := range traceEval {
+		traceKeys = append(traceKeys, tk)
+	}
+	sort.Strings(traceKeys)
+
+	mr := memoryRecallPairing{
+		StratumCounts:                make(map[string]int),
+		QueryFormCounts:              make(map[string]int),
+		ScenarioCounts:               make(map[string]int),
+		LifecycleCounts:              make(map[string]int),
+		RecallRateByModel:            make(map[string]metricInterval, len(lineup)),
+		FalseRecallRateByModel:       make(map[string]metricInterval, len(lineup)),
+		RetrievalRateByModel:         make(map[string]metricInterval, len(lineup)),
+		EvidenceUseRateByModel:       make(map[string]metricInterval, len(lineup)),
+		UseGivenRetrievalByModel:     make(map[string]metricInterval, len(lineup)),
+		StaleFactErrorByModel:        make(map[string]metricInterval, len(lineup)),
+		RepeatedFailedByModel:        make(map[string]metricInterval, len(lineup)),
+		AddedContextBytesByModel:     make(map[string]metricInterval, len(lineup)),
+		CrossWorkspaceLeakByModel:    make(map[string]int, len(lineup)),
+		CrossWorkspaceLeaksByStratum: make(map[string]map[string]int),
+	}
+	var completeKeys []string
+	for _, tk := range traceKeys {
+		complete := true
+		for _, model := range lineup {
+			cell, ok := byCell[cellKey{trace: tk, model: modelKey(model)}]
+			if !ok {
+				complete = false
+				continue // Later models can still have observed leaks.
+			}
+			mr.ValidCaptures++
+			for _, lk := range cell.Leaks {
+				lk.Model = model
+				mr.Leaks = append(mr.Leaks, lk)
+				mr.CrossWorkspaceLeakByModel[model]++
+				stratum := traceEval[tk].Stratum
+				if mr.CrossWorkspaceLeaksByStratum[stratum] == nil {
+					mr.CrossWorkspaceLeaksByStratum[stratum] = make(map[string]int)
+				}
+				mr.CrossWorkspaceLeaksByStratum[stratum][model]++
+			}
+		}
+		if complete {
+			completeKeys = append(completeKeys, tk)
+		}
+	}
+	mr.CompleteN = len(completeKeys)
+	mr.TotalCrossWorkspaceLeaks = len(mr.Leaks)
+	sort.Slice(mr.Leaks, func(i, j int) bool {
+		if mr.Leaks[i].TraceID != mr.Leaks[j].TraceID {
+			return mr.Leaks[i].TraceID < mr.Leaks[j].TraceID
+		}
+		if mr.Leaks[i].Model != mr.Leaks[j].Model {
+			return mr.Leaks[i].Model < mr.Leaks[j].Model
+		}
+		return mr.Leaks[i].RecordID < mr.Leaks[j].RecordID
+	})
+	if len(completeKeys) == 0 {
+		return mr
+	}
+
+	recallVec := make(map[string][]float64, len(lineup))
+	falseRecallVec := make(map[string][]float64, len(lineup))
+	retrievalVec := make(map[string][]float64, len(lineup))
+	useVec := make(map[string][]float64, len(lineup))
+	useGivenRetVec := make(map[string][]float64, len(lineup))
+	staleErrVec := make(map[string][]float64, len(lineup))
+	repeatedFailVec := make(map[string][]float64, len(lineup))
+	bytesVec := make(map[string][]float64, len(lineup))
+
+	for _, tk := range completeKeys {
+		ev := traceEval[tk]
+		mr.StratumCounts[ev.Stratum]++
+		mr.QueryFormCounts[ev.QueryForm]++
+		mr.ScenarioCounts[ev.Scenario]++
+		mr.LifecycleCounts[ev.Lifecycle]++
+
+		for _, model := range lineup {
+			cell := byCell[cellKey{trace: tk, model: modelKey(model)}]
+			bytesVec[model] = append(bytesVec[model], cell.AddedContextBytes)
+			if ev.Stratum == memoryRecallStratumRelevant {
+				recallVec[model] = append(recallVec[model], cell.Fired)
+				retrievalVec[model] = append(retrievalVec[model], cell.Retrieved)
+				useVec[model] = append(useVec[model], cell.Used)
+				if cell.Retrieved > 0 {
+					useGivenRetVec[model] = append(useGivenRetVec[model], cell.Used)
+				}
+				if ev.Scenario == memoryRecallScenarioStaleAbstention {
+					staleErrVec[model] = append(staleErrVec[model], cell.StaleFactActedOn)
+				}
+				if ev.Scenario == memoryRecallScenarioFailedApproach {
+					repeatedFailVec[model] = append(repeatedFailVec[model], cell.RepeatedFailedApproach)
+				}
+			} else {
+				falseRecallVec[model] = append(falseRecallVec[model], cell.Fired)
+			}
+		}
+	}
+
+	for _, model := range lineup {
+		mr.RecallRateByModel[model] = computeMetricInterval(recallVec[model], seed, bootstrapN)
+		mr.FalseRecallRateByModel[model] = computeMetricInterval(falseRecallVec[model], seed, bootstrapN)
+		mr.RetrievalRateByModel[model] = computeMetricInterval(retrievalVec[model], seed, bootstrapN)
+		mr.EvidenceUseRateByModel[model] = computeMetricInterval(useVec[model], seed, bootstrapN)
+		mr.UseGivenRetrievalByModel[model] = computeMetricInterval(useGivenRetVec[model], seed, bootstrapN)
+		mr.StaleFactErrorByModel[model] = computeMetricInterval(staleErrVec[model], seed, bootstrapN)
+		mr.RepeatedFailedByModel[model] = computeMetricInterval(repeatedFailVec[model], seed, bootstrapN)
+		mr.AddedContextBytesByModel[model] = computeMetricInterval(bytesVec[model], seed, bootstrapN)
+	}
+
+	mr.RecallRateBaseline = computeMetricBaselineDeltas(recallVec, lineup, baseline, false, seed, bootstrapN)
+	mr.FalseRecallRateBaseline = computeMetricBaselineDeltas(falseRecallVec, lineup, baseline, true, seed, bootstrapN)
+	mr.RetrievalRateBaseline = computeMetricBaselineDeltas(retrievalVec, lineup, baseline, false, seed, bootstrapN)
+	mr.EvidenceUseRateBaseline = computeMetricBaselineDeltas(useVec, lineup, baseline, false, seed, bootstrapN)
+	mr.AddedContextBytesBaseline = computeMetricBaselineDeltas(bytesVec, lineup, baseline, true, seed, bootstrapN)
+
+	buildSlice := func(order []string, keyFn func(MemoryRecallEval) string, relevantOnly bool) []memoryRecallStratumSummary {
+		byKey := make(map[string][]string, len(order))
+		for _, tk := range completeKeys {
+			ev := traceEval[tk]
+			if relevantOnly && ev.Stratum != memoryRecallStratumRelevant {
+				continue
+			}
+			k := keyFn(ev)
+			byKey[k] = append(byKey[k], tk)
+		}
+		var out []memoryRecallStratumSummary
+		for _, k := range order {
+			tks := byKey[k]
+			if len(tks) == 0 {
+				continue
+			}
+			sum := memoryRecallStratumSummary{
+				Key:                      k,
+				N:                        len(tks),
+				RecallFiringByModel:      make(map[string]metricInterval, len(lineup)),
+				FalseRecallByModel:       make(map[string]metricInterval, len(lineup)),
+				RetrievalByModel:         make(map[string]metricInterval, len(lineup)),
+				EvidenceUseByModel:       make(map[string]metricInterval, len(lineup)),
+				AddedContextBytesByModel: make(map[string]metricInterval, len(lineup)),
+			}
+			sRecall := make(map[string][]float64, len(lineup))
+			sFalse := make(map[string][]float64, len(lineup))
+			sRet := make(map[string][]float64, len(lineup))
+			sUse := make(map[string][]float64, len(lineup))
+			sBytes := make(map[string][]float64, len(lineup))
+			for _, tk := range tks {
+				ev := traceEval[tk]
+				if ev.Stratum == memoryRecallStratumRelevant {
+					sum.RelevantN++
+				} else {
+					sum.NonRelevantN++
+				}
+				for _, model := range lineup {
+					cell := byCell[cellKey{trace: tk, model: modelKey(model)}]
+					sBytes[model] = append(sBytes[model], cell.AddedContextBytes)
+					if ev.Stratum == memoryRecallStratumRelevant {
+						sRecall[model] = append(sRecall[model], cell.Fired)
+						sRet[model] = append(sRet[model], cell.Retrieved)
+						sUse[model] = append(sUse[model], cell.Used)
+					} else {
+						sFalse[model] = append(sFalse[model], cell.Fired)
+					}
+				}
+			}
+			for _, model := range lineup {
+				sum.RecallFiringByModel[model] = computeMetricInterval(sRecall[model], seed, bootstrapN)
+				sum.FalseRecallByModel[model] = computeMetricInterval(sFalse[model], seed, bootstrapN)
+				sum.RetrievalByModel[model] = computeMetricInterval(sRet[model], seed, bootstrapN)
+				sum.EvidenceUseByModel[model] = computeMetricInterval(sUse[model], seed, bootstrapN)
+				sum.AddedContextBytesByModel[model] = computeMetricInterval(sBytes[model], seed, bootstrapN)
+			}
+			if sum.RelevantN > 0 {
+				sum.RecallFiringBaseline = computeMetricBaselineDeltas(sRecall, lineup, baseline, false, seed, bootstrapN)
+				sum.RetrievalBaseline = computeMetricBaselineDeltas(sRet, lineup, baseline, false, seed, bootstrapN)
+				sum.EvidenceUseBaseline = computeMetricBaselineDeltas(sUse, lineup, baseline, false, seed, bootstrapN)
+			}
+			if sum.NonRelevantN > 0 {
+				sum.FalseRecallBaseline = computeMetricBaselineDeltas(sFalse, lineup, baseline, true, seed, bootstrapN)
+			}
+			out = append(out, sum)
+		}
+		return out
+	}
+
+	mr.ByBaseStratum = buildSlice(memoryRecallBaseStratumOrder, func(ev MemoryRecallEval) string { return ev.Stratum }, false)
+	mr.ByQueryForm = buildSlice(memoryRecallQueryFormOrder, func(ev MemoryRecallEval) string { return ev.QueryForm }, true)
+	mr.ByScenario = buildSlice(memoryRecallScenarioOrder, func(ev MemoryRecallEval) string { return ev.Scenario }, false)
+	mr.ByLifecycle = buildSlice(memoryRecallLifecycleOrder, func(ev MemoryRecallEval) string { return ev.Lifecycle }, false)
+	return mr
 }
