@@ -109,7 +109,7 @@ func TestReplControlInterruptMidTurnCancels(t *testing.T) {
 
 // First idle Ctrl-C arms + hints; the second quits.
 func TestReplControlDoubleInterruptIdleQuits(t *testing.T) {
-	c, out, _, interrupts, quit := newTestControl()
+	c, out, errOut, interrupts, quit := newTestControl()
 	c.enterPrompt()
 	out.Reset()
 
@@ -126,9 +126,21 @@ func TestReplControlDoubleInterruptIdleQuits(t *testing.T) {
 	default:
 	}
 
+	beforeQuit := out.String()
 	c.interrupt() // second: quit
 	if !*quit {
 		t.Error("second idle Ctrl-C should quit")
+	}
+
+	// A shutdown callback can run before runREPL's deferred leavePrompt.
+	// Exercise that window here so the defer cannot mask a prompt reprint.
+	const note = "note: held during cancel"
+	c.notice(note)
+	if got := out.String(); got != beforeQuit {
+		t.Errorf("unexpected stdout after quit: %q", strings.TrimPrefix(got, beforeQuit))
+	}
+	if got := errOut.String(); got != note+"\n" {
+		t.Errorf("shutdown notice on stderr = %q, want %q", got, note+"\n")
 	}
 }
 
@@ -257,10 +269,8 @@ func TestReplControlShutdownNoticesPrintWithoutSpuriousPrompt(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- runREPL(ctx, src, out, interrupts, sess) }()
 				waitFor(t, func() bool { return strings.Contains(out.String(), promptText) })
-				// Simulate AfterFunc firing a shutdown notice immediately upon quit().
 				sess.control.interrupt() // arm
 				sess.control.interrupt() // quit
-				sess.control.notice("note: held during cancel")
 				if err := <-done; err != nil {
 					t.Fatalf("runREPL: %v", err)
 				}
