@@ -340,19 +340,20 @@ func collectExplicitTargetDiff(ctx context.Context, opts hostgit.CommandOptions,
 	if err := validateReviewTarget(target); err != nil {
 		return "", false, err
 	}
-	// Case 1: explicit revision range (A..B or A...B).
+	// Give a valid range precedence over a path of the same name. A literal
+	// filename can also contain "..", so a bad revision still gets a path check.
 	if strings.Contains(target, "..") {
 		args := append([]string{"diff"}, safeDiffFlags...)
 		args = append(args, target, "--", ".")
 		out, err := hostgit.Run(ctx, opts, reviewDiffMaxBytes+1, args...)
-		if err != nil {
+		if err == nil {
+			return out.String(), out.Truncated, nil
+		}
+		var exitErr *hostgit.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 128 {
 			return "", false, classifyReviewTargetGitError(ctx, target, err)
 		}
-		return out.String(), out.Truncated, nil
-	}
-
-	// Case 2: resolvable Git commit/revision (e.g. HEAD, HEAD~1, main, <sha>).
-	if _, err := hostgit.Run(ctx, opts, hostgit.DefaultStderrCap, "rev-parse", "--verify", "--quiet", target+"^{commit}"); err == nil {
+	} else if _, err := hostgit.Run(ctx, opts, hostgit.DefaultStderrCap, "rev-parse", "--verify", "--quiet", target+"^{commit}"); err == nil {
 		args := append([]string{"diff"}, safeDiffFlags...)
 		args = append(args, target, "--", ".")
 		out, derr := hostgit.Run(ctx, opts, reviewDiffMaxBytes+1, args...)
@@ -375,7 +376,7 @@ func collectExplicitTargetDiff(ctx context.Context, opts hostgit.CommandOptions,
 		return "", false, ctx.Err()
 	}
 
-	// Case 3: workspace-relative pathspec. Reject absolute paths, traversal,
+	// Workspace-relative pathspec. Reject absolute paths, traversal,
 	// and credential-shaped paths before invoking git.
 	if filepath.IsAbs(target) {
 		return "", false, newReviewRefusal(fmt.Sprintf("target %s refused: absolute paths are not allowed", cappedQuotedField(target)))
@@ -388,14 +389,19 @@ func collectExplicitTargetDiff(ctx context.Context, opts hostgit.CommandOptions,
 		return "", false, newReviewRefusal(fmt.Sprintf("target %s refused: credential path", cappedQuotedField(target)))
 	}
 
-	// Verify path exists in workspace or HEAD so typos fail clearly rather than
-	// producing a misleading empty diff.
-	if _, statErr := hostgit.Run(ctx, opts, hostgit.DefaultStderrCap, "ls-files", "--error-unmatch", "--", target); statErr != nil {
-		if ctx.Err() != nil {
-			return "", false, ctx.Err()
+	// Check the index first so staged files work even on an unborn branch.
+	// Staged deletions and the old side of a rename exist only in HEAD.
+	if _, err := hostgit.Run(ctx, opts, hostgit.DefaultStderrCap, "ls-files", "--error-unmatch", "--", target); err != nil {
+		var exitErr *hostgit.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			return "", false, classifyReviewTargetGitError(ctx, target, err)
 		}
-		// Not tracked by git; check if it's a valid untracked workspace path.
-		return "", false, newReviewRefusal(fmt.Sprintf("target %s is not a valid Git revision, range, or tracked path", cappedQuotedField(target)))
+		if _, err := hostgit.Run(ctx, opts, hostgit.DefaultStderrCap, "ls-files", "--with-tree=HEAD", "--error-unmatch", "--", target); err != nil {
+			if ctx.Err() != nil {
+				return "", false, ctx.Err()
+			}
+			return "", false, newReviewRefusal(fmt.Sprintf("target %s is not a valid Git revision, range, or tracked path", cappedQuotedField(target)))
+		}
 	}
 
 	args := append([]string{"diff", "HEAD"}, safeDiffFlags...)

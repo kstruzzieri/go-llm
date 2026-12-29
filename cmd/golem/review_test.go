@@ -444,6 +444,61 @@ func TestCollectReviewDiff_HostParityAndScreening(t *testing.T) {
 	}
 }
 
+func TestCollectReviewDiffExplicitTargets(t *testing.T) {
+	dir := initReviewTestRepo(t)
+	sess := &replSession{root: dir}
+	for _, name := range []string{"old.go", "file..go", "unchanged.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("// "+name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-m", "add target fixtures")
+	git(t, dir, "rm", "main.go")
+	git(t, dir, "mv", "old.go", "new.go")
+	if err := os.WriteFile(filepath.Join(dir, "file..go"), []byte("// changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ target, want string }{
+		{"main.go", "-func add("},
+		{"old.go", "-// old.go"},
+		{"new.go", "+// old.go"},
+		{"file..go", "+// changed"},
+		{"HEAD~1..HEAD", "+// file..go"},
+		{"HEAD~1...HEAD", "+// file..go"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			got, err := collectReviewDiff(t.Context(), sess, tc.target)
+			if err != nil || !strings.Contains(got.diff, tc.want) {
+				t.Fatalf("target %q: want patch containing %q, got %q, err %v", tc.target, tc.want, got.diff, err)
+			}
+		})
+	}
+	if _, err := collectReviewDiff(t.Context(), sess, "unchanged.go"); !errors.Is(err, errReviewEmptyTarget) {
+		t.Fatalf("unchanged tracked file: got %v, want empty target", err)
+	}
+	for _, target := range []string{"missing.go", "missing..HEAD", "../file..go", ".env"} {
+		var refusal *reviewRefusalError
+		if _, err := collectReviewDiff(t.Context(), sess, target); !errors.As(err, &refusal) {
+			t.Errorf("target %q: got %v, want refusal", target, err)
+		}
+	}
+}
+
+func TestCollectReviewDiffUnbornPath(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "first..go"), []byte("package first\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", "first..go")
+	got, err := collectReviewDiff(t.Context(), &replSession{root: dir}, "first..go")
+	if err != nil || !strings.Contains(got.diff, "+package first") {
+		t.Fatalf("unborn HEAD: got %q, err %v", got.diff, err)
+	}
+}
+
 func TestReviewZeroHistoryAndProjectContext(t *testing.T) {
 	dir := initReviewTestRepo(t)
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc add(a, b int) int { return a - b }\n"), 0o600); err != nil {
