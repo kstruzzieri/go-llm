@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ type decisionLedgerStore struct {
 	db            *sql.DB
 	dbPath        string
 	workspaceHash string
+	runID         string // isolates invocations without a persisted session
 	signer        signing.Signer
 	verifier      signing.Verifier
 	// injectAppendErr is a test seam for verifying write-failure visibility.
@@ -115,6 +117,7 @@ func openDecisionLedgerStore(ctx context.Context, getenv func(string) string, ro
 		db:            db,
 		dbPath:        disk,
 		workspaceHash: agenttools.ContentHash([]byte(canonicalRoot)),
+		runID:         "ephemeral:" + rand.Text(),
 	}
 	signer, verifier, err := loadDecisionLedgerSigning(ctx, getenv, canonicalRoot, s, emit)
 	if err != nil {
@@ -192,7 +195,7 @@ func loadDecisionLedgerSigning(ctx context.Context, getenv func(string) string, 
 		emit(fmt.Sprintf("new signing identity: kid %s (key file %s)", signer.KeyID(), dataPathField(keyPath)))
 	}
 	verifier := signer.Verifier()
-	if err := store.verifyChainWith(ctx, verifier); err != nil {
+	if err := store.walkVerified(ctx, verifier, nil); err != nil {
 		return nil, nil, fmt.Errorf("golem: decision ledger history verification failed: %w", err)
 	}
 	return signer, verifier, nil
@@ -299,7 +302,9 @@ func (s *decisionLedgerStore) scan(ctx context.Context, afterSeq int64, limit in
 	return out, rows.Err()
 }
 
-func (s *decisionLedgerStore) verifyChainWith(ctx context.Context, verifier signing.Verifier) error {
+// walkVerified authenticates the entire workspace chain in order. Callers
+// must discard collected entries on any error, including a later broken link.
+func (s *decisionLedgerStore) walkVerified(ctx context.Context, verifier signing.Verifier, visit func(DecisionLedgerEntry)) error {
 	expectedSeq := int64(1)
 	prevDigest := DecisionLedgerGenesisDigest
 	for cursor := int64(0); ; {
@@ -327,6 +332,9 @@ func (s *decisionLedgerStore) verifyChainWith(ctx context.Context, verifier sign
 			if err := verifyDecisionLedgerEntry(ctx, verifier, row.entry); err != nil {
 				return err
 			}
+			if visit != nil {
+				visit(row.entry)
+			}
 			prevDigest = actualHash
 			expectedSeq++
 			cursor = row.sequence
@@ -334,31 +342,20 @@ func (s *decisionLedgerStore) verifyChainWith(ctx context.Context, verifier sign
 	}
 }
 
-func (s *decisionLedgerStore) listVerified(ctx context.Context) ([]DecisionLedgerEntry, error) {
-	if s == nil {
-		return nil, nil
-	}
+func (s *decisionLedgerStore) sessionEntries(ctx context.Context, id string) ([]DecisionLedgerEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil || s.verifier == nil {
 		return nil, errors.New("golem: decision ledger store is closed")
 	}
-	if err := s.verifyChainWith(ctx, s.verifier); err != nil {
-		return nil, err
-	}
 	var out []DecisionLedgerEntry
-	for cursor := int64(0); ; {
-		entries, err := s.scan(ctx, cursor, 100)
-		if err != nil {
-			return nil, err
+	err := s.walkVerified(ctx, s.verifier, func(entry DecisionLedgerEntry) {
+		if entry.Body.SessionID == id {
+			out = append(out, entry)
 		}
-		if len(entries) == 0 {
-			break
-		}
-		for _, row := range entries {
-			out = append(out, row.entry)
-			cursor = row.sequence
-		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -370,10 +367,11 @@ func (s *replSession) decisionLedgerActive() bool {
 }
 
 func (s *replSession) decisionSessionID() string {
-	if s != nil && s.session != nil {
+	if s.session != nil && s.session.id != "" {
 		return s.session.id
 	}
-	return ""
+	// An empty ID would pool unrelated --no-session runs in one export.
+	return s.decisions.runID
 }
 
 func (s *replSession) recordDecisionEntry(out io.Writer, body DecisionLedgerBody) {
@@ -399,6 +397,27 @@ func (s *replSession) recordDecisionGoalSubmitted(out io.Writer, goal string) {
 		EventType: DecisionEventGoalSubmitted,
 		Digest:    agenttools.ContentHash([]byte(goal)),
 	})
+}
+
+func (s *replSession) recordToolDecision(out io.Writer, ev approvalEvent) {
+	if !s.decisionLedgerActive() || (ev.Approved && !ev.Fresh) {
+		return
+	}
+	body := DecisionLedgerBody{
+		EventType: DecisionEventApprovalDenied,
+		ToolName:  ev.Call.Function.Name,
+		Target:    decisionTargetForToolCall(ev.Call),
+	}
+	if ev.VerifierDigest != "" {
+		body.Target = "sha256:" + ev.VerifierDigest
+	}
+	if ev.Approved {
+		body.EventType = DecisionEventStrictFreshApproval
+	} else if ev.Reason != "" {
+		body.ReasonAuthor = "operator"
+		body.Reason = ev.Reason
+	}
+	s.recordDecisionEntry(out, body)
 }
 
 func (s *replSession) recordDecisionGrantChanged(out io.Writer, action, grantID, scope string) {
@@ -458,6 +477,7 @@ func handleDecisions(ctx context.Context, out io.Writer, sess *replSession, fiel
 			sess.lateDecisions = store
 		}
 		sess.decisionLedger = true
+		sess.bindDecisionGrants(out)
 		_, _ = fmt.Fprintln(out, "decision ledger: on")
 		return
 	case len(fields) == 2 && fields[1] == "off":
@@ -469,7 +489,7 @@ func handleDecisions(ctx context.Context, out io.Writer, sess *replSession, fiel
 			_, _ = fmt.Fprintln(out, "decision ledger is off (start with -decision-ledger or run /decisions on)")
 			return
 		}
-		entries, err := sess.decisions.listVerified(ctx)
+		entries, err := sess.decisions.sessionEntries(ctx, sess.decisionSessionID())
 		if err != nil {
 			_, _ = fmt.Fprintln(out, "decision ledger export failed: "+describeFailure(err).line("ledger verification failed"))
 			return
@@ -481,7 +501,7 @@ func handleDecisions(ctx context.Context, out io.Writer, sess *replSession, fiel
 			_, _ = fmt.Fprintln(out, "decision ledger is off (start with -decision-ledger or run /decisions on)")
 			return
 		}
-		entries, err := sess.decisions.listVerified(ctx)
+		entries, err := sess.decisions.sessionEntries(ctx, sess.decisionSessionID())
 		if err != nil {
 			_, _ = fmt.Fprintln(out, "decision ledger error: "+describeFailure(err).line("ledger verification failed"))
 			return
@@ -561,7 +581,7 @@ func renderDecisionsMarkdown(entries []DecisionLedgerEntry) string {
 		case DecisionEventApprovalDenied:
 			summary = fmt.Sprintf("denied `%s` on `%s`", mdEscapeCell(body.ToolName), mdEscapeCell(body.Target))
 			if body.Reason != "" {
-				summary += fmt.Sprintf(" (%s reason: %s)", body.ReasonAuthor, mdEscapeCell(body.Reason))
+				summary += fmt.Sprintf(" (%s reason: `%s`)", body.ReasonAuthor, mdEscapeCell(body.Reason))
 			}
 		case DecisionEventGrantChanged:
 			if body.Target != "" {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -222,12 +223,38 @@ type approvalGrants struct {
 	byID   map[string]*grantEntry
 	nextID uint64
 	seq    uint64
+	// Only actual mutations notify, after unlocking. Neither approval keys
+	// nor display labels belong in the signed decision ledger.
+	onChange func(action, id, scope string)
 }
 
 func newApprovalGrants() *approvalGrants {
 	return &approvalGrants{
 		keys: make(map[grantID]*grantEntry),
 		byID: make(map[string]*grantEntry),
+	}
+}
+
+// ensureGrants keeps the slash commands' lazy initialization (D9) on the
+// same recording path as startup.
+func (s *replSession) ensureGrants(out io.Writer) {
+	if s.grants == nil {
+		s.grants = newApprovalGrants()
+		s.bindDecisionGrants(out)
+	}
+}
+
+// bindDecisionGrants retains the host's output for recording errors even
+// when project-context refresh deliberately suppresses its own output.
+func (s *replSession) bindDecisionGrants(out io.Writer) {
+	if !s.decisionLedgerActive() || s.grants == nil {
+		return
+	}
+	g := s.grants
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.onChange = func(action, id, scope string) {
+		s.recordDecisionGrantChanged(out, action, id, scope)
 	}
 }
 
@@ -258,7 +285,6 @@ func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
 	}
 	cleanLabel := sanitizeGrantLabel(label, defaultGrantLabel(scope))
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.keys == nil {
 		g.keys = make(map[grantID]*grantEntry)
 	}
@@ -270,6 +296,7 @@ func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
 		if strings.TrimSpace(label) != "" {
 			existing.label = cleanLabel
 		}
+		g.mu.Unlock()
 		return existing.id
 	}
 	g.nextID++
@@ -283,40 +310,43 @@ func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
 	}
 	g.keys[gid] = entry
 	g.byID[id] = entry
+	onChange := g.onChange
+	g.mu.Unlock()
+	if onChange != nil {
+		onChange("created", id, scope)
+	}
 	return id
 }
 
 // revoke removes one grant by (scope, key) (used by /auto-edits off and
-// project-context replacement) and reports the removed grant snapshot.
-func (g *approvalGrants) revoke(scope, key string) (grantRecord, bool) {
-	if g == nil {
-		return grantRecord{}, false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	gid := grantID{scope, key}
-	if entry, ok := g.keys[gid]; ok {
-		delete(g.keys, gid)
-		delete(g.byID, entry.id)
-		return grantRecord{id: entry.id, scope: entry.key.scope, label: entry.label}, true
-	}
-	return grantRecord{}, false
+// project-context replacement).
+func (g *approvalGrants) revoke(scope, key string) {
+	g.revokeMatching(func() *grantEntry { return g.keys[grantID{scope, key}] })
 }
 
 // revokeByID removes a single active grant by its stable opaque ID (used by
 // /grants revoke <id>) without affecting any other grant.
 func (g *approvalGrants) revokeByID(id string) (grantRecord, bool) {
-	if g == nil || id == "" {
+	return g.revokeMatching(func() *grantEntry { return g.byID[id] })
+}
+
+func (g *approvalGrants) revokeMatching(lookup func() *grantEntry) (grantRecord, bool) {
+	if g == nil {
 		return grantRecord{}, false
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	entry, ok := g.byID[id]
-	if !ok {
+	entry := lookup()
+	if entry == nil {
+		g.mu.Unlock()
 		return grantRecord{}, false
 	}
-	delete(g.byID, id)
+	delete(g.byID, entry.id)
 	delete(g.keys, entry.key)
+	onChange := g.onChange
+	g.mu.Unlock()
+	if onChange != nil {
+		onChange("revoked", entry.id, entry.key.scope)
+	}
 	return grantRecord{id: entry.id, scope: entry.key.scope, label: entry.label}, true
 }
 
@@ -328,9 +358,15 @@ func (g *approvalGrants) clear() {
 		return
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	removed, onChange := g.keys, g.onChange
 	g.keys = make(map[grantID]*grantEntry)
 	g.byID = make(map[string]*grantEntry)
+	g.mu.Unlock()
+	if onChange != nil {
+		for _, entry := range orderedGrants(removed) {
+			onChange("cleared", entry.id, entry.key.scope)
+		}
+	}
 }
 
 // count reports the number of active grants. Keys stay opaque and are never
@@ -355,13 +391,7 @@ func (g *approvalGrants) list() []grantRecord {
 	if len(g.keys) == 0 {
 		return nil
 	}
-	entries := make([]*grantEntry, 0, len(g.keys))
-	for _, e := range g.keys {
-		entries = append(entries, e)
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].seq < entries[j].seq
-	})
+	entries := orderedGrants(g.keys)
 	out := make([]grantRecord, len(entries))
 	for i, e := range entries {
 		out[i] = grantRecord{
@@ -371,4 +401,15 @@ func (g *approvalGrants) list() []grantRecord {
 		}
 	}
 	return out
+}
+
+func orderedGrants(keys map[grantID]*grantEntry) []*grantEntry {
+	entries := make([]*grantEntry, 0, len(keys))
+	for _, e := range keys {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].seq < entries[j].seq
+	})
+	return entries
 }

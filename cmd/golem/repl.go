@@ -840,6 +840,32 @@ func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (di
 	return capped, capped
 }
 
+// All unattended denials reach the host's Denied bit, even when dispatch has
+// no approver or strict suspension bypasses the allowlist. Neither the public
+// tool.finished event nor the model-visible result is used as evidence.
+type headlessDenialObserver struct {
+	sess *replSession
+	out  io.Writer
+}
+
+func (headlessDenialObserver) OnStep(context.Context, agent.StepEvent) error         { return nil }
+func (headlessDenialObserver) OnToolCall(context.Context, agent.ToolCallEvent) error { return nil }
+func (headlessDenialObserver) OnToken(context.Context, agent.TokenEvent) error       { return nil }
+
+func (o headlessDenialObserver) OnToolResult(_ context.Context, e agent.ToolResultEvent) error {
+	if e.Denied {
+		o.sess.recordToolDecision(o.out, approvalEvent{Call: e.Call})
+	}
+	return nil
+}
+
+func (s *replSession) observeHeadlessDenials(out io.Writer, obs agent.Observer) agent.Observer {
+	if !s.decisionLedgerActive() {
+		return obs
+	}
+	return composeObserver(headlessDenialObserver{sess: s, out: out}, nil, obs)
+}
+
 func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
 	hint := opts.recipeHint
 	execHint := opts.recipeExec
@@ -890,32 +916,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				tj.recordCallApproval(agent.ToolCallScope(actx), ev.ApprovalMode)
 			}
 		}
-		if !sess.decisionLedgerActive() {
-			return
-		}
-		if !ev.Approved {
-			body := DecisionLedgerBody{
-				EventType: DecisionEventApprovalDenied,
-				ToolName:  ev.Call.Function.Name,
-				Target:    decisionTargetForToolCall(ev.Call),
-			}
-			if ev.Reason != "" {
-				body.ReasonAuthor = "operator"
-				body.Reason = ev.Reason
-			}
-			sess.recordDecisionEntry(renderOut, body)
-			return
-		}
-		if ev.Fresh {
-			sess.recordDecisionEntry(renderOut, DecisionLedgerBody{
-				EventType: DecisionEventStrictFreshApproval,
-				ToolName:  ev.Call.Function.Name,
-				Target:    decisionTargetForToolCall(ev.Call),
-			})
-		}
-		if ev.GrantID != "" {
-			sess.recordDecisionGrantChanged(renderOut, "created", ev.GrantID, ev.GrantScope)
-		}
+		sess.recordToolDecision(renderOut, ev)
 	}
 	switch {
 	case turnReadOnly:
@@ -1040,6 +1041,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		groundObserver = groundCollector
 	}
 	observer := composeObserver(rend, sink, feedbackObserver, groundObserver)
+	if approver == nil || sess.headlessApprover != nil {
+		observer = sess.observeHeadlessDenials(renderOut, observer)
+	}
 
 	// Trace metadata only: the runtime builds the real agent.Request. Tools,
 	// Approver, and Options are deliberately absent — the runtime supplies its
@@ -1612,9 +1616,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
-			// Success only (#341 D8, ADR 0003): a failed /resume leaves the
-			// active session — and therefore its grants and mode — untouched.
-			sess.grants.clear()
+			// resumeSession has already cleared the outgoing grants.
 			if sess.resetMutatingMode() {
 				_, _ = fmt.Fprintln(out, "mode reset to ask")
 			}
@@ -1710,31 +1712,24 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 			return "", false
 		}
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: the toggle must never lie
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "on":
-			gid := sess.grants.grantWithLabel(grantScopeFiles, tools.WriteClassApprovalKey, "")
-			sess.recordDecisionGrantChanged(out, "created", gid, grantScopeFiles)
+			sess.grants.grant(grantScopeFiles, tools.WriteClassApprovalKey)
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "off":
-			if removed, ok := sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey); ok {
-				sess.recordDecisionGrantChanged(out, "revoked", removed.id, removed.scope)
-			}
+			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
 	case "/grants":
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: state shown must be state stored
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			entries := sess.grants.list()
@@ -1762,14 +1757,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "session grant not found")
 				return "", false
 			}
-			sess.recordDecisionGrantChanged(out, "revoked", removed.id, removed.scope)
 			_, _ = fmt.Fprintf(out, "revoked session grant %s (%s: %s)\n", removed.id, grantDisplayScope(removed.scope), removed.label)
 			if note := modeApprovalNote(sess); note != "" {
 				_, _ = fmt.Fprintln(out, note)
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
-			sess.recordDecisionGrantChanged(out, "cleared", "all", "session")
 			revokedDest := len(sess.sessionRemoteGrants) > 0
 			sess.sessionRemoteGrants = nil
 			sess.suppressTOFU()

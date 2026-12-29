@@ -15,6 +15,79 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
+// listVerified lets tests inspect the entire signed workspace history across session switches.
+func (s *decisionLedgerStore) listVerified(ctx context.Context) ([]DecisionLedgerEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var entries []DecisionLedgerEntry
+	err := s.walkVerified(ctx, s.verifier, func(e DecisionLedgerEntry) { entries = append(entries, e) })
+	return entries, err
+}
+
+func TestDecisionLedger_SessionViews(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root, data := t.TempDir(), t.TempDir()
+	getenv := testGetenv(data)
+	var out bytes.Buffer
+	open := func(id string) *replSession {
+		t.Helper()
+		s := &replSession{root: root, getenv: getenv}
+		if id != "" {
+			s.session = &session{id: id}
+		}
+		dispatchSlash(ctx, &out, s, "/decisions on")
+		if !s.decisionLedgerActive() {
+			t.Fatalf("enable: %s", out.String())
+		}
+		t.Cleanup(func() { _ = s.closeLateMounts() })
+		return s
+	}
+	// Independent sessions and stateless invocations share one workspace chain.
+	for _, id := range []string{"user:other", ""} {
+		s := open(id)
+		s.recordDecisionEntry(&out, DecisionLedgerBody{
+			EventType: DecisionEventApprovalDenied, ToolName: "write_file", Target: "other.txt",
+			ReasonAuthor: "operator", Reason: "private note",
+		})
+		if err := s.closeLateMounts(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := open("user:current")
+	current.recordDecisionEntry(&out, DecisionLedgerBody{
+		EventType: DecisionEventApprovalDenied, ToolName: "write_file", Target: "current.txt",
+	})
+	if err := current.closeLateMounts(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"user:current", ""} {
+		s := open(id)
+		for _, cmd := range []string{"/decisions", "/decisions export"} {
+			out.Reset()
+			dispatchSlash(ctx, &out, s, cmd)
+			got := out.String()
+			if strings.Contains(got, "other.txt") || strings.Contains(got, "private note") ||
+				strings.Contains(got, "current.txt") != (id != "") || strings.Contains(got, "failed") || strings.Contains(got, "error:") {
+				t.Fatalf("%s in session %q: %s", cmd, id, got)
+			}
+		}
+		if err := s.closeLateMounts(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Filtering must never skip verification of another session's entries.
+	s := open("user:current")
+	if _, err := s.decisions.db.ExecContext(ctx, "UPDATE decision_entries SET entry_hash = 'invalid' WHERE sequence = 1"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	dispatchSlash(ctx, &out, s, "/decisions export")
+	if !strings.Contains(out.String(), "export failed") || strings.Contains(out.String(), "current.txt") {
+		t.Fatalf("export with invalid history: %s", out.String())
+	}
+}
+
 func TestDecisionLedger_AllSixEventTypesAndExport(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()

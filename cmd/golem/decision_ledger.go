@@ -407,9 +407,9 @@ func screenDecisionReason(raw string) string {
 // decisionTargetForToolCall produces a content-light, secret-free target
 // identifier for a denied or strict-fresh-approved tool call (ADR 0005).
 // File tools record a sanitized relative path (falling back to a SHA-256
-// digest if the path looks like a credential or cannot be parsed); command,
-// verifier, and MCP calls always record a SHA-256 digest of the raw arguments,
-// never raw argv or arguments.
+// digest if the path looks like a credential or cannot be parsed). Other
+// tools use argument digests. For a verifier the host supplies a digest of
+// the displayed command in place of the synthetic empty arguments.
 func decisionTargetForToolCall(call provider.ToolCall) string {
 	switch call.Function.Name {
 	case "write_file", "edit_file", "promote_artifact":

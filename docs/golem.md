@@ -1003,15 +1003,22 @@ outputs) across all six host approval-boundary events:
 - `approval_denied` — tool name, target path or digest, and an optional one-line
   `operator`-authored reason prompted only when the ledger is enabled and
   screened through `internal/secretscan` and control sanitization before storage,
-- `grant_changed` — created, revoked, or cleared opaque grant ID and scope
-  (never raw secret-bearing command arguments),
+- `grant_changed` — one entry per grant created, revoked, or cleared, identified
+  by opaque ID and scope. This covers project trust changes and session resets.
+  Repeating a toggle without changing a grant adds no entry.
 - `strict_fresh_approval` — fresh `[y/N]` approval under `-strict-approval`,
 - `advisory_staged` — consultant or review source plus 64-hex SHA-256 digest,
 - `undo_applied` — checkpoint ID, affected paths, and inverse receipt IDs.
 
-Any signing or storage failure surfaces visibly and never silently drops an
-entry. Run `/decisions` to list verified entries or `/decisions export` to
-produce a PR-ready Markdown table.
+Golem reports signing and storage failures. Headless denials include calls
+without an approver and calls blocked by strict approval. AgentFlow records
+submitted planning goals, rejected plan locks and denied task edits.
+For a verifier, the target is a digest of the displayed command preview.
+
+Run `/decisions` to list the active session's entries or `/decisions export`
+to produce a Markdown table for that session. Both commands verify the full
+workspace chain before displaying entries. Each invocation without a persisted
+session gets its own ledger ID.
 
 ### Offline integrity audit
 
@@ -1054,7 +1061,9 @@ consistency check, not an atomic snapshot of a running system.
 - `decisions` verifies the opt-in signed decision ledger
   (`"go-llm/decision-ledger/v1"`) offline: Ed25519 signatures, workspace
   binding, contiguous sequence numbers, and SHA-256 `prev_digest` hash-chain
-  continuity. Tampered, reordered, or dropped entries fail with `violation`.
+  continuity. Changed entries, reordering and gaps in retained history fail
+  with `violation`. A missing suffix requires an independent record of the tip
+  to detect.
   `-scope all` includes `decisions` only when a decision ledger database is
   present.
 - `proofs` covers `.agent/proof-pack.json` and its referenced evidence through

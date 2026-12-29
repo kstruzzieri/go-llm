@@ -284,9 +284,7 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if consent {
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants()
-		}
+		sess.ensureGrants(out)
 		s.approve(sess.grants, digest)
 	}
 	if cause == nil && !s.hasContent() {

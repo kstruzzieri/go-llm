@@ -20,15 +20,14 @@ import (
 // boundary for write-approval provenance and optional decision-ledger capture
 // (ADR 0005).
 type approvalEvent struct {
-	Call         provider.ToolCall
-	Approved     bool
-	ApprovalMode string
-	Fresh        bool
-	ViaGrant     bool
-	ViaMode      string
-	Reason       string
-	GrantID      string
-	GrantScope   string
+	Call           provider.ToolCall
+	Approved       bool
+	ApprovalMode   string
+	Fresh          bool
+	ViaGrant       bool
+	ViaMode        string
+	Reason         string
+	VerifierDigest string
 }
 
 func writeApprovalModeFor(toolName string, viaGrant bool, viaMode permissionMode) string {
@@ -352,6 +351,12 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		})
 		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
+	decision := approvalEvent{Call: call, Fresh: fresh}
+	if isVerify && a.onDecision != nil {
+		// verify_command has synthetic {} arguments, even for different
+		// commands. Bind the decision to exactly what the host displayed.
+		decision.VerifierDigest = agenttools.ContentHash([]byte(preview))
+	}
 	prompt := question
 	for attempt := 0; ; attempt++ {
 		line, ok, err := a.src.ReadAnswer(ctx, prompt)
@@ -369,32 +374,33 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		}
 		if !ok {
 			_, _ = fmt.Fprintln(a.out)
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, nil // EOF: deny
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
-			a.notifyDecision(ctx, approvalEvent{
-				Call:         call,
-				Approved:     true,
-				ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
-				Fresh:        fresh,
-			})
+			decision.Approved = true
+			decision.ApprovalMode = writeApprovalModeFor(call.Function.Name, false, "")
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{Approved: true}, nil
 		case "", "n", "no":
 			_, _ = fmt.Fprintln(a.out)
-			reason := ""
 			if a.promptDenialReason {
-				if rline, rok, rerr := a.src.ReadAnswer(ctx, "Denial reason (optional, Enter to skip): "); rerr == nil && rok {
-					reason = screenDecisionReason(rline)
+				line, ok, err = a.src.ReadAnswer(ctx, "Denial reason (optional, Enter to skip): ")
+				if err == nil && ok {
+					decision.Reason = screenDecisionReason(line)
+				} else if errors.Is(err, errInterrupted) {
+					err = context.Canceled
 				}
 			}
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh, Reason: reason})
-			return agent.ApprovalDecision{}, nil
+			// The denial stands even if the optional prompt failed. Propagate
+			// the error so its unread answer cannot become a later approval or goal.
+			a.notifyDecision(ctx, decision)
+			return agent.ApprovalDecision{}, err
 		case "s", "session":
 			if grantable && prefixGrantable {
-				gid := a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
-				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh, GrantID: gid, GrantScope: scope})
+				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "a", "always":
@@ -402,27 +408,25 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			// ONLY the exact session key so operator muscle memory never widens
 			// scope to a prefix (ADR 0004).
 			if grantable {
-				gid := a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
 				a.notifyDecision(ctx, approvalEvent{
 					Call:         call,
 					Approved:     true,
 					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
 					Fresh:        fresh,
-					GrantID:      gid,
-					GrantScope:   scope,
 				})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "p", "prefix":
 			if prefixGrantable {
-				gid := a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
-				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh, GrantID: gid, GrantScope: prefixScope})
+				a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		}
 		if attempt >= maxApprovalRetries {
 			_, _ = fmt.Fprintln(a.out, "too many unrecognized responses; denied")
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, nil
 		}
 		prompt = approvalRetryQuestion(grantable, prefixGrantable)
