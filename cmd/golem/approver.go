@@ -16,6 +16,39 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
+// approvalEvent describes one completed host approval decision at replApprover's
+// boundary for write-approval provenance and optional decision-ledger capture
+// (ADR 0005).
+type approvalEvent struct {
+	Call         provider.ToolCall
+	Approved     bool
+	ApprovalMode string
+	Fresh        bool
+	ViaGrant     bool
+	ViaMode      string
+}
+
+func writeApprovalModeFor(toolName string, viaGrant bool, viaMode permissionMode) string {
+	switch toolName {
+	case "promote_artifact":
+		return agenttools.ApprovalModePromoteArtifact
+	case "write_file", "edit_file":
+		if viaGrant {
+			return agenttools.ApprovalModeGrantAllEdits
+		}
+		switch viaMode {
+		case modeEdit:
+			return agenttools.ApprovalModeModeEdit
+		case modeAuto:
+			return agenttools.ApprovalModeModeAuto
+		default:
+			return agenttools.ApprovalModePrompt
+		}
+	default:
+		return ""
+	}
+}
+
 // replApprover renders a mutation's diff preview and prompts the user for a single
 // [y/N] decision over the shared lineSource. It is wired into agent.Request.Approver
 // only when a configured tool needs approval; otherwise the runtime's nil-approver
@@ -40,6 +73,15 @@ type replApprover struct {
 	// interactive TTY REPL sessions only. False on piped/non-TTY input,
 	// headless runs, and AgentFlow authoring.
 	allowPrefixGrants bool
+	// onDecision, when non-nil, receives every completed approval or denial at
+	// this host boundary (ADR 0005).
+	onDecision func(ctx context.Context, ev approvalEvent)
+}
+
+func (a *replApprover) notifyDecision(ctx context.Context, ev approvalEvent) {
+	if a != nil && a.onDecision != nil {
+		a.onDecision(ctx, ev)
+	}
 }
 
 // Compile-time assertions: replApprover must satisfy all five approver contracts.
@@ -276,14 +318,31 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	}
 	if exactCovered {
 		_, _ = fmt.Fprintln(a.out, "auto-approved (session grant)")
+		a.notifyDecision(ctx, approvalEvent{
+			Call:         call,
+			Approved:     true,
+			ApprovalMode: writeApprovalModeFor(call.Function.Name, true, ""),
+			ViaGrant:     true,
+		})
 		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
 	}
 	if prefixCovered {
 		_, _ = fmt.Fprintf(a.out, "auto-approved (session prefix grant: %s)\n", prefixLabel)
+		a.notifyDecision(ctx, approvalEvent{
+			Call:     call,
+			Approved: true,
+			ViaGrant: true,
+		})
 		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
 	}
 	if modeCovered {
 		_, _ = fmt.Fprintf(a.out, "auto-approved (mode: %s)\n", a.mode)
+		a.notifyDecision(ctx, approvalEvent{
+			Call:         call,
+			Approved:     true,
+			ApprovalMode: writeApprovalModeFor(call.Function.Name, false, a.mode),
+			ViaMode:      string(a.mode),
+		})
 		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
 	prompt := question
@@ -303,17 +362,26 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		}
 		if !ok {
 			_, _ = fmt.Fprintln(a.out)
+			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
 			return agent.ApprovalDecision{}, nil // EOF: deny
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
+			a.notifyDecision(ctx, approvalEvent{
+				Call:         call,
+				Approved:     true,
+				ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
+				Fresh:        fresh,
+			})
 			return agent.ApprovalDecision{Approved: true}, nil
 		case "", "n", "no":
 			_, _ = fmt.Fprintln(a.out)
+			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
 			return agent.ApprovalDecision{}, nil
 		case "s", "session":
 			if grantable && prefixGrantable {
 				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "a", "always":
@@ -322,16 +390,24 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			// scope to a prefix (ADR 0004).
 			if grantable {
 				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.notifyDecision(ctx, approvalEvent{
+					Call:         call,
+					Approved:     true,
+					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
+					Fresh:        fresh,
+				})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "p", "prefix":
 			if prefixGrantable {
 				a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		}
 		if attempt >= maxApprovalRetries {
 			_, _ = fmt.Fprintln(a.out, "too many unrecognized responses; denied")
+			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
 			return agent.ApprovalDecision{}, nil
 		}
 		prompt = approvalRetryQuestion(grantable, prefixGrantable)

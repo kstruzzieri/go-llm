@@ -19,7 +19,10 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const supportedCheckpointSchemaVersion = 3
+const (
+	minSupportedCheckpointSchemaVersion = 3
+	maxSupportedCheckpointSchemaVersion = 4
+)
 
 type auditStoreObservation struct {
 	files [4]os.FileInfo
@@ -217,7 +220,7 @@ func (r *Reader) scanReceiptLedger(
 		ledger.State = classifySQLiteError(err)
 		return ledger, false
 	}
-	if version != supportedCheckpointSchemaVersion {
+	if version < minSupportedCheckpointSchemaVersion || version > maxSupportedCheckpointSchemaVersion {
 		ledger.State = LedgerStateSchemaUnsupported
 		return ledger, true
 	}

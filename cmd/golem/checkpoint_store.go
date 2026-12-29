@@ -50,7 +50,9 @@ const (
 // tracked permission bits of a promoted create, NULL for every legacy and
 // write/edit row.
 // v3 (#445) adds an independent receipt ledger and nullable unique references.
-const checkpointSchemaVersion = 3
+// v4 (#850, ADR 0005) adds an additive mutation_approvals table for adjacent
+// signed write-approval provenance records, leaving mutation_receipts v1 intact.
+const checkpointSchemaVersion = 4
 
 // checkpointLeaseHeldText is the shared human sentence for a held checkpoint
 // lease: used by the sentinel, failure_view's sentinel table, and the
@@ -349,22 +351,32 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 			`ALTER TABLE checkpoint_files ADD COLUMN after_mode INTEGER`,
 		}
 	case 2:
+	case 3:
 	default:
 		return fmt.Errorf("golem: checkpoint db %s has unexpected schema v%d", s.dbPath, version)
 	}
+	if version < 3 {
+		stmts = append(stmts,
+			`CREATE TABLE mutation_receipts (
+				sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+				mutation_id TEXT NOT NULL UNIQUE,
+				intent_json TEXT NOT NULL,
+				applied_json TEXT
+			)`,
+			`ALTER TABLE checkpoint_files ADD COLUMN forward_mutation_id TEXT
+				REFERENCES mutation_receipts(mutation_id) DEFAULT NULL`,
+			`ALTER TABLE checkpoint_files ADD COLUMN inverse_mutation_id TEXT
+				REFERENCES mutation_receipts(mutation_id) DEFAULT NULL`,
+			`CREATE UNIQUE INDEX checkpoint_files_forward_mutation ON checkpoint_files(forward_mutation_id)`,
+			`CREATE UNIQUE INDEX checkpoint_files_inverse_mutation ON checkpoint_files(inverse_mutation_id)`,
+		)
+	}
 	stmts = append(stmts,
-		`CREATE TABLE mutation_receipts (
-			sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-			mutation_id TEXT NOT NULL UNIQUE,
-			intent_json TEXT NOT NULL,
-			applied_json TEXT
+		`CREATE TABLE mutation_approvals (
+			mutation_id TEXT PRIMARY KEY
+				REFERENCES mutation_receipts(mutation_id),
+			approval_json TEXT NOT NULL
 		)`,
-		`ALTER TABLE checkpoint_files ADD COLUMN forward_mutation_id TEXT
-			REFERENCES mutation_receipts(mutation_id) DEFAULT NULL`,
-		`ALTER TABLE checkpoint_files ADD COLUMN inverse_mutation_id TEXT
-			REFERENCES mutation_receipts(mutation_id) DEFAULT NULL`,
-		`CREATE UNIQUE INDEX checkpoint_files_forward_mutation ON checkpoint_files(forward_mutation_id)`,
-		`CREATE UNIQUE INDEX checkpoint_files_inverse_mutation ON checkpoint_files(inverse_mutation_id)`,
 	)
 	stmts = append(stmts, fmt.Sprintf("PRAGMA user_version = %d", checkpointSchemaVersion))
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -593,6 +605,13 @@ func deleteCheckpointTx(ctx context.Context, tx *sql.Tx, cpID int64, wantState c
 // transaction with strict size admission. Pruning commits only with accepted
 // evidence. The caller authenticates the signature; storage binds its metadata.
 func (s *checkpointStore) prepareSignedIntent(ctx context.Context, goal string, at time.Time, rec agenttools.MutationRecord, intentJSON []byte) (cpID, fileID int64, err error) {
+	return s.prepareSignedIntentWithApproval(ctx, goal, at, rec, intentJSON, nil)
+}
+
+// prepareSignedIntentWithApproval persists canonical signed mutation intent,
+// optional adjacent signed write-approval provenance (ADR 0005), and its
+// checkpoint snapshot atomically in one transaction.
+func (s *checkpointStore) prepareSignedIntentWithApproval(ctx context.Context, goal string, at time.Time, rec agenttools.MutationRecord, intentJSON, approvalJSON []byte) (cpID, fileID int64, err error) {
 	path := canonicalCheckpointPath(rec.Path)
 	priorHash := ""
 	existed := 0
@@ -608,10 +627,24 @@ func (s *checkpointStore) prepareSignedIntent(ctx context.Context, goal string, 
 	if err := s.bindForwardReceipt(f, intent); err != nil {
 		return 0, 0, err
 	}
+	if len(approvalJSON) > 0 {
+		approval, err := decodeStoredMutationApproval(approvalJSON)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := agenttools.BindMutationApproval(intent, approval); err != nil {
+			return 0, 0, err
+		}
+	}
 	mutationID := intent.Body.MutationID
 	err = s.execTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO mutation_receipts (mutation_id, intent_json) VALUES (?, ?)`, mutationID, string(intentJSON)); err != nil {
 			return fmt.Errorf("golem: insert forward intent: %w", err)
+		}
+		if len(approvalJSON) > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mutation_approvals (mutation_id, approval_json) VALUES (?, ?)`, mutationID, string(approvalJSON)); err != nil {
+				return fmt.Errorf("golem: insert forward approval: %w", err)
+			}
 		}
 		newBytes := int64(len(rec.PriorContent))
 		for {
@@ -704,6 +737,10 @@ func (s *checkpointStore) abortIntent(ctx context.Context, fileID int64) error {
 			return err
 		}
 		if mutationID.Valid {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM mutation_approvals WHERE mutation_id = ?
+			 AND NOT EXISTS (SELECT 1 FROM checkpoint_files WHERE forward_mutation_id = ? OR inverse_mutation_id = ?)`, mutationID.String, mutationID.String, mutationID.String); err != nil {
+				return fmt.Errorf("golem: abort approval: %w", err)
+			}
 			res, err := tx.ExecContext(ctx, `DELETE FROM mutation_receipts WHERE mutation_id = ? AND applied_json IS NULL
 			 AND NOT EXISTS (SELECT 1 FROM checkpoint_files WHERE forward_mutation_id = ? OR inverse_mutation_id = ?)`, mutationID.String, mutationID.String, mutationID.String)
 			if err != nil {
@@ -1156,7 +1193,7 @@ func withCheckpointSnapshotTarget(ctx context.Context, path, canonical string, b
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return checkpointSnapshotUnavailable, err
 	}
-	if version != checkpointSchemaVersion {
+	if version != 3 && version != checkpointSchemaVersion {
 		return checkpointSnapshotUnavailable, &checkpointSchemaError{path: t.Disk, version: version, newest: checkpointSchemaVersion}
 	}
 	snap := &checkpointStore{
@@ -1276,6 +1313,84 @@ func scanCheckpointReceipt(row interface{ Scan(...any) error }) (checkpointRecei
 		return checkpointReceipt{}, err
 	}
 	return entry, nil
+}
+
+// checkpointApproval holds one stored adjacent write-approval provenance
+// envelope keyed by mutation_id (ADR 0005).
+type checkpointApproval struct {
+	mutationID   string
+	approvalJSON []byte
+	approval     agenttools.MutationApproval
+}
+
+func decodeStoredMutationApproval(raw []byte) (agenttools.MutationApproval, error) {
+	approval, err := agenttools.DecodeMutationApproval(raw)
+	if err != nil {
+		return agenttools.MutationApproval{}, err
+	}
+	canonical, err := signing.MarshalCanonical(approval)
+	if err != nil {
+		return agenttools.MutationApproval{}, err
+	}
+	if !bytes.Equal(raw, canonical) {
+		return agenttools.MutationApproval{}, errors.New("golem: noncanonical stored mutation approval")
+	}
+	return approval, nil
+}
+
+func (s *checkpointStore) schemaVersion(ctx context.Context) (int, error) {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+func (s *checkpointStore) hasApprovalTable(ctx context.Context) (bool, error) {
+	version, err := s.schemaVersion(ctx)
+	if err != nil {
+		return false, err
+	}
+	return version >= 4, nil
+}
+
+// loadApprovals fetches adjacent approval provenance records for a bounded
+// page of mutation IDs. Missing IDs (legacy v1 receipts) are omitted.
+func (s *checkpointStore) loadApprovals(ctx context.Context, ids []string) (map[string]checkpointApproval, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > 1000 {
+		return nil, errors.New("golem: approval lookup requires at most 1000 IDs")
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	rows, err := s.db.QueryContext(ctx, `SELECT mutation_id, approval_json
+	 FROM mutation_approvals WHERE mutation_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]checkpointApproval, len(ids))
+	for rows.Next() {
+		var entry checkpointApproval
+		if err := rows.Scan(&entry.mutationID, &entry.approvalJSON); err != nil {
+			return nil, err
+		}
+		approval, err := decodeStoredMutationApproval(entry.approvalJSON)
+		if err != nil {
+			return nil, err
+		}
+		if approval.Body.MutationID != entry.mutationID {
+			return nil, errors.New("golem: ledger approval identity mismatch")
+		}
+		entry.approval = approval
+		out[entry.mutationID] = entry
+	}
+	return out, rows.Err()
 }
 
 func (s *checkpointStore) loadReceipt(ctx context.Context, mutationID string) (checkpointReceipt, error) {
@@ -1485,9 +1600,24 @@ func (s *checkpointStore) recoverForwardIntent(ctx context.Context, fileID int64
 // prepareInverseIntent preserves previous unresolved attempts if a retry needs
 // a new identity. Completed inverse evidence must be reconciled, never replaced.
 func (s *checkpointStore) prepareInverseIntent(ctx context.Context, fileID int64, intentJSON []byte) error {
+	return s.prepareInverseIntentWithApproval(ctx, fileID, intentJSON, nil)
+}
+
+// prepareInverseIntentWithApproval persists an inverse mutation intent and its
+// optional adjacent signed approval provenance record atomically.
+func (s *checkpointStore) prepareInverseIntentWithApproval(ctx context.Context, fileID int64, intentJSON, approvalJSON []byte) error {
 	inverse, err := decodeStoredMutationReceipt(intentJSON)
 	if err != nil {
 		return err
+	}
+	if len(approvalJSON) > 0 {
+		approval, err := decodeStoredMutationApproval(approvalJSON)
+		if err != nil {
+			return err
+		}
+		if err := agenttools.BindMutationApproval(inverse, approval); err != nil {
+			return err
+		}
 	}
 	return s.execTx(ctx, func(tx *sql.Tx) error {
 		f, forward, err := s.boundForwardTx(ctx, tx, fileID)
@@ -1512,6 +1642,11 @@ func (s *checkpointStore) prepareInverseIntent(ctx context.Context, fileID int64
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO mutation_receipts (mutation_id, intent_json) VALUES (?, ?)`, inverse.Body.MutationID, string(intentJSON)); err != nil {
 			return err
+		}
+		if len(approvalJSON) > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mutation_approvals (mutation_id, approval_json) VALUES (?, ?)`, inverse.Body.MutationID, string(approvalJSON)); err != nil {
+				return err
+			}
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE checkpoint_files SET inverse_mutation_id = ? WHERE id = ? AND applied = 1 AND restored = 0
 		 AND checkpoint_id IN (SELECT id FROM checkpoints WHERE state = ?)`, inverse.Body.MutationID, fileID, checkpointUndoing)

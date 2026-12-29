@@ -2782,6 +2782,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		session:                 sessn,
 		strictApproval:          f.strictApproval,
 		journal:                 journal,
+		changes:                 newSessionChangeTracker(),
 		bgManager:               bgManager,
 		grants:                  grants,
 		destAdmission:           adm,
@@ -2842,6 +2843,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// What /status reads beside the live state (#857).
 	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.bindJournalCallbacks(journal)
+	if verifySlot != nil {
+		verifySlot.SetOnOutcome(sess.changeTracker().recordVerify)
+	}
 	sess.retrievalOpts = retrievalOpts
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes

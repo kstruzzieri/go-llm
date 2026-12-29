@@ -36,6 +36,19 @@ const (
 // root or sandbox policy than the slot it was offered to (#576).
 var ErrVerifierBinding = errors.New("tools: verify command does not match the session root or sandbox policy")
 
+// VerifyOutcome classifies the result of one post-write verification attempt
+// for host-side change-review tracking (ADR 0005).
+type VerifyOutcome string
+
+const (
+	// VerifyOutcomePassed reports a post-write verification command that exited 0 without timing out.
+	VerifyOutcomePassed VerifyOutcome = "passed"
+	// VerifyOutcomeFailed reports a post-write verification command that exited non-zero, timed out, or failed to run.
+	VerifyOutcomeFailed VerifyOutcome = "failed"
+	// VerifyOutcomeNotRun reports a verification attempt that was skipped or denied approval.
+	VerifyOutcomeNotRun VerifyOutcome = "not_run"
+)
+
 // verifyExecutor is the bounded command the slot drives. The interface exists
 // so approval and rendering can be tested without spawning a process;
 // *VerifyCommand is the production implementation.
@@ -74,9 +87,10 @@ type VerifierSlot struct {
 	root   string        // canonical; immutable
 	policy SandboxConfig // normalized; immutable
 
-	mu       sync.Mutex
-	exec     verifyExecutor
-	disabled string
+	mu        sync.Mutex
+	exec      verifyExecutor
+	disabled  string
+	onOutcome func(VerifyOutcome)
 }
 
 var _ agent.Verifier = (*VerifierSlot)(nil)
@@ -137,6 +151,29 @@ func (s *VerifierSlot) Disable(reason string) {
 	s.exec, s.disabled = nil, reason
 }
 
+// SetOnOutcome registers an optional host-side callback invoked after every
+// armed post-write verification attempt (ADR 0005). Safe on a nil receiver.
+func (s *VerifierSlot) SetOnOutcome(fn func(VerifyOutcome)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onOutcome = fn
+}
+
+func (s *VerifierSlot) reportOutcome(outcome VerifyOutcome) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	fn := s.onOutcome
+	s.mu.Unlock()
+	if fn != nil {
+		fn(outcome)
+	}
+}
+
 // State reports "armed", "disabled" or "absent", and the canonical root every
 // verification targets. A nil slot reports ("absent", "").
 func (s *VerifierSlot) State() (state, target string) {
@@ -191,6 +228,7 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 		// the seam could still get here with auto-approved writes. Fail closed
 		// — never run an unapproved command — but say so rather than going
 		// silently missing, which would read as a clean check.
+		s.reportOutcome(VerifyOutcomeNotRun)
 		return verifyRender(e, "skipped", "reason: no approver available\n"), nil
 	}
 	call := provider.ToolCall{
@@ -208,6 +246,7 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 	if n, ok := e.(narrowingExecutor); ok {
 		selected, isNarrowed, err := n.narrowFor(ctx)
 		if err != nil {
+			s.reportOutcome(VerifyOutcomeFailed)
 			return verifyRender(e, "error", "reason: "+sanitizeVerifyLine(err.Error())+"\n"), nil
 		}
 		variant, e, narrowed = n.variant(), selected, isNarrowed
@@ -217,11 +256,13 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 		return "", err
 	}
 	if !d.Approved {
+		s.reportOutcome(VerifyOutcomeNotRun)
 		return verifyRender(e, "skipped", "reason: not approved\n"), nil
 	}
 	// The approval may have changed the run's suspension state: run nothing
 	// on a backend the approver was not shown.
 	if variant.active(ctx) != narrowed {
+		s.reportOutcome(VerifyOutcomeFailed)
 		return verifyRender(e, "error", "reason: "+approvalStateChanged+"\n"), nil
 	}
 
@@ -231,6 +272,7 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 			errors.Is(runErr, context.DeadlineExceeded) {
 			return "", runErr
 		}
+		s.reportOutcome(VerifyOutcomeFailed)
 		reason := sanitizeVerifyLine(runErr.Error())
 		if len(res.Notes) == 0 {
 			return verifyRender(e, "error", "reason: "+reason+"\n"), nil
@@ -239,6 +281,11 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 		head := verifyRender(e, "error", "reason: "+reason+"\n")
 		notes, _ := renderVerifyNotes(res.Notes, verifyObservationCap-len(head))
 		return head + notes, nil
+	}
+	if res.ExitCode == 0 && !res.TimedOut {
+		s.reportOutcome(VerifyOutcomePassed)
+	} else {
+		s.reportOutcome(VerifyOutcomeFailed)
 	}
 	return verifyRenderResult(e, res), nil
 }

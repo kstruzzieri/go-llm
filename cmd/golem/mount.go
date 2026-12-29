@@ -305,6 +305,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 	if ownedStore != nil {
 		sess.journal, sess.lateStore = journal, ownedStore
 	}
+	sess.bindJournalCallbacks(sess.journal)
 	sess.rewindOnlyJournal = false
 	sess.allowWrite = true
 	// The command lands in the slot the REPL orchestrator was built with.
@@ -539,6 +540,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 	if ownedStore != nil {
 		sess.journal, sess.lateStore = journal, ownedStore
 	}
+	sess.bindJournalCallbacks(sess.journal)
 	sess.rewindOnlyJournal = false
 	sess.allowWrite = true
 	sess.bgManager, sess.lateManager, sess.allowExec = manager, manager, true

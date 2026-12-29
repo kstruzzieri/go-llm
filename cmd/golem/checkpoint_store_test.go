@@ -837,8 +837,8 @@ func TestCheckpointStoreSchemaV2TrackedModeRoundTrip(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("fresh store version = %d, want 3", version)
+	if version != checkpointSchemaVersion {
+		t.Fatalf("fresh store version = %d, want %d", version, checkpointSchemaVersion)
 	}
 	cpID, _, err := s.testPrepareIntent(ctx, "goal", time.Now(), agenttools.MutationRecord{
 		Path: "promoted.txt", AfterHash: agenttools.ContentHash([]byte("abc")), TrackedMode: true, AfterMode: 0o640, At: time.Now(),
@@ -933,8 +933,8 @@ func TestCheckpointStoreV1MigratesTransactionally(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("migrated version = %d, want 3", version)
+	if version != checkpointSchemaVersion {
+		t.Fatalf("migrated version = %d, want %d", version, checkpointSchemaVersion)
 	}
 	files, err := s.loadFiles(ctx, 1, true)
 	if err != nil {
@@ -962,7 +962,7 @@ func TestCheckpointStoreNewerSchemaFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", checkpointSchemaVersion+1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -1016,7 +1016,7 @@ func TestCheckpointStoreV3MigrationPreservesLegacy(t *testing.T) {
 			if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&gotVersion); err != nil {
 				t.Fatal(err)
 			}
-			if oldRoot != newRoot || gotVersion != 3 {
+			if oldRoot != newRoot || gotVersion != checkpointSchemaVersion {
 				t.Fatalf("migration rebuilt table or wrong version: roots %d/%d version %d", oldRoot, newRoot, gotVersion)
 			}
 			files, err := s.loadFiles(context.Background(), 1, false)

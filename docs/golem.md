@@ -741,7 +741,7 @@ Native confinement through Golem's own startup and late-mount paths is exercised
 
 ## REPL commands
 
-Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/destinations`, `/grants`, `/auto-edits`, and `/mode` to switch the Permission Mode; `/allow-write` takes the checkpoint lease early, Trusted profile only, and Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), the Go package import-edge delta (`/structure [base]`), isolated read-only structured code review (`/review [--with <consultant>] [--no-self-review] [target]`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), single-turn tool-capable profile escalation (`/escalate [profile-id] [prompt...]`), plus `/status`, `/context`, `/think`, `/model`, `/use`, `/tools`, `/edit`, and `/exit` (`/profile` points to `/use` for Model Profiles, to `-runtime-profile` for the Runtime Profile and to `/mode` for the Permission Mode). Any other line is sent to the agent as the current goal.
+Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/changes`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/destinations`, `/grants`, `/auto-edits`, and `/mode` to switch the Permission Mode; `/allow-write` takes the checkpoint lease early, Trusted profile only, and Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), the Go package import-edge delta (`/structure [base]`), isolated read-only structured code review (`/review [--with <consultant>] [--no-self-review] [target]`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), single-turn tool-capable profile escalation (`/escalate [profile-id] [prompt...]`), plus `/status`, `/context`, `/think`, `/model`, `/use`, `/tools`, `/edit`, and `/exit` (`/profile` points to `/use` for Model Profiles, to `-runtime-profile` for the Runtime Profile and to `/mode` for the Permission Mode). Any other line is sent to the agent as the current goal.
 
 `/status` redraws the startup view from the session's current state: the golem section, the details, the model-server section and needs attention. It reads local state only: it makes no network request, opens no database and asks no question. Its needs-attention block carries the dim qualifier `at startup, the model chain at its last check, and recipe names now`: most problems were recorded at startup; the model chain, and an input ceiling that fell back for it, is the one from the last tool-capability check, whose inconclusive entries keep the reason that check recorded and show the cooldown's end only while it still holds when `/status` draws; and recipe name clashes are the current set, which a successful `/recipes reload` replaces. Things you changed since startup show as they are now: `/allow-write` and `/allow-exec` mounts, an approved or cleared project-context trust, a completed `/undo`. The project-context row also says whether the current documents are published or an earlier snapshot is still installed. `status` is a reserved recipe name: a recipe called `status` is listed under needs attention as clashing with a built-in command, with a `Fix:` to change its `name` and run `/recipes reload`.
 
@@ -978,6 +978,34 @@ or standalone public-key retention/export. An intent-only entry is not a clean
 successful audit for #447. The [approved design](plans/2026-09-05-mutation-receipts-445-spec-plan.md)
 records the full portable wire and recovery contract.
 
+### Write-approval provenance and `/changes`
+
+Every write recorded by Golem's checkpoint journal signs an adjacent Ed25519
+approval provenance record under domain `"go-llm/mutation-approval/v1"`
+([ADR 0005](adr/0005-golem-signed-approval-decision-ledger-and-write-provenance.md)),
+leaving `MutationReceiptBody` (`"go-llm/mutation-receipt/v1"`) untouched. Each
+record binds `mutation_id`, `workspace_hash`, `path`, `after_hash`, `timestamp`,
+`agent_id`, and a closed-enum `approval_mode` across all six write paths:
+
+- `prompt` — interactive per-call approval (rendered as `"approved at a prompt"`, never `"read"` or `"reviewed"`),
+- `grant_all_edits` — blanket write-class session grant (`/auto-edits`),
+- `mode_edit` / `mode_auto` — blanket Permission Mode auto-approval (`/mode edit` or `/mode auto`),
+- `headless_allow_tool` — headless `-allow-tool` writes,
+- `promote_artifact` — per-file interactive scratch promotion (`promote_artifact`),
+- `undo` — inverse mutations written by `/undo` or `/rewind`.
+
+Writes enabled mid-session through `/allow-write` use the same checkpoint
+journal and record provenance automatically. Pre-existing v3 checkpoint stores
+and migrated legacy v1 receipts without an adjacent `mutation_approvals` row
+verify unchanged in `golem audit -scope workspace` and display mode `unknown`.
+
+In the REPL, `/changes` groups session-changed files by approval mode alongside
+post-write `verify_command` status (`passed`, `failed`, or `not_run`), followed
+by a short list of blanket-approved changes (`grant_all_edits`, `mode_edit`,
+`mode_auto`, `headless_allow_tool`) that have no subsequent passing
+verification. When no blanket-approved changes exist, `/changes` says so
+explicitly and never claims that any file was read or reviewed.
+
 ### Offline integrity audit
 
 **Offline integrity audit:** close Golem, MCP, and other database writers cleanly
@@ -998,11 +1026,15 @@ WAL or rollback journal makes the scan incomplete. Audit does not checkpoint the
 Detected source changes also make that component incomplete; this is an offline
 consistency check, not an atomic snapshot of a running system.
 
-- `workspace` authenticates all retained mutation receipts, including completed
-  undo and pruned checkpoint history, validates retained before-images, and checks
-  each determinate path against its latest applied transition. Tracked permissions
-  are checked where the evidence establishes them. Unsigned or intent-only history
-  remains incomplete even when current bytes happen to match.
+- `workspace` authenticates all retained mutation receipts (and any adjacent
+  `mutation_approvals` provenance records under `"go-llm/mutation-approval/v1"`,
+  reporting `unknown` for pre-provenance v1 receipts and failing with
+  `violation` on tampered, unbound, or orphaned approval records), including
+  completed undo and pruned checkpoint history, validates retained
+  before-images, and checks each determinate path against its latest applied
+  transition. Tracked permissions are checked where the evidence establishes
+  them. Unsigned or intent-only history remains incomplete even when current
+  bytes happen to match.
 - `memory` verifies every extant agent-memory record in Golem's shared memory
   database: all workspaces and sessions, expired rows, and tombstones. `-root`
   does not restrict this scan to one workspace. The report preserves partial
