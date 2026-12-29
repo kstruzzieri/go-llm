@@ -560,6 +560,40 @@ func TestConsultConfigErrorSites(t *testing.T) {
 			t.Errorf("err = %v, want an unreadable file with no rule", err)
 		}
 	})
+	t.Run("command symlink leaf", func(t *testing.T) {
+		dir := realTempDir(t)
+		target := filepath.Join(dir, "real-claude")
+		if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link-claude")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		path, _ := writeConfig(t, strings.Replace(goodConfig, "@CMD@", link, 1))
+		_, err := Load(path)
+		assertConfigError(t, err, 0, "command must not be a symlink", "consult: consultant 0: command must not be a symlink")
+		assertConfigShape(t, err, false)
+	})
+	t.Run("command EvalSymlinks failure", func(t *testing.T) {
+		path, cmd := writeConfig(t, goodConfig)
+		restore := afterCommandLstat
+		t.Cleanup(func() { afterCommandLstat = restore })
+		afterCommandLstat = func(p string) {
+			afterCommandLstat = nil
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := Load(path)
+		ce := (*ConfigError)(nil)
+		pe := (*fs.PathError)(nil)
+		if !errors.As(err, &ce) || ce.Consultant != 0 || ce.Rule != "command could not be checked" ||
+			!errors.Is(err, os.ErrNotExist) || !errors.As(err, &pe) || !strings.Contains(err.Error(), cmd) {
+			t.Errorf("err = %v, rule = %+v, want command could not be checked wrapping *fs.PathError", err, ce)
+		}
+		assertConfigShape(t, err, true)
+	})
 }
 
 // configNode is the node in err's chain where errors.As(*ConfigError) stops.

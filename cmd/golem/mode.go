@@ -289,7 +289,7 @@ func handleMode(ctx context.Context, out io.Writer, sess *replSession, fields []
 			if !sess.journal.acquired() {
 				receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
 				if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
-					_, _ = fmt.Fprintln(out, "mode not changed: checkpoint store: "+describeFailure(err).line("it could not be opened"))
+					_, _ = fmt.Fprintln(out, "mode not changed: "+describeFailure(err).line("the checkpoint store could not be opened"))
 					return
 				}
 				sess.refreshCheckpoints(ctx)

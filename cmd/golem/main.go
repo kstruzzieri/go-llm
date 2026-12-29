@@ -468,9 +468,14 @@ func validateFlags(f flags) error {
 			return err
 		}
 	}
-	// #352: same ordering discipline as -output-format — the mode check first
-	// (plain error, exit 1), then the headless-only exact-name check (usage
-	// error, exit 2).
+	// Reject AgentFlow mode conflicts before newAllowToolSet can return
+	// a one-shot usage error (exit 2) for an invalid tool name.
+	if f.planPath != "" && f.promptSet {
+		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
+	}
+	if f.goalSet && f.promptSet {
+		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
+	}
 	if len(f.allowTools) > 0 && !f.promptSet {
 		return golemText("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
 	}
@@ -528,9 +533,6 @@ func validateFlags(f flags) error {
 	if f.workflowHandoffPath != "" && (profileSet || reasonSet) {
 		return golemText("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
 	}
-	if f.planPath != "" && f.promptSet {
-		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
-	}
 	if f.planPath != "" && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
 	}
@@ -554,9 +556,6 @@ func validateFlags(f flags) error {
 	}
 	if f.goalSet && f.planPath != "" {
 		return golemText("golem: -goal (planning mode) is incompatible with -plan (task execution)")
-	}
-	if f.goalSet && f.promptSet {
-		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
 	}
 	if f.goalSet && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
@@ -1388,13 +1387,15 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// cleared first, before this probe or any spawn; host sessions keep them.
 	if nativeSandbox(sandbox) {
 		clearInheritedDescriptors()
-		// #722: once per run and after the descriptors are cleared, since
-		// the developer directory comes from a spawned xcode-select.
+		// #722, #934: once per run and after the descriptors are cleared, since
+		// the developer directory comes from a spawned xcode-select. Sandbox
+		// flag/setup refusals classify as caller usage errors (exit 2) under -p
+		// like every other pre-run flag check.
 		if sandbox, err = declareToolchain(context.Background(), sandbox, f); err != nil {
-			return err
+			return maybeUsageError(err, headlessExitApplies(f))
 		}
 		if err := validateSandbox(sandbox, root); err != nil {
-			return sandboxRefusal(sandbox, false, err)
+			return maybeUsageError(sandboxRefusal(sandbox, false, err), headlessExitApplies(f))
 		}
 		// #584: -strict-approval runs an exposed conversation's commands on
 		// the network-denied copy; a copy this host cannot run refuses here.
@@ -1402,7 +1403,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			denied := sandbox
 			denied.AllowNetwork = false
 			if err := validateSandbox(denied, root); err != nil {
-				return sandboxRefusal(denied, true, err)
+				return maybeUsageError(sandboxRefusal(denied, true, err), headlessExitApplies(f))
 			}
 		}
 	}
@@ -1482,6 +1483,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// mode routes as "planning", everything else as "agent". One value feeds
 	// admission, discovery targeting, preflight, the input ceiling, and the
 	// caller, so no seam can quietly disagree about which route is live.
+	// Defensive guard (I2 §C): validated models.json already guarantees route
+	// planning succeeds; kept checked rather than discarded (#934).
 	activeRoute, err := planActiveRoute(cfg, f.goalSet)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1494,6 +1497,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	routes := []providerbootstrap.PlannedRoute{activeRoute}
 	var summarizeRoute providerbootstrap.PlannedRoute
 	if shouldPlanSummarize(f, autoErr, embChainErr) {
+		// Defensive guard (I2 §C): validated config already checks defaults.summarize.
 		summarizeRoute, err = providerbootstrap.PlanOptionalUseCaseRoute(cfg, config.UseCaseSummarize)
 		if err != nil {
 			return maybeUsageError(err, headlessExitApplies(f))
@@ -1553,7 +1557,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	warnCredentialLookupErrors(stderr, spacer, eff, eff.ResolveCredentials(origin.Source, hooks.credentialStore))
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
-	// about which metadata edges exist.
+	// about which metadata edges exist. Defensive guard (I2 §C): Materialize
+	// and route planning already validated inputs; kept checked rather than discarded.
 	planOpts := providerbootstrap.PlanOptions{CapabilityProbes: !f.noCapProbe}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, planOpts)
 	if err != nil {
@@ -1676,13 +1681,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	mcpBlocked := mcpBlockedAliases(mcpWarns)
 	if mcpErr != nil || (f.promptSet && len(mcpBlocked) > 0) {
 		err := golemText("golem: MCP catalog admission failed")
-		// An AdmissionError is worded from its approved fields; any other
-		// fatal error may carry paths, so it stays generic.
+		// An AdmissionError returned directly by connectMCP has no warning
+		// line above, so print its approved facts once before main's fatal
+		// line. Per-server warnings under -p were already printed above, and
+		// main's fatal line names catalog admission failure once (#934).
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
 			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFacts(refusal, "startup"), "; "))
-		} else {
-			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
 		}
 		reportPreRunFailure(stdout, outFormat, "mcp_untrusted", err)
 		return err
@@ -2116,6 +2121,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
+	// Defensive guard (I2 §C): root was EvalSymlinks-verified above; only a
+	// TOCTOU disappearance can fail here, and the error is checked rather than discarded.
 	workspace, tools, err := buildWorkspaceTools(root)
 	if err != nil {
 		return err
@@ -2148,6 +2155,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// interactive branch rebinds it to replControl.notice before any turn can
 	// invoke dispatch, mirroring feedbackSvc.warn.
 	var dispatchNotice *feedbackNotifier
+	// Defensive guards (I2 §C): canary entropy and configured-secret matcher
+	// construction are kept checked rather than discarded; #917 bounds any failure.
 	canary, err := newCanaryBinding(f.interceptors, hooks.canaryEntropy)
 	if err != nil {
 		return err
@@ -2216,6 +2225,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
 		caller := newRouterChainCallerWithObserver(bundle.Router, dchain, dispatchUseCase, startupObs)
+		// Defensive guard (I2 §C): caller and limits are built validly above.
 		dpt, derr := newDispatchTool(caller, f, agent.Budget{InputCeiling: childCeiling, OutputReserve: f.outputReserve}, fan, dispatchNotice.notify, tools, canary)
 		if derr != nil {
 			return derr
@@ -2470,6 +2480,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	delegateLine := ""
 	if f.delegate {
+		// Defensive guard (I2 §C): resolveDelegateChain already rejected empty chains.
 		dt, dchain, derr := buildDelegateToolWithObserver(bundle.Router, f.delegateRole, delegateChain, nil, usage, startupObs)
 		if derr != nil {
 			return derr
@@ -2650,6 +2661,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var orchVerifier agent.Verifier
 	var verifySlot *agenttools.VerifierSlot
 	if isREPLMode(f) || effectiveAllowWrite {
+		// Defensive guards (I2 §C): root, sandbox, and verifyCmd were validated above.
 		slot, serr := agenttools.NewVerifierSlot(root, sandbox)
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
@@ -2665,9 +2677,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	newOrchestrator := newOrchestratorFactory(prep.caller, f, orchVerifier, canary)
 	orch := newOrchestrator()
 
-	obsv, err := newObserv(os.Getenv, root, f.trace, f.telemetry, time.Now)
+	obsv, failedPath, err := newObservChecked(os.Getenv, root, f.trace, f.telemetry, time.Now)
 	if err != nil {
-		return observSetupError(err, os.Getenv, root, f.trace)
+		return observSetupError(err, failedPath)
 	}
 
 	budget := prep.budget

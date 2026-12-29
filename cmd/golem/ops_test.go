@@ -351,8 +351,9 @@ func TestOpsConfigErrorIsBounded(t *testing.T) {
 	if strings.Contains(stdout+stderr, opsfixture.SentinelPath) {
 		t.Fatalf("process output leaked the base URL: %q %q", stdout, stderr)
 	}
-	if exit != 1 || stdout != "" || stderr != "golem: "+err.Error()+"\n" {
-		t.Fatalf("exit/stdout/stderr = %d / %q / %q, want 1 / \"\" / the bounded error", exit, stdout, stderr)
+	wantStderr := "golem: golem ops: models.json not loaded: provider llamacpp has an invalid base_url\n"
+	if exit != 1 || stdout != "" || stderr != wantStderr {
+		t.Fatalf("exit/stdout/stderr = %d / %q / %q, want 1 / \"\" / %q", exit, stdout, stderr, wantStderr)
 	}
 }
 
@@ -402,9 +403,10 @@ func TestOpsLoadErrorRefusalRemedy(t *testing.T) {
 	if strings.Contains(got, "CANARY") {
 		t.Errorf("leaks variable name or secret: %q", got)
 	}
-	// #917 I4-O7: main's line keeps the diagnostic and the repair as golem's words.
-	if line := lineC2(t, opsLoadError("golem ops", workingDirRefusal)); line != "golem: "+want+"\n" {
-		t.Errorf("main's line = %q, want %q", line, "golem: "+want+"\n")
+	// #917 I4-O7, #934: main's line renders the diagnostic in human words plus the repair.
+	wantLine := "golem: golem ops: models.json not loaded: API key reference refused for provider openai; " + keyRefusalRemedy + "\n"
+	if line := lineC2(t, opsLoadError("golem ops", workingDirRefusal)); line != wantLine {
+		t.Errorf("main's line = %q, want %q", line, wantLine)
 	}
 	if !describeFailure(opsLoadError("golem ops", workingDirRefusal)).recognized() {
 		t.Error("main's line is not golem's words")
