@@ -3125,10 +3125,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// while a source exists.
 		if sess.control != nil {
 			sess.control.setIdleDisplay(src.IdleDisplay)
-			// Unbound after the notice producer is joined and before the
-			// source closes, so the Ctrl-C window between runREPL returning
-			// and signal.Stop cannot render through a closed source.
-			defer sess.control.setIdleDisplay(nil)
+			// Leave prompt mode and unbind after the notice producer is joined
+			// and before the source closes, so shutdown notices and late Ctrl-C
+			// events never render through a closed source or print a trailing
+			// prompt after exit.
+			defer func() {
+				sess.control.leavePrompt()
+				sess.control.setIdleDisplay(nil)
+			}()
 		}
 		// After the recipe, editor and source setup, so their output lands
 		// above the view. stop cancels and joins the auto-index writer before

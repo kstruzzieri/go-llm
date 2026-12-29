@@ -226,6 +226,12 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			}
 			t.Setenv("OUT", outside)
 			runIn(t, root, c.setup)
+			// A held name can contain the outside directory's basename (e.g.
+			// 001) by chance. Include one on every walk to exercise that case.
+			held := ".git.golem-held-a2f" + filepath.Base(outside) + "1c"
+			if err := os.Mkdir(filepath.Join(root, "g", held), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if c.env {
 				t.Setenv("GIT_OBJECT_DIRECTORY", outside)
 			}
@@ -241,7 +247,8 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 				t.Errorf("no warning for the uncertain layout: %q", notes)
 			}
 			for _, o := range append(r.ops, r.blocked...) {
-				if strings.HasPrefix(o.at, outside) || o.at == filepath.Dir(outside) || strings.Contains(o.name, filepath.Base(outside)) {
+				if pathCovers(outside, o.at) || o.at == filepath.Dir(outside) ||
+					slices.Contains(strings.Split(o.name, "/"), filepath.Base(outside)) {
 					t.Errorf("%s %q at %q reaches the outside directory", o.op, o.name, o.at)
 				}
 			}

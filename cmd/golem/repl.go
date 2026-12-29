@@ -367,6 +367,9 @@ func replReadFailure(err error) error {
 func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-chan struct{}, sess *replSession) error {
 	sess.interrupts = interrupts
 	sess.input = src
+	if sess.control != nil {
+		defer sess.control.leavePrompt()
+	}
 	for {
 		if sess.control != nil {
 			sess.control.enterPrompt()
@@ -2078,25 +2081,42 @@ func renderJobStopResult(out io.Writer, handle string, st tools.JobStatus, err e
 	default:
 		_, _ = fmt.Fprintf(out, "already finished: %s (%s)\n", st.Handle, st.State)
 	}
-	for _, n := range st.Notes {
-		_, _ = fmt.Fprintf(out, "  note: %s\n", n)
+	for _, line := range jobNoteLines(st.Notes) {
+		_, _ = fmt.Fprintf(out, "  %s\n", line)
 	}
 }
 
 // renderJobLine renders one /jobs listing entry: a line with the handle, state
 // (with exit code when known), pid, then argv through the dedicated
-// control-safe renderer, followed by one indented line per backend note
-// (#576). Notes arrive one-line and control-safe from agent/tools.
+// control-safe renderer, followed by one indented, labeled, and screened line
+// per backend note line (#576, #871).
 func renderJobLine(st tools.JobStatus) string {
 	state := st.State
 	if st.ExitKnown {
 		state = fmt.Sprintf("%s exit=%d", st.State, st.ExitCode)
 	}
 	line := fmt.Sprintf("%s  %s  pid=%d  %s", st.Handle, state, st.PID, renderJobArgv(st.Argv))
-	for _, n := range st.Notes {
-		line += "\n  note: " + n
+	for _, n := range jobNoteLines(st.Notes) {
+		line += "\n  " + n
 	}
 	return line
+}
+
+// jobNoteLines splits multi-line backend cleanup notes (such as heldGitProcess
+// and seatbeltProcess post-run git-check notes joined with "\n") and formats
+// each non-empty line through sandboxNoticeLine so every line carries its own
+// "note: " prefix, control-character escaping, and credential screening.
+func jobNoteLines(notes []string) []string {
+	var out []string
+	for _, entry := range notes {
+		for _, line := range strings.Split(entry, "\n") {
+			if line == "" {
+				continue
+			}
+			out = append(out, sandboxNoticeLine(line))
+		}
+	}
+	return out
 }
 
 // jobArgvDisplayCap bounds the rendered argv to one terminal-friendly line.

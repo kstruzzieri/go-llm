@@ -990,3 +990,31 @@ func (p *noticeTestProcess) Wait() (int, bool, error) {
 	p.notify("held fixture metadata")
 	return code, killed, err
 }
+
+// Shutdown must wait until post-run sandbox notices emitted during Wait have
+// finished delivering, so process teardown never drops a recovery notice.
+func TestBackgroundManagerShutdownWaitsForSandboxNotice(t *testing.T) {
+	proc := newFakeProc(43)
+	delivered := make(chan string, 1)
+	spec := bgSpec("example")
+	spec.sandboxNotice = func(note string) {
+		time.Sleep(50 * time.Millisecond)
+		delivered <- note
+	}
+	starter := &fakeStarter{fn: func(spec execSpec, _, _ io.Writer) (backgroundProcess, error) {
+		return &noticeTestProcess{backgroundProcess: proc, notify: spec.sandboxNotice}, nil
+	}}
+	manager := newBackgroundManager(starter, &countingRandom{})
+	if _, err := manager.start(context.Background(), spec, "."); err != nil {
+		t.Fatal(err)
+	}
+	manager.Shutdown()
+	select {
+	case got := <-delivered:
+		if got != "held fixture metadata" {
+			t.Fatalf("delivered = %q, want %q", got, "held fixture metadata")
+		}
+	default:
+		t.Fatal("Shutdown returned before sandboxNotice finished delivering")
+	}
+}
