@@ -167,7 +167,7 @@ func (p *Provider) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	}
 	var entries []modelEntry
 	if err := json.Unmarshal(resp.Data, &entries); err != nil {
-		return nil, fmt.Errorf("provider: openaicompat: list models: %w", wrapProtocolCause(ErrDecodeResponse, "decode response", err))
+		return nil, wrapProtocolCause(ErrDecodeResponse, "provider: openaicompat: list models: decode response", err)
 	}
 	out := make([]provider.ModelInfo, len(entries))
 	for i, m := range entries {

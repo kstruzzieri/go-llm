@@ -19,7 +19,7 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	}
 	var entries []listModelEntry
 	if err := json.Unmarshal(resp.Models, &entries); err != nil {
-		return nil, fmt.Errorf("ollama: list models: %w", wrapProtocolCause(ErrDecodeResponse, "decode response", err))
+		return nil, wrapProtocolCause(ErrDecodeResponse, "ollama: list models: decode response", err)
 	}
 
 	models := make([]ModelInfo, len(entries))
@@ -87,7 +87,7 @@ func (c *Client) PullModel(ctx context.Context, name string, fn func(status stri
 	return c.doStream(ctx, "/api/pull", req, func(raw json.RawMessage) error {
 		var resp pullModelResponse
 		if err := json.Unmarshal(raw, &resp); err != nil {
-			return fmt.Errorf("ollama: %w", wrapProtocolCause(ErrStreamChunkDecode, "decode pull progress", err))
+			return wrapProtocolCause(ErrStreamChunkDecode, "ollama: decode pull progress", err)
 		}
 		fn(resp.Status, resp.Completed, resp.Total)
 		return nil

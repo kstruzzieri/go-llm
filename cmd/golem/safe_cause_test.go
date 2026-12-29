@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -89,7 +90,7 @@ func TestSafeCauseAndDataPathCauseScreenCredentials(t *testing.T) {
 			name:         "long credential folder",
 			path:         "/" + secret + longDir + "/metadata.json",
 			wantSafe:     "open /[REDACTED_SECRET]" + longDir + "/metadata.json: permission denied",
-			wantDataPath: "open …/metadata.json: permission denied",
+			wantDataPath: "open " + filepath.FromSlash("…/metadata.json") + ": permission denied",
 		},
 	}
 	for _, tc := range tests {

@@ -37,6 +37,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 		call           func(context.Context, *Provider) error
 		wantSentinel   error
 		wantExact      string
+		unwrapDepth    int // steps from the public error to the original decoder error before #925
 		wantSyntaxErr  bool
 		wantUnmarshalE bool
 		wantEOF        bool
@@ -164,6 +165,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrDecodeResponse,
 			wantExact:     "provider: openaicompat: chat: openaicompat: decode response: " + badJSONErr.Error(),
+			unwrapDepth:   2,
 			wantSyntaxErr: true,
 		},
 		{
@@ -176,6 +178,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel: ErrDecodeResponse,
 			wantExact:    "provider: openaicompat: health: openaicompat: decode response: EOF",
+			unwrapDepth:  2,
 			wantEOF:      true,
 		},
 		{
@@ -189,6 +192,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:   ErrDecodeResponse,
 			wantExact:      "provider: openaicompat: list models: decode response: " + badModelsDataErr.Error(),
+			unwrapDepth:    1,
 			wantUnmarshalE: true,
 		},
 	}
@@ -212,20 +216,31 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 					t.Errorf("errors.Is(%v, %v) = %v, want %v", err, s, got, want)
 				}
 			}
+			cause := err
+			for range tc.unwrapDepth {
+				cause = errors.Unwrap(cause)
+			}
 			if tc.wantSyntaxErr {
 				var se *json.SyntaxError
 				if !errors.As(err, &se) {
 					t.Errorf("errors.As(*json.SyntaxError) = false for %v", err)
+				} else if cause != se {
+					t.Errorf("after %d unwraps got %T, want the original *json.SyntaxError", tc.unwrapDepth, cause)
 				}
 			}
 			if tc.wantUnmarshalE {
 				var ue *json.UnmarshalTypeError
 				if !errors.As(err, &ue) {
 					t.Errorf("errors.As(*json.UnmarshalTypeError) = false for %v", err)
+				} else if cause != ue {
+					t.Errorf("after %d unwraps got %T, want the original *json.UnmarshalTypeError", tc.unwrapDepth, cause)
 				}
 			}
 			if tc.wantEOF && !errors.Is(err, io.EOF) {
 				t.Errorf("errors.Is(io.EOF) = false for %v", err)
+			}
+			if tc.wantEOF && cause != io.EOF {
+				t.Errorf("after %d unwraps got %v, want io.EOF", tc.unwrapDepth, cause)
 			}
 			if provider.IsInfrastructureError(err) {
 				t.Errorf("IsInfrastructureError(%v) = true, want false", err)

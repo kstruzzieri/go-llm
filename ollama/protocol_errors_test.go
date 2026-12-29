@@ -30,6 +30,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 		call           func(context.Context, *Client) error
 		wantSentinel   error
 		wantExact      string
+		unwrapDepth    int // steps from the public error to the original decoder error before #925
 		wantSyntaxErr  bool
 		wantUnmarshalE bool
 		wantEOF        bool
@@ -45,6 +46,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrDecodeResponse,
 			wantExact:     "ollama: chat: ollama: decode response: " + badDecodeErr.Error(),
+			unwrapDepth:   2,
 			wantSyntaxErr: true,
 		},
 		{
@@ -58,6 +60,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel: ErrDecodeResponse,
 			wantExact:    "ollama: generate: ollama: decode response: EOF",
+			unwrapDepth:  2,
 			wantEOF:      true,
 		},
 		{
@@ -71,6 +74,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrDecodeResponse,
 			wantExact:     `ollama: show model "m": ollama: decode response: ` + badDecodeErr.Error(),
+			unwrapDepth:   2,
 			wantSyntaxErr: true,
 		},
 		{
@@ -84,6 +88,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:   ErrDecodeResponse,
 			wantExact:      "ollama: list models: decode response: " + badModelsErr.Error(),
+			unwrapDepth:    1,
 			wantUnmarshalE: true,
 		},
 		{
@@ -96,6 +101,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrStreamChunkDecode,
 			wantExact:     "ollama: decode chat chunk: " + badChunkErr.Error(),
+			unwrapDepth:   1,
 			wantSyntaxErr: true,
 		},
 		{
@@ -108,6 +114,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrStreamChunkDecode,
 			wantExact:     "ollama: decode generate chunk: " + badChunkErr.Error(),
+			unwrapDepth:   1,
 			wantSyntaxErr: true,
 		},
 		{
@@ -120,6 +127,7 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 			},
 			wantSentinel:  ErrStreamChunkDecode,
 			wantExact:     "ollama: decode pull progress: " + badChunkErr.Error(),
+			unwrapDepth:   1,
 			wantSyntaxErr: true,
 		},
 		{
@@ -167,20 +175,31 @@ func TestProtocolErrors_SentinelsAndByteIdenticalStrings(t *testing.T) {
 					t.Errorf("errors.Is(%v, %v) = %v, want %v", err, s, got, want)
 				}
 			}
+			cause := err
+			for range tc.unwrapDepth {
+				cause = errors.Unwrap(cause)
+			}
 			if tc.wantSyntaxErr {
 				var se *json.SyntaxError
 				if !errors.As(err, &se) {
 					t.Errorf("errors.As(*json.SyntaxError) = false for %v", err)
+				} else if cause != se {
+					t.Errorf("after %d unwraps got %T, want the original *json.SyntaxError", tc.unwrapDepth, cause)
 				}
 			}
 			if tc.wantUnmarshalE {
 				var ue *json.UnmarshalTypeError
 				if !errors.As(err, &ue) {
 					t.Errorf("errors.As(*json.UnmarshalTypeError) = false for %v", err)
+				} else if cause != ue {
+					t.Errorf("after %d unwraps got %T, want the original *json.UnmarshalTypeError", tc.unwrapDepth, cause)
 				}
 			}
 			if tc.wantEOF && !errors.Is(err, io.EOF) {
 				t.Errorf("errors.Is(io.EOF) = false for %v", err)
+			}
+			if tc.wantEOF && cause != io.EOF {
+				t.Errorf("after %d unwraps got %v, want io.EOF", tc.unwrapDepth, cause)
 			}
 		})
 	}
