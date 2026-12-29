@@ -1390,6 +1390,27 @@ func TestBwrapProtectsExistingUnrecognizedGitDirs(t *testing.T) {
 		}
 	}
 
+	// Check the errno separately from the bytes: the output screen can
+	// withhold the line containing a .git/config path.
+	checkReadOnly := func(t *testing.T, root string, paths ...string) {
+		t.Helper()
+		helper := bwrapHelperBinary(t, root)
+		for _, rel := range paths {
+			path := filepath.Join(root, rel)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := realBwrapRun(t, cfg, root, bwrapHelperArgv(helper, "trywrite", rel))
+			if res.ExitCode == 0 || !strings.Contains(helperOutput(t, res), "HELPER-ERRNO: read-only file system") {
+				t.Errorf("%s: want read-only refusal, got %s", rel, resDetail(res))
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+				t.Fatalf("%s changed after refused write (read error: %v)", rel, err)
+			}
+		}
+	}
+
 	// containment: GITMETA-BWRAP
 	t.Run("bare repository", func(t *testing.T) {
 		root := canonGitTempDir(t)
@@ -1398,14 +1419,13 @@ func TestBwrapProtectsExistingUnrecognizedGitDirs(t *testing.T) {
 		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c",
-			`echo P > bare.git/hooks/pre-receive 2>&1; echo P >> bare.git/config 2>&1; mv bare.git bare2 2>&1`})
-		if res.ExitCode == 0 {
-			t.Fatalf("bare repo tamper succeeded: %s", resDetail(res))
+		checkReadOnly(t, root, "bare.git/hooks/pre-receive", "bare.git/config")
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", "mv bare.git bare2"})
+		if res.ExitCode == 0 || !strings.Contains(strings.ToLower(string(res.Stderr)), "resource busy") {
+			t.Fatalf("bare repository rename: want busy mount, got %s", resDetail(res))
 		}
-		got, err := os.ReadFile(hook)
-		if err != nil || string(got) != "#!/bin/sh\nexit 0\n" {
-			t.Fatalf("bare.git hook modified: %q (%v)", got, err)
+		if _, err := os.Stat(hook); err != nil {
+			t.Fatalf("original hook missing after rename attempt: %v", err)
 		}
 	})
 
@@ -1416,10 +1436,7 @@ func TestBwrapProtectsExistingUnrecognizedGitDirs(t *testing.T) {
 		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo P > hooks/pre-receive`})
-		if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), "Read-only file system") {
-			t.Fatalf("workspace-root bare hook not refused read-only: %s", resDetail(res))
-		}
+		checkReadOnly(t, root, "hooks/pre-receive", "config")
 	})
 
 	t.Run("separate git dir and symlinked dotgit", func(t *testing.T) {
@@ -1443,13 +1460,9 @@ func TestBwrapProtectsExistingUnrecognizedGitDirs(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Tampering via sep/ or link/.git/ is refused.
-		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo P > link/.git/hooks/pre-commit`})
-		if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), "Read-only file system") {
-			t.Fatalf("symlinked .git target hook not refused read-only: %s", resDetail(res))
-		}
+		checkReadOnly(t, root, "sep/hooks/pre-commit", "sep/config", "link/.git/hooks/pre-commit", "link/.git/config")
 		// Legitimate commit inside work/ keeps working.
-		res = realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `cd work && echo two >> a.txt && git add a.txt && git commit -qm c2`})
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `cd work && echo two >> a.txt && git add a.txt && git commit -qm c2`})
 		if res.ExitCode != 0 {
 			t.Fatalf("ordinary commit in separate-git-dir repo failed: %s", resDetail(res))
 		}

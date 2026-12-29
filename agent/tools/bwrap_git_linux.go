@@ -89,6 +89,9 @@ type bwrapGitCollector struct {
 }
 
 func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string, layout *sandboxGitLayout) (gitWritable, gitReadOnly, metadataPaths []string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
 	c := &bwrapGitCollector{
 		ctx:                ctx,
 		pinnedRoot:         pinnedRoot,
@@ -149,7 +152,11 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 		if rel, ok, rerr := c.onDiskPath(p); rerr != nil {
 			return nil, nil, nil, rerr
 		} else if ok && rel != "." {
-			c.noteMetadata(rel)
+			fi, err := os.Lstat(c.diskPath(rel))
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("tools: bwrap inspect git metadata %q: %w", rel, err)
+			}
+			c.noteMetadata(rel, fi)
 		}
 	}
 
@@ -217,6 +224,9 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 		// commondir pointing outside the workspace).
 		headPaths := make([]string, 0, len(base.headIDs))
 		for headPath := range base.headIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			headPaths = append(headPaths, headPath)
 		}
 		slices.Sort(headPaths)
@@ -240,6 +250,9 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 	for {
 		var pending []string
 		for gf := range c.gitFiles {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			if !followedGitFiles[gf] {
 				pending = append(pending, gf)
 			}
@@ -278,10 +291,9 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 	// nothing strictly beneath them needs a child mount or may become writable.
 	// Any read-only path (containers, intermediates, metadata, moduleReadOnly,
 	// gitFiles) always takes precedence over gitWritable.
-	wholeRO := sortedKeys(c.wholeRODirs)
 	underWholeRO := func(rel string) bool {
-		for _, ro := range wholeRO {
-			if strings.HasPrefix(rel, ro+"/") {
+		for parent := relParent(rel); parent != "."; parent = relParent(parent) {
+			if c.wholeRODirs[parent] {
 				return true
 			}
 		}
@@ -289,30 +301,32 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 	}
 
 	roSet := make(map[string]bool)
-	addRO := func(set map[string]bool) {
+	for _, set := range []map[string]bool{c.containers, c.intermediates, c.metadata, c.moduleReadOnly, c.gitFiles} {
 		for rel := range set {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			if rel == "." || underWholeRO(rel) {
 				continue
 			}
 			roSet[rel] = true
 		}
 	}
-	addRO(c.containers)
-	addRO(c.intermediates)
-	addRO(c.metadata)
-	addRO(c.moduleReadOnly)
-	addRO(c.gitFiles)
-
 	for rel := range c.metadata {
-		if rel == "." || underWholeRO(rel) {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
 		}
-		metadataPaths = append(metadataPaths, c.diskPath(rel))
+		if roSet[rel] {
+			metadataPaths = append(metadataPaths, c.diskPath(rel))
+		}
 	}
 	slices.Sort(metadataPaths)
 
 	rwSet := make(map[string]bool)
 	for rel := range c.gitDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		if rel == "." || roSet[rel] || underWholeRO(rel) {
 			continue
 		}
@@ -330,24 +344,40 @@ func collectBwrapGitMounts(ctx context.Context, pinnedRoot, workspaceRoot string
 			return (roSet[rel] && (c.metadata[rel] || c.containers[rel])) || rwSet[rel]
 		}
 		for rel := range roSet {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			if c.metadata[rel] || c.containers[rel] {
 				base.mounted[c.diskPath(rel)] = true
 			}
 		}
 		for rel := range rwSet {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			base.mounted[c.diskPath(rel)] = true
 		}
 		for p := range base.ids {
-			if rel, ok, rerr := c.onDiskPath(p); rerr == nil && ok && mountedRel(rel) {
+			rel, ok, rerr := c.onDiskPath(p)
+			if rerr != nil {
+				return nil, nil, nil, rerr
+			}
+			if ok && mountedRel(rel) {
 				base.mounted[p] = true
 			}
 		}
 	}
 
 	for _, rel := range sortedKeys(rwSet) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		gitWritable = append(gitWritable, filepath.Join(c.workspaceRoot, rel))
 	}
 	for _, rel := range sortedKeys(roSet) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		gitReadOnly = append(gitReadOnly, filepath.Join(c.workspaceRoot, rel))
 	}
 	return gitWritable, gitReadOnly, metadataPaths, nil
@@ -375,6 +405,9 @@ func (c *bwrapGitCollector) usesLookup(dirRel string) bool {
 }
 
 func (c *bwrapGitCollector) readDir(dirRel string) ([]fs.DirEntry, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if entries, ok := c.dirCache[dirRel]; ok {
 		return entries, nil
 	}
@@ -393,20 +426,16 @@ func (c *bwrapGitCollector) enqueueGitDir(rel string) {
 	if c.gitDirs[rel] {
 		return
 	}
-	fi, err := os.Lstat(c.diskPath(rel))
-	if err != nil || !fi.IsDir() {
-		return
-	}
 	c.gitDirs[rel] = true
 	c.queue = append(c.queue, rel)
 }
 
-func (c *bwrapGitCollector) noteMetadata(rel string) {
+func (c *bwrapGitCollector) noteMetadata(rel string, fi fs.FileInfo) {
 	if rel == "." || rel == "" {
 		return
 	}
 	c.metadata[rel] = true
-	if fi, err := os.Lstat(c.diskPath(rel)); err == nil && fi.IsDir() {
+	if fi.IsDir() {
 		c.wholeRODirs[rel] = true
 	}
 }
@@ -415,20 +444,17 @@ func (c *bwrapGitCollector) noteMetadata(rel string) {
 // fold names, and normalizes the result to the exact on-disk directory entry
 // spelling matching (st_dev, st_ino).
 func (c *bwrapGitCollector) lookupEntry(dirRel, name string) (entryRel string, fi fs.FileInfo, ok bool, err error) {
-	if !c.usesLookup(dirRel) {
-		rel := joinRel(dirRel, name)
-		fi, err := os.Lstat(c.diskPath(rel))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			return "", nil, false, nil
-		}
-		if err != nil {
-			return "", nil, false, err
-		}
-		return rel, fi, true, nil
+	if err := c.ctx.Err(); err != nil {
+		return "", nil, false, err
 	}
-
-	dirDisk := c.diskPath(dirRel)
-	lookup := gitLookupPath(dirDisk, name)
+	fold := c.usesLookup(dirRel)
+	if err := c.ctx.Err(); err != nil {
+		return "", nil, false, err
+	}
+	lookup := c.diskPath(joinRel(dirRel, name))
+	if fold {
+		lookup = gitLookupPath(c.diskPath(dirRel), name)
+	}
 	fi, err = os.Lstat(lookup)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return "", nil, false, nil
@@ -436,40 +462,58 @@ func (c *bwrapGitCollector) lookupEntry(dirRel, name string) (entryRel string, f
 	if err != nil {
 		return "", nil, false, err
 	}
-	base := filepath.Base(lookup)
-	if resolvedName, matched := c.matchListedEntry(dirRel, fi); matched {
-		base = resolvedName
+	if fold {
+		name, err = c.matchListedEntry(dirRel, filepath.Base(lookup), fi)
+		if err != nil {
+			return "", nil, false, err
+		}
 	}
-	return joinRel(dirRel, base), fi, true, nil
+	return joinRel(dirRel, name), fi, true, nil
 }
 
 // matchListedEntry finds the on-disk directory entry in dirRel that shares
 // (st_dev, st_ino) with target so case-insensitive filesystems never produce
 // duplicate case spellings for the same directory or metadata entry.
-func (c *bwrapGitCollector) matchListedEntry(dirRel string, target fs.FileInfo) (string, bool) {
-	want, ok := target.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", false
-	}
+func (c *bwrapGitCollector) matchListedEntry(dirRel, name string, target fs.FileInfo) (string, error) {
 	entries, err := c.readDir(dirRel)
 	if err != nil {
-		return "", false
+		return "", err
+	}
+	// os.ReadDir sorts by name. An exact entry needs no sibling stats and
+	// must keep its own spelling even when another name shares the inode.
+	if _, exact := slices.BinarySearchFunc(entries, name, func(e fs.DirEntry, key string) int {
+		return strings.Compare(e.Name(), key)
+	}); exact {
+		return name, nil
+	}
+	want, ok := target.Sys().(*syscall.Stat_t)
+	if !ok {
+		return name, nil
 	}
 	for _, e := range entries {
+		if err := c.ctx.Err(); err != nil {
+			return "", err
+		}
 		fi, lerr := os.Lstat(c.diskPath(joinRel(dirRel, e.Name())))
-		if lerr != nil {
+		if errors.Is(lerr, fs.ErrNotExist) {
 			continue
 		}
+		if lerr != nil {
+			return "", lerr
+		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Dev == want.Dev && st.Ino == want.Ino {
-			return e.Name(), true
+			return e.Name(), nil
 		}
 	}
-	return "", false
+	return name, nil
 }
 
 // onDiskPath converts a path under pinnedRoot (possibly canonicalized to Git's
 // lowercase spelling by baseline.finish) into its exact on-disk relative path.
 func (c *bwrapGitCollector) onDiskPath(p string) (string, bool, error) {
+	if err := c.ctx.Err(); err != nil {
+		return "", false, err
+	}
 	rel, err := filepath.Rel(c.pinnedRoot, p)
 	if err != nil {
 		return "", false, err
@@ -485,23 +529,6 @@ func (c *bwrapGitCollector) onDiskPath(p string) (string, bool, error) {
 	for _, seg := range strings.Split(rel, "/") {
 		if seg == "" || seg == "." {
 			continue
-		}
-		direct := joinRel(cur, seg)
-		fi, lerr := os.Lstat(c.diskPath(direct))
-		if lerr == nil {
-			if c.usesLookup(cur) {
-				if listed, matched := c.matchListedEntry(cur, fi); matched {
-					direct = joinRel(cur, listed)
-				}
-			}
-			cur = direct
-			continue
-		}
-		if !errors.Is(lerr, fs.ErrNotExist) && !errors.Is(lerr, syscall.ENOTDIR) {
-			return "", false, lerr
-		}
-		if !c.usesLookup(cur) {
-			return "", false, nil
 		}
 		next, _, ok, kerr := c.lookupEntry(cur, seg)
 		if kerr != nil {
@@ -537,6 +564,9 @@ func (c *bwrapGitCollector) resolvePointer(baseDirRel, target string) (rel strin
 
 	hops := 0
 	for len(segs) > 0 {
+		if err := c.ctx.Err(); err != nil {
+			return "", 0, false, err
+		}
 		seg := segs[0]
 		segs = segs[1:]
 		if seg == "" || seg == "." {
@@ -550,27 +580,9 @@ func (c *bwrapGitCollector) resolvePointer(baseDirRel, target string) (rel strin
 			continue
 		}
 		curRel := joinParts(parts)
-		childRel := joinRel(curRel, seg)
-		fi, lerr := os.Lstat(c.diskPath(childRel))
-		if lerr != nil {
-			if !errors.Is(lerr, fs.ErrNotExist) && !errors.Is(lerr, syscall.ENOTDIR) {
-				return "", 0, false, lerr
-			}
-			if !c.usesLookup(curRel) {
-				return "", 0, false, nil
-			}
-			var ok bool
-			childRel, fi, ok, lerr = c.lookupEntry(curRel, seg)
-			if lerr != nil {
-				return "", 0, false, lerr
-			}
-			if !ok {
-				return "", 0, false, nil
-			}
-		} else if c.usesLookup(curRel) {
-			if listed, matched := c.matchListedEntry(curRel, fi); matched {
-				childRel = joinRel(curRel, listed)
-			}
+		childRel, fi, ok, lerr := c.lookupEntry(curRel, seg)
+		if lerr != nil || !ok {
+			return "", 0, false, lerr
 		}
 
 		if fi.Mode()&fs.ModeSymlink != 0 {
@@ -619,6 +631,9 @@ func (c *bwrapGitCollector) resolvePointer(baseDirRel, target string) (rel strin
 }
 
 func (c *bwrapGitCollector) followGitFile(gfRel string, depth int) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
 	if depth > bwrapGitPointerMaxHops {
 		return nil
 	}
@@ -642,6 +657,29 @@ func (c *bwrapGitCollector) followGitFile(gfRel string, depth int) error {
 	return nil
 }
 
+// resolveCommonDir distinguishes an external common directory from an absent
+// or invalid pointer. A failed inspection must stop preparation in either scan.
+func (c *bwrapGitCollector) resolveCommonDir(dirRel, entryRel string) (common string, external bool, err error) {
+	target, ok, err := readCommonDirTarget(c.diskPath(entryRel))
+	if err != nil {
+		return "", false, fmt.Errorf("tools: bwrap read %q: %w", entryRel, err)
+	}
+	if !ok {
+		return "", false, nil
+	}
+	rel, kind, found, err := c.resolvePointer(dirRel, target)
+	if err != nil {
+		return "", false, fmt.Errorf("tools: bwrap resolve %q: %w", entryRel, err)
+	}
+	if !found {
+		return "", pointerEscapesWorkspace(dirRel, target, c.workspaceRoot), nil
+	}
+	if !kind.IsDir() {
+		return "", false, nil
+	}
+	return rel, false, nil
+}
+
 // maybeEnqueueHeadLayout checks a directory that holds a HEAD entry but was
 // not already recorded in baseline's in-workspace repoLayouts/innerLayouts:
 // host Git still recognizes it if HEAD is valid and either (a) commondir is
@@ -649,6 +687,25 @@ func (c *bwrapGitCollector) followGitFile(gfRel string, depth int) error {
 // (or GIT_OBJECT_DIRECTORY) and refs resolve to directories even through
 // symlinks.
 func (c *bwrapGitCollector) maybeEnqueueHeadLayout(dirRel string) error {
+	// HEAD alone is a common fixture or log name. Only require it to be
+	// readable when the directory can actually be a repository.
+	cdRel, cdInfo, hasCD, err := c.lookupEntry(dirRel, "commondir")
+	if err != nil {
+		return err
+	}
+	obj, override := os.LookupEnv("GIT_OBJECT_DIRECTORY")
+	if !hasCD {
+		for _, name := range []string{"refs", "objects"} {
+			if name == "objects" && override {
+				continue
+			}
+			_, fi, exists, err := c.lookupEntry(dirRel, name)
+			if err != nil || !exists || (!fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0) {
+				return err
+			}
+		}
+	}
+
 	headRel, _, ok, err := c.lookupEntry(dirRel, "HEAD")
 	if err != nil || !ok {
 		return err
@@ -667,10 +724,6 @@ func (c *bwrapGitCollector) maybeEnqueueHeadLayout(dirRel string) error {
 	}
 
 	commonRel := dirRel
-	cdRel, cdInfo, hasCD, err := c.lookupEntry(dirRel, "commondir")
-	if err != nil {
-		return err
-	}
 	if hasCD {
 		if cdInfo.Mode()&fs.ModeSymlink != 0 {
 			// Symlinked commondir in a valid-HEAD dir: enqueue so prepare
@@ -681,30 +734,23 @@ func (c *bwrapGitCollector) maybeEnqueueHeadLayout(dirRel string) error {
 		if !cdInfo.Mode().IsRegular() {
 			return nil
 		}
-		target, ok, err := readCommonDirTarget(c.diskPath(cdRel))
-		if err != nil || !ok {
-			return err
-		}
-		resolvedRel, kind, found, err := c.resolvePointer(dirRel, target)
+		resolved, external, err := c.resolveCommonDir(dirRel, cdRel)
 		if err != nil {
 			return err
 		}
-		if !found {
-			// When commondir points outside the workspace, host Git can still
-			// reach objects/refs there and treat dirRel as a worktree git dir.
-			if pointerEscapesWorkspace(dirRel, target, c.workspaceRoot) {
-				c.enqueueGitDir(dirRel)
-			}
+		if external {
+			// Host Git may use objects and refs outside the workspace.
+			c.enqueueGitDir(dirRel)
 			return nil
 		}
-		if !kind.IsDir() {
+		if resolved == "" {
 			return nil
 		}
-		commonRel = resolvedRel
+		commonRel = resolved
 	}
 
 	hasObjects := false
-	if obj, set := os.LookupEnv("GIT_OBJECT_DIRECTORY"); set {
+	if override {
 		if obj != "" && filepath.IsAbs(obj) {
 			ok, oerr := c.layout.view.ObjectSearch(obj, nil)
 			if oerr != nil {
@@ -740,37 +786,30 @@ func (c *bwrapGitCollector) scanBwrapGitDir(dRel string) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
+	// Recheck each queued directory once, including resolved commondir targets.
+	fi, err := os.Lstat(c.diskPath(dRel))
+	if err != nil {
+		return fmt.Errorf("tools: bwrap inspect git directory %q: %w", dRel, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("tools: bwrap inspect git directory %q: %w", dRel, errSandboxWorkspaceChanged)
+	}
 	for _, name := range bwrapGitProtectedEntries {
-		// Check exact name and, in lookup directories, the lookup-resolved entry.
-		candidates := make([]string, 0, 2)
-		exactRel := joinRel(dRel, name)
-		if fi, err := os.Lstat(c.diskPath(exactRel)); err == nil {
-			if c.usesLookup(dRel) {
-				if listed, matched := c.matchListedEntry(dRel, fi); matched {
-					exactRel = joinRel(dRel, listed)
-				}
-			}
-			candidates = append(candidates, exactRel)
-		} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			return fmt.Errorf("tools: sandbox inspect git metadata %q: %w", exactRel, err)
+		entryRel, fi, ok, err := c.lookupEntry(dRel, name)
+		if err != nil {
+			return fmt.Errorf("tools: sandbox inspect git metadata %q: %w", joinRel(dRel, name), err)
 		}
-		if c.usesLookup(dRel) {
-			if lRel, _, ok, err := c.lookupEntry(dRel, name); err != nil {
-				return fmt.Errorf("tools: sandbox inspect git metadata %q: %w", exactRel, err)
-			} else if ok && !slices.Contains(candidates, lRel) {
-				candidates = append(candidates, lRel)
-			}
+		if !ok {
+			continue
 		}
-		for _, entryRel := range candidates {
-			c.noteMetadata(entryRel)
-			if name == "commondir" {
-				if fi, err := os.Lstat(c.diskPath(entryRel)); err == nil && fi.Mode().IsRegular() {
-					if target, ok, rerr := readCommonDirTarget(c.diskPath(entryRel)); rerr == nil && ok {
-						if commonRel, kind, found, perr := c.resolvePointer(dRel, target); perr == nil && found && kind.IsDir() {
-							c.enqueueGitDir(commonRel)
-						}
-					}
-				}
+		c.noteMetadata(entryRel, fi)
+		if name == "commondir" && fi.Mode().IsRegular() {
+			commonRel, _, err := c.resolveCommonDir(dRel, entryRel)
+			if err != nil {
+				return err
+			}
+			if commonRel != "" {
+				c.enqueueGitDir(commonRel)
 			}
 		}
 	}
@@ -784,7 +823,7 @@ func (c *bwrapGitCollector) scanBwrapGitDir(dRel string) error {
 				return err
 			}
 		} else if wtInfo.Mode()&fs.ModeSymlink != 0 {
-			if targetRel, kind, found, rerr := c.resolvePointer(dRel, readlinkQuiet(c.diskPath(wtRel))); rerr != nil {
+			if targetRel, kind, found, rerr := c.resolvePointer(dRel, filepath.Base(wtRel)); rerr != nil {
 				return rerr
 			} else if found && kind.IsDir() {
 				if err := c.scanWorktreesContainer(targetRel); err != nil {
@@ -803,7 +842,7 @@ func (c *bwrapGitCollector) scanBwrapGitDir(dRel string) error {
 				return err
 			}
 		} else if modInfo.Mode()&fs.ModeSymlink != 0 {
-			if targetRel, kind, found, rerr := c.resolvePointer(dRel, readlinkQuiet(c.diskPath(modRel))); rerr != nil {
+			if targetRel, kind, found, rerr := c.resolvePointer(dRel, filepath.Base(modRel)); rerr != nil {
 				return rerr
 			} else if found && kind.IsDir() {
 				if err := c.scanModulesContainer(targetRel); err != nil {
@@ -835,12 +874,15 @@ func (c *bwrapGitCollector) scanWorktreesContainer(wtRel string) error {
 		return fmt.Errorf("tools: sandbox inspect git metadata %q: %w", wtRel, err)
 	}
 	for _, e := range entries {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
 		childRel := joinRel(wtRel, e.Name())
 		switch {
 		case e.IsDir():
 			c.enqueueGitDir(childRel)
 		case e.Type()&fs.ModeSymlink != 0:
-			if targetRel, kind, found, rerr := c.resolvePointer(wtRel, readlinkQuiet(c.diskPath(childRel))); rerr != nil {
+			if targetRel, kind, found, rerr := c.resolvePointer(wtRel, filepath.Base(childRel)); rerr != nil {
 				return rerr
 			} else if found && kind.IsDir() {
 				c.enqueueGitDir(targetRel)
@@ -881,7 +923,11 @@ func (c *bwrapGitCollector) descendModules(dirRel string) error {
 	if fold {
 		roLookup = make(map[string]bool)
 		for _, name := range []string{"hooks", "info"} {
-			if lRel, fi, ok, lerr := c.lookupEntry(dirRel, name); lerr == nil && ok && fi.IsDir() {
+			lRel, fi, ok, err := c.lookupEntry(dirRel, name)
+			if err != nil {
+				return fmt.Errorf("tools: sandbox inspect git metadata %q: %w", joinRel(dirRel, name), err)
+			}
+			if ok && fi.IsDir() {
 				roLookup[lRel] = true
 			}
 		}
@@ -892,7 +938,7 @@ func (c *bwrapGitCollector) descendModules(dirRel string) error {
 		}
 		childRel := joinRel(dirRel, e.Name())
 		if e.Type()&fs.ModeSymlink != 0 {
-			if targetRel, kind, found, rerr := c.resolvePointer(dirRel, readlinkQuiet(c.diskPath(childRel))); rerr != nil {
+			if targetRel, kind, found, rerr := c.resolvePointer(dirRel, filepath.Base(childRel)); rerr != nil {
 				return rerr
 			} else if found && kind.IsDir() {
 				c.enqueueGitDir(targetRel)
@@ -994,14 +1040,6 @@ func readCommonDirTarget(path string) (string, bool, error) {
 		return "", false, nil
 	}
 	return target, true, nil
-}
-
-func readlinkQuiet(path string) string {
-	target, err := os.Readlink(path)
-	if err != nil {
-		return ""
-	}
-	return target
 }
 
 func pointerEscapesWorkspace(baseDirRel, target, workspaceRoot string) bool {

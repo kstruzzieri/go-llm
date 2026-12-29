@@ -669,6 +669,80 @@ func TestBwrapPrepareProtectsUnrecognizedGitDirsAndState(t *testing.T) {
 		return " " + strings.Join(runner.spec.Argv, " ") + " ", nil
 	}
 
+	for _, tc := range []struct {
+		name, target string
+		mode         fs.FileMode
+		want         error
+	}{
+		{"unreadable commondir", "../common\n", 0, fs.ErrPermission},
+		{"commondir lookup error", strings.Repeat("x", 256), 0o644, syscall.ENAMETOOLONG},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root bypasses read permissions")
+			}
+			ws := wsTempDir(t)
+			writeGitFixture(t, ws)
+			if err := os.WriteFile(filepath.Join(ws, ".git", "commondir"), []byte(tc.target), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			runner := &captureRunner{}
+			b := testBwrapBackend(runner, &captureStarter{proc: fakeProcess{}}, SandboxConfig{Runtime: SandboxRuntimeBwrap}, 0)
+			_, err := b.Run(t.Context(), bwrapTestSpec(t, ws))
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), ".git/commondir") || runner.called != 0 {
+				t.Fatalf("prepare error %v, spawns %d, want commondir error %v before spawn", err, runner.called, tc.want)
+			}
+		})
+	}
+
+	t.Run("unreadable HEAD requires repository markers", func(t *testing.T) {
+		ws := wsTempDir(t)
+		dir := filepath.Join(ws, "testdata")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		open := openGitHEAD
+		t.Cleanup(func() { openGitHEAD = open })
+		openGitHEAD = func(string, int, fs.FileMode) (*os.File, error) { return nil, fs.ErrPermission }
+		if _, err := runPrepare(t, ws); err != nil {
+			t.Fatalf("unrelated HEAD stopped preparation: %v", err)
+		}
+		for _, marker := range []string{"refs", "objects"} {
+			if err := os.Mkdir(filepath.Join(dir, marker), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := runPrepare(t, ws); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("repository HEAD error = %v, want permission denied", err)
+		}
+	})
+
+	t.Run("cancellation stops path normalization", func(t *testing.T) {
+		ws := wsTempDir(t)
+		writeGitFixture(t, ws)
+		layout, err := inspectSandboxWorkspaceNamed(t.Context(), newPathRootView(ws, filepath.WalkDir), ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		probe := openDirProbe
+		t.Cleanup(func() { openDirProbe = probe })
+		probes := 0
+		openDirProbe = func(dir string) (dirProbe, error) {
+			probes++
+			cancel()
+			return probe(dir)
+		}
+		_, _, _, err = collectBwrapGitMounts(ctx, ws, ws, &layout)
+		if !errors.Is(err, context.Canceled) || probes != 1 {
+			t.Fatalf("got %v after %d directory probes, want cancellation after the first", err, probes)
+		}
+	})
+
 	t.Run("bare, wtadmin, separate-git-dir, symlink-target, and in-progress state", func(t *testing.T) {
 		ws := wsTempDir(t)
 		writeGitFixture(t, ws)
