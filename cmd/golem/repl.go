@@ -292,6 +292,9 @@ type replSession struct {
 	// whole and in memory only, and the handoff screens it before bounding it.
 	// Cleared with recentFailures.
 	lastGoal string
+	// reviewIntent holds only the pre-mention goal of the most recent turn
+	// with checkpointed edits. lastGoal can contain unrelated chat or file data.
+	reviewIntent string
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -477,6 +480,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		runOpts := turnRunOptions{
 			recipeHint:      hint,
 			recipeExec:      execHint,
+			reviewIntent:    mentionInput,
 			foreignExposure: expanded.ForeignExposure,
 		}
 		recordLine := line
@@ -793,6 +797,7 @@ type turnRunOptions struct {
 	turnContext           []golemruntime.ContextItem
 	escalation            *escalationTurnOptions
 	reviewRun             bool
+	reviewIntent          string
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -1146,6 +1151,14 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if canaryBlock {
 		sess.canary.burn()
 	}
+	// A sealed checkpoint proves that edits landed even if the turn later
+	// failed. Never retain a blocked goal or replace intent on a chat turn.
+	if savedCP.Files > 0 {
+		sess.reviewIntent = ""
+		if !sensitiveBlock && !canaryBlock {
+			sess.reviewIntent = screenReviewIntent(sess, opts.reviewIntent)
+		}
+	}
 	var sessionSaveErr error
 	if res.Answer != "" &&
 		errors.Is(runErr, golemruntime.ErrSessionPersistence) &&
@@ -1470,7 +1483,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
 		if sess.session == nil {
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1494,7 +1507,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
 		if sess.session == nil {
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1553,7 +1566,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			sess.pressure = nil
 			sess.advisory = nil
-			sess.recentFailures, sess.lastGoal = nil, ""
+			sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
 			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())
 		}
@@ -1567,6 +1580,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleUse(ctx, out, sess, fields)
 	case "/escalate":
 		handleEscalate(ctx, out, sess, line)
+	case "/review":
+		handleReview(ctx, out, sess, line)
 	case "/profile":
 		handleProfileDisambiguation(out)
 	case "/status":
@@ -2267,6 +2282,8 @@ const golemHelp = `commands:
                  list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /escalate [profile-id] [prompt...]
                  run one tool-capable turn against an escalation Model Profile (or golem.escalation_profile) with a bounded handoff and return to the primary profile
+  /review [--with <consultant>] [--no-self-review] [target]
+                 run an isolated read-only structured code review (zero prior history; optional --with consultant comparison by location) and stage the result for the next goal
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants

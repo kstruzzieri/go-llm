@@ -1173,6 +1173,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 
 	_, runErr := runOnceWithOptions(ctx, out, sess.interrupts, sess, handoff.Message, sess.input, turnRunOptions{
+		reviewIntent:          userPrompt, // never the expanded or history-derived handoff
 		foreignExposure:       escalateForeignExposure,
 		retainForeignExposure: true,
 		historyProjection:     handoff.Projection,

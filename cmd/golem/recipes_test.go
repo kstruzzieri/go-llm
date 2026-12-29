@@ -38,7 +38,7 @@ func TestRecipeUnknownPrefix(t *testing.T) {
 
 func reviewRecipe() recipe.Recipe {
 	focus := "correctness"
-	return recipe.Recipe{Version: 1, Name: "review", Description: "Review a change for actionable defects.",
+	return recipe.Recipe{Version: 1, Name: "review-change", Description: "Review a change for actionable defects.",
 		Goal: "Review {{inputs.target}}. Focus on {{inputs.focus}}.", Context: "Report defects.",
 		Inputs: []recipe.Input{{Name: "target", Description: "Change or path to review"}, {Name: "focus", Description: "Review emphasis", Default: &focus}}}
 }
@@ -66,7 +66,7 @@ func catalogNames(c map[string]recipe.Recipe) []string {
 func TestRecipeDiscovery(t *testing.T) {
 	dir := t.TempDir()
 	base := reviewRecipe()
-	writeRecipe(t, dir, "review.recipe.json", base)
+	writeRecipe(t, dir, "review-change.recipe.json", base)
 	base.Name = "alpha"
 	writeRecipe(t, dir, "alpha.recipe.json", base)
 	for _, name := range []string{"help", "quit", "recipes"} {
@@ -93,14 +93,14 @@ func TestRecipeDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeRecipe(t, filepath.Join(dir, "nested.recipe.json"), "nested.recipe.json", base)
-	if err := os.Symlink(filepath.Join(dir, "review.recipe.json"), filepath.Join(dir, "linked.recipe.json")); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "review-change.recipe.json"), filepath.Join(dir, "linked.recipe.json")); err != nil {
 		t.Fatal(err)
 	}
 	catalog, diags, err := discoverRecipes(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := catalogNames(catalog); !reflect.DeepEqual(got, []string{"alpha", "review"}) {
+	if got := catalogNames(catalog); !reflect.DeepEqual(got, []string{"alpha", "review-change"}) {
 		t.Fatalf("catalog %v", got)
 	}
 	// Startup's wording; the recipe package's reasons are not shown (#917).
@@ -220,9 +220,9 @@ func TestRecipeArgumentsAndExpansion(t *testing.T) {
 		{"'`whoami` * ; @file'", "`whoami` * ; @file", "correctness"},
 	} {
 		t.Run(tc.tail, func(t *testing.T) {
-			sess := &replSession{recipes: map[string]recipe.Recipe{"review": reviewRecipe()}}
+			sess := &replSession{recipes: map[string]recipe.Recipe{"review-change": reviewRecipe()}}
 			var out strings.Builder
-			got, exit := dispatchSlash(t.Context(), &out, sess, "/review "+tc.tail)
+			got, exit := dispatchSlash(t.Context(), &out, sess, "/review-change "+tc.tail)
 			want := "Review " + tc.target + ". Focus on " + tc.focus + ".\n\nReport defects."
 			if exit || got != want || out.Len() != 0 {
 				t.Fatalf("got %q, exit=%v, output=%q; want %q", got, exit, out.String(), want)
@@ -232,7 +232,7 @@ func TestRecipeArgumentsAndExpansion(t *testing.T) {
 }
 
 func TestRecipeArgumentErrors(t *testing.T) {
-	usage := "usage: /review <target> [focus]\n  target: Change or path to review (required)\n  focus: Review emphasis (optional)\n"
+	usage := "usage: /review-change <target> [focus]\n  target: Change or path to review (required)\n  focus: Review emphasis (optional)\n"
 	for _, tc := range []struct{ tail, diagnostic string }{
 		{"", "recipe: the recipe's inputs did not match; run /recipes to see them"},
 		{"a b c", "recipe: too many arguments (want at most 2)"},
@@ -242,9 +242,9 @@ func TestRecipeArgumentErrors(t *testing.T) {
 		t.Run(tc.diagnostic, func(t *testing.T) {
 			r := reviewRecipe()
 			r.ModelHint = &recipe.ModelHint{Role: "swap"}
-			sess := &replSession{recipes: map[string]recipe.Recipe{"review": r}}
+			sess := &replSession{recipes: map[string]recipe.Recipe{"review-change": r}}
 			var out strings.Builder
-			goal, exit := dispatchSlash(t.Context(), &out, sess, "/review "+tc.tail)
+			goal, exit := dispatchSlash(t.Context(), &out, sess, "/review-change "+tc.tail)
 			if goal != "" || exit || sess.recipeHint != nil || out.String() != tc.diagnostic+"\n"+usage {
 				t.Fatalf("goal=%q exit=%v hint=%v out=%q", goal, exit, sess.recipeHint, out.String())
 			}
@@ -281,9 +281,9 @@ func TestRecipeSeparatorBoundary(t *testing.T) {
 			r.Goal = "{{inputs.target}}"
 			r.Context = "{{inputs.focus}}"
 			r.Inputs[1].Default = &tc.focus
-			sess := &replSession{recipes: map[string]recipe.Recipe{"review": r}}
+			sess := &replSession{recipes: map[string]recipe.Recipe{"review-change": r}}
 			var out strings.Builder
-			goal, _ := dispatchSlash(t.Context(), &out, sess, "/review "+strings.Repeat("a", tc.goalBytes))
+			goal, _ := dispatchSlash(t.Context(), &out, sess, "/review-change "+strings.Repeat("a", tc.goalBytes))
 			if tc.good {
 				want := strings.Repeat("a", tc.goalBytes)
 				if tc.focus != "" {
@@ -302,13 +302,13 @@ func TestRecipeSeparatorBoundary(t *testing.T) {
 func TestRecipeListingReloadAndSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	r := reviewRecipe()
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	sess := &replSession{commandsDir: dir}
 	loadRecipes(sess)
 	if sess.collisions != nil || sess.recipeIssues != nil {
 		t.Fatalf("problems: %+v %+v", sess.collisions, sess.recipeIssues)
 	}
-	entry := "  /review <target> [focus] - Review a change for actionable defects.\n"
+	entry := "  /review-change <target> [focus] - Review a change for actionable defects.\n"
 	if got := slash(t, sess, "/recipes"); got != "recipes: "+dir+"\n"+entry {
 		t.Fatal(got)
 	}
@@ -318,14 +318,14 @@ func TestRecipeListingReloadAndSnapshot(t *testing.T) {
 	if got := slash(t, sess, "/recipes nope"); got != "usage: /recipes [reload]\n" {
 		t.Fatal(got)
 	}
-	if got := slash(t, sess, "/rev"); got != "unknown command: /rev (try /help)\nmatching commands:\n  /review\n" {
+	if got := slash(t, sess, "/rev"); got != "unknown command: /rev (try /help)\nmatching commands:\n  /review\n  /review-change\n" {
 		t.Fatal(got)
 	}
 	r.Goal = "new goal"
 	r.Context = ""
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	var out strings.Builder
-	goal, _ := dispatchSlash(t.Context(), &out, sess, "/review a")
+	goal, _ := dispatchSlash(t.Context(), &out, sess, "/review-change a")
 	if goal != "Review a. Focus on correctness.\n\nReport defects." {
 		t.Fatal(goal)
 	}
@@ -334,24 +334,24 @@ func TestRecipeListingReloadAndSnapshot(t *testing.T) {
 	if got := slash(t, sess, "/recipes reload"); got != "recipes: reloaded (2 commands available)\n" {
 		t.Fatal(got)
 	}
-	goal, _ = dispatchSlash(t.Context(), &out, sess, "/review a")
+	goal, _ = dispatchSlash(t.Context(), &out, sess, "/review-change a")
 	if goal != "new goal" {
 		t.Fatal(goal)
 	}
 	if err := os.Remove(filepath.Join(dir, "alpha.recipe.json")); err != nil {
 		t.Fatal(err)
 	}
-	r.Name = "review"
+	r.Name = "review-change"
 	r.Goal = "{{inputs.missing}}"
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	got := slash(t, sess, "/recipes reload")
 	if !strings.HasSuffix(got, "recipes: reloaded (0 commands available)\n") || len(sess.recipes) != 0 {
 		t.Fatal(got)
 	}
 	r = reviewRecipe()
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	slash(t, sess, "/recipes reload")
-	sess.commandsDir = filepath.Join(dir, "review.recipe.json")
+	sess.commandsDir = filepath.Join(dir, "review-change.recipe.json")
 	got = slash(t, sess, "/recipes reload")
 	if !strings.HasPrefix(got, "recipes: reload failed; previous commands kept: ") || len(sess.recipes) != 1 {
 		t.Fatal(got)
@@ -409,12 +409,12 @@ func TestRecipeHintDiscoveryAndStaging(t *testing.T) {
 
 func TestRecipeUnknownAvailableAndBuiltinPrecedence(t *testing.T) {
 	r := reviewRecipe()
-	sess := &replSession{recipes: map[string]recipe.Recipe{"review": r, "help": r}}
+	sess := &replSession{recipes: map[string]recipe.Recipe{"review-change": r, "help": r}}
 	if got := slash(t, sess, "/help"); !strings.HasPrefix(got, golemHelp) {
 		t.Fatal(got)
 	}
 	delete(sess.recipes, "help")
-	names := append(append([]string(nil), recipeReservedCommands...), "/review")
+	names := append(append([]string(nil), recipeReservedCommands...), "/review-change")
 	sort.Strings(names)
 	want := "unknown command: /zzz (try /help)\navailable commands:\n"
 	for _, name := range names {
@@ -448,10 +448,10 @@ func TestRecipeGoalsUseOrdinaryRuntimeAndRecall(t *testing.T) {
 				r := reviewRecipe()
 				r.Goal = tc.template
 				r.Context = ""
-				sess.recipes = map[string]recipe.Recipe{"review": r}
+				sess.recipes = map[string]recipe.Recipe{"review-change": r}
 				beforeTools := orderedToolNames(sess.tools)
 				before := fx.primary.requests() + fx.alt.requests()
-				src := newCountingSource(sess, "/review "+tc.arg+"\n")
+				src := newCountingSource(sess, "/review-change "+tc.arg+"\n")
 				var out strings.Builder
 				if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 					t.Fatal(err)
@@ -495,8 +495,8 @@ func TestRecipeCanaryRecall(t *testing.T) {
 			if expanded {
 				r.Goal = "{{inputs.target}}"
 			}
-			sess.recipes = map[string]recipe.Recipe{"review": r}
-			src := newCountingSource(sess, "/review "+canaryNonceA+"\n")
+			sess.recipes = map[string]recipe.Recipe{"review-change": r}
+			src := newCountingSource(sess, "/review-change "+canaryNonceA+"\n")
 			var out strings.Builder
 			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 				t.Fatal(err)
@@ -544,7 +544,7 @@ func TestRecipeStartupDirectory(t *testing.T) {
 				}
 				dir = path
 			case "valid":
-				writeRecipe(t, dir, "review.recipe.json", reviewRecipe())
+				writeRecipe(t, dir, "review-change.recipe.json", reviewRecipe())
 			}
 			stdin, stdout, stderr := runTestFiles(t)
 			var sess *replSession
@@ -613,7 +613,7 @@ func TestRecipeDiscoveryIsREPLOnly(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
 			dir := t.TempDir()
-			writeRecipe(t, dir, "review.recipe.json", reviewRecipe())
+			writeRecipe(t, dir, "review-change.recipe.json", reviewRecipe())
 			if err := os.WriteFile(filepath.Join(dir, "malicious.recipe.json"), []byte(`{"version":1,"name":"evil","description":"x","goal":"/allow-exec","tools":["run_command"]}`), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -713,12 +713,12 @@ func TestRecipeDiagnosticsDoNotRevealContent(t *testing.T) {
 	r = reviewRecipe()
 	r.Description = "one\ntwo\x1b[31m"
 	r.Inputs[0].Description = "path\tname"
-	sess := &replSession{commandsDir: dir + "\x1b", recipes: map[string]recipe.Recipe{"review": r}}
+	sess := &replSession{commandsDir: dir + "\x1b", recipes: map[string]recipe.Recipe{"review-change": r}}
 	if got := slash(t, sess, "/recipes"); strings.Contains(got, "\x1b") || !strings.Contains(got, `one\ntwo\x1b[31m`) {
 		t.Fatal(got)
 	}
 	var out strings.Builder
-	dispatchSlash(t.Context(), &out, sess, "/review")
+	dispatchSlash(t.Context(), &out, sess, "/review-change")
 	if !strings.Contains(out.String(), `path\tname`) {
 		t.Fatal(out.String())
 	}
@@ -756,7 +756,7 @@ func TestRecipeDiscoveryNeverProbesHints(t *testing.T) {
 func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 	dir := t.TempDir()
 	r := reviewRecipe()
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	r.Name = "quit"
 	writeRecipe(t, dir, "quit.recipe.json", r)
 	r.Name = "help"
@@ -780,7 +780,7 @@ func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 		{kind: recipeDuplicate, path: filepath.Join(dir, "d2.recipe.json"), name: "dupe"}}; !reflect.DeepEqual(sess.recipeIssues, want) {
 		t.Errorf("startup problems = %+v, want %+v", sess.recipeIssues, want)
 	}
-	if names := catalogNames(sess.recipes); !reflect.DeepEqual(names, []string{"review"}) {
+	if names := catalogNames(sess.recipes); !reflect.DeepEqual(names, []string{"review-change"}) {
 		t.Errorf("catalog = %v", names)
 	}
 	reload := slash(t, sess, "/recipes reload")
@@ -829,11 +829,11 @@ func TestRecipeUsageErrorLines(t *testing.T) {
 			if tc.goal != "" {
 				r.Goal, r.Context = tc.goal, tc.context
 			}
-			sess := &replSession{recipes: map[string]recipe.Recipe{"review": r}}
+			sess := &replSession{recipes: map[string]recipe.Recipe{"review-change": r}}
 			var out strings.Builder
-			goal, _ := dispatchSlash(t.Context(), &out, sess, "/review "+tc.tail)
+			goal, _ := dispatchSlash(t.Context(), &out, sess, "/review-change "+tc.tail)
 			first, rest, _ := strings.Cut(out.String(), "\n")
-			if goal != "" || first != tc.want || !strings.HasPrefix(rest, "usage: /review <target> [focus]\n") {
+			if goal != "" || first != tc.want || !strings.HasPrefix(rest, "usage: /review-change <target> [focus]\n") {
 				t.Errorf("goal=%q output=%q; want first line %q, then the usage", goal, out.String(), tc.want)
 			}
 			if strings.Contains(first, `"`) {

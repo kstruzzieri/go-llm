@@ -147,12 +147,12 @@ func TestRecipeReadOnlyTurnRetainsGitReadToolsAndDropsImpostor(t *testing.T) {
 			sysInputs: inputs, baseSystem: composeSystem(inputs),
 			tools: append(slices.Clone(fileTools), extras...), readToolCount: len(fileTools),
 			allowWrite: true, maxSteps: 16,
-			recipes: map[string]recipe.Recipe{"review": {
-				Version: 1, Name: "review", Description: "Read-only review.", Goal: "Check status.", ReadOnly: true,
+			recipes: map[string]recipe.Recipe{"review-change": {
+				Version: 1, Name: "review-change", Description: "Read-only review.", Goal: "Check status.", ReadOnly: true,
 			}},
 		}
 		var out strings.Builder
-		if err := runREPL(t.Context(), newScannerSource(strings.NewReader("/review\n"), io.Discard), &out, nil, sess); err != nil {
+		if err := runREPL(t.Context(), newScannerSource(strings.NewReader("/review-change\n"), io.Discard), &out, nil, sess); err != nil {
 			t.Fatalf("runREPL: %v", err)
 		}
 		if slices.Contains(caller.tools, "write_file") {

@@ -299,7 +299,7 @@ func TestRecipeProblemsReplacedOnReload(t *testing.T) {
 	if out := flat(attentionOf(live.cmd("/status"))); !strings.HasPrefix(out, flat("── 2 need attention")) || !strings.Contains(out, dupe("d2.recipe.json")) {
 		t.Errorf("a failed reload changed the problems:\n%s", out)
 	}
-	if got := live.cmd("/recipes"); !strings.Contains(got, "/review") {
+	if got := live.cmd("/recipes"); !strings.Contains(got, "/review-change") {
 		t.Errorf("a failed reload changed the catalog:\n%s", got)
 	}
 	live.close()
