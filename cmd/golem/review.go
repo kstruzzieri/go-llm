@@ -35,7 +35,6 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/hostgit"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
-	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -548,31 +547,19 @@ func selectReviewTools(sess *replSession) []agent.Tool {
 	return out
 }
 
-// resolveReviewIntent returns the bounded, secret-screened active stated goal
-// or recipe intent when present, or "" when absent or withheld.
+// resolveReviewIntent checks the saved edit goal against the current profile,
+// which may have changed since the turn that produced the edit.
 func resolveReviewIntent(sess *replSession) string {
-	if sess == nil {
+	if sess == nil || sess.reviewIntent == "" || sessionBaseSecretMatcher(sess)(sess.reviewIntent) {
 		return ""
 	}
-	raw := strings.TrimSpace(sess.lastGoal)
-	if raw == "" {
+	return sess.reviewIntent
+}
+
+func screenReviewIntent(sess *replSession, goal string) string {
+	bounded, _, err := screenAndBoundText("review intent", strings.TrimSpace(goal), reviewIntentMaxBytes, sessionBaseSecretMatcher(sess), false)
+	if err != nil {
 		return ""
-	}
-	matcher := sessionBaseSecretMatcher(sess)
-	if matcher(raw) {
-		return ""
-	}
-	if findings := secretscan.Scan(raw); len(findings) > 0 {
-		raw = secretscan.Redact(raw, findings)
-	}
-	bounded, truncated := truncateMentionContent(raw, reviewIntentMaxBytes)
-	if truncated {
-		if matcher(bounded) {
-			return ""
-		}
-		if findings := secretscan.Scan(bounded); len(findings) > 0 {
-			bounded = secretscan.Redact(bounded, findings)
-		}
 	}
 	return strings.TrimSpace(bounded)
 }
@@ -1577,10 +1564,17 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 		stagedAdv = rawAdv
 	}
 
-	if sess.advisory != nil {
-		_, _ = fmt.Fprintf(out, "replaced staged advice from %s\n", sess.advisory.Source)
+	// Cancellation can arrive during rendering or advisory inspection.
+	// Commit the slot before announcing its replacement.
+	if runCtx.Err() != nil {
+		_, _ = fmt.Fprintln(out, "review canceled")
+		return
 	}
+	prior := sess.advisory
 	sess.advisory = &stagedAdv
+	if prior != nil {
+		_, _ = fmt.Fprintf(out, "replaced staged advice from %s\n", prior.Source)
+	}
 
 	displayContent := stagedAdv.Content
 	if isTerminalOutput(out) {

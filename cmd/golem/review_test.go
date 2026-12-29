@@ -499,6 +499,63 @@ func TestCollectReviewDiffUnbornPath(t *testing.T) {
 	}
 }
 
+func TestReviewIntentOnlyFromEdits(t *testing.T) {
+	dir := initReviewTestRepo(t)
+	answer := agent.ModelResult{Response: provider.ChatResponse{Content: "done"}}
+	caller := &scriptCaller{responses: []agent.ModelResult{
+		answer,
+		writeToolCallResponse("w1", "notes.txt", "a change\n"), answer,
+		answer,
+	}}
+	sess, _ := newCheckpointWriteSession(t, caller, dir)
+	sess.root = dir
+	ws, err := agenttools.NewWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mentionWorkspace = ws
+	const goal = "Write notes about @file:main.go"
+	for _, tc := range []struct{ line, want string }{
+		{"private chat before edits", ""},
+		{goal, goal},
+		{"private chat after edits", goal},
+		{"/clear", ""},
+	} {
+		src := newCountingSource(sess, tc.line+"\n")
+		if err := runREPL(t.Context(), src, io.Discard, nil, sess); err != nil {
+			t.Fatal(err)
+		}
+		if tc.line == goal && !strings.Contains(sess.lastGoal, "func add(") {
+			t.Fatal("expected the authoring turn to include the expanded file")
+		}
+		if got := resolveReviewIntent(sess); got != tc.want {
+			t.Errorf("after %q: review intent = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestReviewIntentScreening(t *testing.T) {
+	sess := &replSession{}
+	const goal = "Update the example"
+	sess.reviewIntent = screenReviewIntent(sess, goal)
+	if resolveReviewIntent(sess) != goal {
+		t.Fatal("missing edit intent")
+	}
+	sess.secretMatcher = func(s string) bool { return strings.Contains(s, goal) }
+	if resolveReviewIntent(sess) != "" {
+		t.Fatal("changed profile must recheck the previously captured intent")
+	}
+	long := strings.Repeat("detail ", reviewIntentMaxBytes)
+	if screenReviewIntent(sess, long+goal) != "" {
+		t.Fatal("screen the full goal before truncating it")
+	}
+	token := "ghp_" + strings.Repeat("Q", 36)
+	if got := screenReviewIntent(sess, "Fix "+token+" "+long); !strings.HasPrefix(got, "Fix ") ||
+		strings.Contains(got, token) || len(got) > reviewIntentMaxBytes {
+		t.Fatal("edit intent must be redacted and bounded")
+	}
+}
+
 func TestReviewZeroHistoryAndProjectContext(t *testing.T) {
 	dir := initReviewTestRepo(t)
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc add(a, b int) int { return a - b }\n"), 0o600); err != nil {
@@ -543,7 +600,8 @@ func TestReviewZeroHistoryAndProjectContext(t *testing.T) {
 	}
 	sess := h.sess
 	sess.session = sessObj
-	sess.lastGoal = "Ensure add returns the sum of a and b"
+	sess.lastGoal = "PRIOR_CHAT_MARKER"
+	sess.reviewIntent = "Ensure add returns the sum of a and b"
 	sess.grants = newApprovalGrants()
 	snap, err := loadProjectContextSnapshot(t.Context(), dir, os.Getenv)
 	if err != nil {
@@ -569,6 +627,7 @@ func TestReviewZeroHistoryAndProjectContext(t *testing.T) {
 	userMsg1, _ := msgs[1].(map[string]any)["content"].(string)
 	allText1 := sysMsg1 + "\n" + userMsg1
 	for _, forbidden := range []string{
+		"PRIOR_CHAT_MARKER",
 		"PRIOR_USER_MESSAGE_SECRET_MARKER",
 		"PRIOR_ASSISTANT_MESSAGE_SECRET_MARKER",
 		"PRIOR_SUMMARY_SECRET_MARKER",
@@ -849,6 +908,23 @@ func TestReviewAdvisoryStagingFailSafe(t *testing.T) {
 		}
 	})
 
+	t.Run("cancellation during final inspection preserves prior advisory", func(t *testing.T) {
+		h := newReviewTestHarness(t, dir, nil, sampleValidReviewJSON(nil, nil, "approve"), nil, "")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h.sess.interceptorsOn = true
+		h.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
+			agent.WithInterceptors(advisoryBlockTestInterceptor{onInspect: cancel}))
+		prior := makePrior()
+		h.sess.advisory = prior
+		var out bytes.Buffer
+		dispatchSlash(ctx, &out, h.sess, "/review")
+		if ctx.Err() == nil || h.sess.advisory != prior || !strings.Contains(out.String(), "review canceled") ||
+			strings.Contains(out.String(), "replaced staged advice") || strings.Contains(out.String(), "staged for the next goal") {
+			t.Fatalf("late cancellation must leave the prior slot untouched: %s", out.String())
+		}
+	})
+
 	t.Run("empty target leaves prior advisory untouched", func(t *testing.T) {
 		cleanDir := initReviewTestRepo(t)
 		h := newReviewTestHarness(t, cleanDir, []string{"chat", "stream"}, sampleValidReviewJSON(nil, nil, "approve"), nil, "")
@@ -911,12 +987,18 @@ func TestReviewAdvisoryStagingFailSafe(t *testing.T) {
 	})
 }
 
-type advisoryBlockTestInterceptor struct{ needle string }
+type advisoryBlockTestInterceptor struct {
+	needle    string
+	onInspect func()
+}
 
 func (advisoryBlockTestInterceptor) Name() string { return "test-advisory-block" }
 func (a advisoryBlockTestInterceptor) InspectInput(_ context.Context, in agent.InputInspection) ([]agent.Finding, error) {
+	if a.onInspect != nil {
+		a.onInspect()
+	}
 	for _, m := range in.Messages {
-		if strings.Contains(m.Content, a.needle) {
+		if a.needle != "" && strings.Contains(m.Content, a.needle) {
 			return []agent.Finding{{
 				Interceptor: "test-advisory-block",
 				Rule:        "review_advisory_rule",

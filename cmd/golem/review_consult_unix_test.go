@@ -131,6 +131,8 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 		h.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
 			agent.WithInterceptors(interceptor.Defaults()...))
 		h.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, consultJSON))
+		h.sess.lastGoal = "PRIVATE_CHAT_MARKER"
+		h.sess.reviewIntent = "Make addition work"
 
 		var out bytes.Buffer
 		dispatchSlash(t.Context(), &out, h.sess, "/review --with claude")
@@ -164,6 +166,9 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 
 		// Verify consultant stdin received the fenced diff and schema instruction, not prior history.
 		stdin := consultStdin(t, h.sess.consultants["claude"])
+		if strings.Contains(stdin, "PRIVATE_CHAT_MARKER") || !strings.Contains(stdin, "Make addition work") {
+			t.Fatal("consultant should receive only the edit intent alongside the diff")
+		}
 		if !strings.Contains(stdin, "<<<REVIEW_DIFF") || !strings.Contains(stdin, "return a - b") {
 			t.Fatalf("consultant stdin missing fenced diff:\n%s", stdin)
 		}
