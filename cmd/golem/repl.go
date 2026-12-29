@@ -309,6 +309,10 @@ type replSession struct {
 	// getenv resolves environment variables for session-scoped paths; nil
 	// selects os.Getenv via env().
 	getenv func(string) string
+
+	// structureGitPath overrides the host git executable used by /structure in
+	// tests; empty selects "git".
+	structureGitPath string
 }
 
 // env returns the session's environment lookup, defaulting to os.Getenv.
@@ -1779,6 +1783,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleAllowExec(ctx, out, sess, fields)
 	case "/git-context":
 		handleGitContext(ctx, out, sess, fields)
+	case "/structure":
+		handleStructure(ctx, out, sess, fields)
 	case "/compact":
 		handleCompact(ctx, out, sess, fields)
 	case "/think":
@@ -2332,6 +2338,8 @@ const golemHelp = `commands:
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
                  re-capture the repository snapshot (branch, status, recent commits) in the system prompt
+  /structure [base]
+                 show touched Go packages and import changes against base (default HEAD) and check optional .golem-structure.json rules
   /think [off|on|low|medium|high|default]
                  show or set reasoning control for the rest of this process
   /remember [--global] <text>
