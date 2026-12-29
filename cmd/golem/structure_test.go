@@ -188,6 +188,9 @@ func TestStructureDeltaRejectsBaseOptionInjectionAndBadUsage(t *testing.T) {
 		var out strings.Builder
 		dispatchSlash(t.Context(), &out, sess, "/structure "+base)
 		got := out.String()
+		if strings.HasPrefix(base, "-") && got != "structure: invalid base ref: ref must not start with '-'\n" {
+			t.Errorf("/structure %q = %q, want leading dash refusal", base, got)
+		}
 		if !strings.Contains(got, "structure: invalid base ref:") {
 			t.Errorf("/structure %q = %q, want invalid base ref refusal", base, got)
 		}
@@ -477,6 +480,145 @@ func TestStructureDeltaSkipsVendorTestdataWorktreesAndSymlinks(t *testing.T) {
 	if !strings.Contains(got, "no import-edge changes") {
 		t.Fatalf("skipped dirs/symlinks should produce no edge changes, got:\n%s", got)
 	}
+}
+
+func TestStructureDeltaSkipsCurrentGitlinks(t *testing.T) {
+	child := initStructureGitRepo(t, map[string]string{
+		"go.mod": "module example.com/dep\n",
+		"dep.go": "package dep\nimport \"net/http\"\n",
+	})
+	repo := initStructureGitRepo(t, map[string]string{
+		"app/go.mod":                "module example.com/app\n",
+		"app/main.go":               "package main\n",
+		"app/.golem-structure.json": `{"rules":[{"name":"no-http","from":"...","forbid":["net/http"]}]}`,
+	})
+	runGitForStructureTest(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "app/deps/child")
+	root := filepath.Join(repo, "app")
+	sess := &replSession{profile: golemruntime.ProfileInspect, root: root}
+	for _, state := range []string{"staged", "committed"} {
+		if state == "committed" {
+			runGitForStructureTest(t, repo, "commit", "-m", "add dependency")
+		}
+		var out strings.Builder
+		dispatchSlash(t.Context(), &out, sess, "/structure")
+		if got := out.String(); !strings.Contains(got, "no import-edge changes") || strings.Contains(got, "example.com/dep") {
+			t.Errorf("%s submodule contributed to the parent delta:\n%s", state, got)
+		}
+	}
+	// A normal, untracked sibling still belongs to the working tree.
+	writeStructureFiles(t, root, map[string]string{"deps/sibling/s.go": "package sibling\nimport \"fmt\"\n"})
+	var out strings.Builder
+	dispatchSlash(t.Context(), &out, sess, "/structure")
+	if got := out.String(); !strings.Contains(got, "+ example.com/app/deps/sibling -> fmt") || strings.Contains(got, "example.com/dep") {
+		t.Fatalf("unexpected sibling delta:\n%s", got)
+	}
+}
+
+func TestStructureDeltaModuleRelativeRules(t *testing.T) {
+	for _, rootMod := range []string{"", "example.com"} {
+		t.Run("root="+rootMod, func(t *testing.T) {
+			files := map[string]string{
+				"app/go.mod":          "module example.com/app\n",
+				"app/pkg/domain/d.go": "package domain\n",
+				"lib/go.mod":          "module example.com/app/lib\n",
+				"lib/pkg/ui/u.go":     "package ui\n",
+				".golem-structure.json": `{"rules":[
+					{"name":"domain-no-ui","from":"pkg/domain/...","forbid":["pkg/ui/..."],"include_tests":true},
+					{"name":"full","from":"example.com/app/pkg/domain","forbid":["example.com/app/lib/pkg/ui"]},
+					{"name":"wrong-parent","from":"...","forbid":["lib/pkg/ui/...","app/lib/pkg/ui/..."]}
+				]}`,
+			}
+			if rootMod != "" {
+				files["go.mod"] = "module " + rootMod + "\n"
+			}
+			repo := initStructureGitRepo(t, files)
+			writeStructureFiles(t, repo, map[string]string{
+				"app/pkg/domain/d.go":      "package domain\nimport (\"example.com/app/lib/pkg/ui\"; \"example.com/application/pkg/ui\")\n",
+				"app/pkg/domain/d_test.go": "package domain\nimport \"example.com/app/pkg/ui/testutil\"\n",
+			})
+			var out strings.Builder
+			dispatchSlash(t.Context(), &out, &replSession{root: repo}, "/structure")
+			got := out.String()
+			for _, want := range []string{
+				"layering violations (3):",
+				"[domain-no-ui] example.com/app/pkg/domain -> example.com/app/lib/pkg/ui\n",
+				"[domain-no-ui] example.com/app/pkg/domain -> example.com/app/pkg/ui/testutil [test-only]",
+				"[full] example.com/app/pkg/domain -> example.com/app/lib/pkg/ui\n",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestStructureDeltaTouchedPackagesWithoutImportChanges(t *testing.T) {
+	repo := initStructureGitRepo(t, map[string]string{
+		"go.mod":      "module example.com/app\n",
+		"a/a.go":      "package a\nconst N = 1\n",
+		"b/b.go":      "package b\n",
+		"stable/s.go": "package stable\n",
+	})
+	writeStructureFiles(t, repo, map[string]string{
+		"a/a.go":      "package a\nconst N = 2\n",
+		"c/c_test.go": "package c\n",
+		"c/c.go":      "package c\n",
+	})
+	if err := os.Remove(filepath.Join(repo, "b/b.go")); err != nil {
+		t.Fatal(err)
+	}
+	report, err := computeStructureDelta(t.Context(), repo, "HEAD", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := formatStructureDelta(report, 50)
+	if !strings.Contains(got, "touched packages (3):\n  example.com/app/a\n  example.com/app/b\n  example.com/app/c\n") ||
+		!strings.Contains(got, "no import-edge changes") || strings.Contains(got, "stable") {
+		t.Fatalf("unexpected touched packages:\n%s", got)
+	}
+	if bounded := formatStructureDelta(report, 2); !strings.Contains(bounded, "1 more touched package omitted") || strings.Contains(bounded, "example.com/app/c") {
+		t.Fatalf("unexpected truncation:\n%s", bounded)
+	}
+}
+
+func TestStructureDeltaReportsSkippedModules(t *testing.T) {
+	repo := initStructureGitRepo(t, map[string]string{
+		"go.mod":  "module example.com/app\n" + strings.Repeat(" ", structureMaxModFileBytes),
+		"main.go": "package main\n",
+	})
+	sess := &replSession{root: repo}
+	var out strings.Builder
+	dispatchSlash(t.Context(), &out, sess, "/structure")
+	for _, side := range []string{"base", "current"} {
+		if !strings.Contains(out.String(), side+": go.mod (exceeds 256 KiB size limit)") {
+			t.Errorf("missing %s module warning:\n%s", side, out.String())
+		}
+	}
+	writeStructureFiles(t, repo, map[string]string{"go.mod": "go 1.24\n"})
+	out.Reset()
+	dispatchSlash(t.Context(), &out, sess, "/structure")
+	if !strings.Contains(out.String(), "current: go.mod (module path unavailable)") {
+		t.Errorf("missing malformed module warning:\n%s", out.String())
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX read permissions required")
+		}
+		mod := filepath.Join(repo, "go.mod")
+		if err := os.Chmod(mod, 0); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := os.Open(mod); err == nil {
+			_ = f.Close()
+			t.Skip("test user can read mode 000 files")
+		}
+		var result strings.Builder
+		dispatchSlash(t.Context(), &result, sess, "/structure")
+		if !strings.Contains(result.String(), "current: go.mod (unreadable file)") {
+			t.Errorf("missing unreadable module warning:\n%s", result.String())
+		}
+	})
 }
 
 func TestStructureDeltaBoundsLargeOutputWithExactOmittedCounts(t *testing.T) {

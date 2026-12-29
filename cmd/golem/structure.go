@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -84,7 +86,7 @@ type layeringViolation struct {
 	TestOnly bool
 }
 
-// skippedGoFile records a Go file that could not be parsed or exceeded bounds.
+// skippedGoFile records a Go source or module file that could not be used.
 type skippedGoFile struct {
 	Side   string // "base" or "current"
 	Path   string
@@ -96,13 +98,17 @@ type parsedGoFile struct {
 	relDir  string
 	isTest  bool
 	imports []string
+	digest  [sha256.Size]byte
+}
+
+type structureFileState struct {
+	pkg    string
+	digest [sha256.Size]byte
 }
 
 type goTreeSnapshot struct {
-	goFileCount   int
-	packages      map[string]struct{}
-	rootModule    string
-	modules       map[string]string
+	files         map[string]structureFileState
+	modulePaths   map[string]bool
 	prodEdges     map[importEdge]struct{}
 	testOnlyEdges map[importEdge]struct{}
 	skipped       []skippedGoFile
@@ -114,6 +120,7 @@ type structureDeltaReport struct {
 	BaseRef         string
 	BaseOID         string
 	Unavailable     bool
+	TouchedPackages []string
 	AddedProd       []importEdge
 	RemovedProd     []importEdge
 	AddedTestOnly   []importEdge
@@ -192,6 +199,7 @@ var (
 	errStructureUnbornHead    = errors.New("repository has no commits yet")
 	errStructureGitTimedOut   = errors.New("git timed out")
 	errStructureBaseTreeLimit = errors.New("base tree exceeded file or byte safety cap")
+	errStructurePathLimit     = errors.New("tree exceeded file traversal safety cap")
 )
 
 func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (structureDeltaReport, error) {
@@ -219,8 +227,8 @@ func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (
 	if err != nil {
 		if hostgit.IsNotRepository(err) {
 			// A non-Go directory outside Git still reports unavailable cleanly.
-			currSnap, scanErr := scanCurrentGoTree(runCtx, rootFS)
-			if scanErr == nil && currSnap.goFileCount == 0 && len(currSnap.skipped) == 0 {
+			currSnap, scanErr := scanCurrentGoTree(runCtx, rootFS, nil)
+			if scanErr == nil && !currSnap.hasGoSources() {
 				return structureDeltaReport{BaseRef: baseRef, Unavailable: true}, nil
 			}
 		}
@@ -236,13 +244,16 @@ func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (
 	if err != nil {
 		return structureDeltaReport{}, err
 	}
-	currSnap, err := scanCurrentGoTree(runCtx, rootFS)
+	gitlinks, err := currentStructureGitlinks(runCtx, opts)
+	if err != nil {
+		return structureDeltaReport{}, err
+	}
+	currSnap, err := scanCurrentGoTree(runCtx, rootFS, gitlinks)
 	if err != nil {
 		return structureDeltaReport{}, err
 	}
 
-	if baseSnap.goFileCount == 0 && len(baseSnap.skipped) == 0 &&
-		currSnap.goFileCount == 0 && len(currSnap.skipped) == 0 {
+	if !baseSnap.hasGoSources() && !currSnap.hasGoSources() {
 		return structureDeltaReport{
 			BaseRef:     baseRef,
 			BaseOID:     baseOID,
@@ -256,13 +267,9 @@ func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (
 	removedTestOnly := diffEdgeSets(baseSnap.testOnlyEdges, currSnap.testOnlyEdges)
 
 	rulesState := loadStructureRules(rootFS)
-	rootMod := currSnap.rootModule
-	if rootMod == "" {
-		rootMod = baseSnap.rootModule
-	}
 	var violations []layeringViolation
 	if rulesState.Declared && rulesState.InvalidReason == "" {
-		violations = evaluateLayeringRules(rulesState.Rules, addedProd, addedTestOnly, rootMod)
+		violations = evaluateLayeringRules(rulesState.Rules, addedProd, addedTestOnly, currSnap.modulePaths)
 	}
 
 	skipped := make([]skippedGoFile, 0, len(baseSnap.skipped)+len(currSnap.skipped))
@@ -281,6 +288,7 @@ func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (
 	return structureDeltaReport{
 		BaseRef:         baseRef,
 		BaseOID:         baseOID,
+		TouchedPackages: touchedGoPackages(baseSnap, currSnap),
 		AddedProd:       addedProd,
 		RemovedProd:     removedProd,
 		AddedTestOnly:   addedTestOnly,
@@ -289,6 +297,29 @@ func computeStructureDelta(ctx context.Context, root, baseRef, gitPath string) (
 		Violations:      violations,
 		Skipped:         skipped,
 	}, nil
+}
+
+func (s *goTreeSnapshot) hasGoSources() bool {
+	return len(s.files) > 0 || slices.ContainsFunc(s.skipped, func(f skippedGoFile) bool {
+		return strings.HasSuffix(f.Path, ".go")
+	})
+}
+
+// Compare the same bytes we parsed, including edits outside the import block.
+// A module rename can change the package path without changing any Go bytes.
+func touchedGoPackages(base, current *goTreeSnapshot) []string {
+	touched := make(map[string]struct{})
+	for name, before := range base.files {
+		if after, ok := current.files[name]; !ok || after != before {
+			touched[before.pkg] = struct{}{}
+		}
+	}
+	for name, after := range current.files {
+		if before, ok := base.files[name]; !ok || before != after {
+			touched[after.pkg] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(touched))
 }
 
 func resolveStructureCommitOID(ctx context.Context, opts hostgit.CommandOptions, ref string) (string, error) {
@@ -369,68 +400,74 @@ type baseTreeEntry struct {
 	isMod   bool
 }
 
-func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID string) (*goTreeSnapshot, error) {
-	var entries []baseTreeEntry
-	visited := 0
-
-	err := hostgit.StreamWithInput(ctx, opts, nil, func(r io.Reader) error {
-		br := bufio.NewReader(r)
-		for {
-			rec, err := br.ReadString('\x00')
+// Both ls-tree and ls-files --stage use three metadata fields, a tab and a
+// NUL-terminated path. Keep paths relative to the selected workspace.
+func readStructurePaths(ctx context.Context, opts hostgit.CommandOptions, visit func(fields []string, name string) error, args ...string) error {
+	return hostgit.StreamWithInput(ctx, opts, nil, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, 64*1024)
+		for visited := 0; ; visited++ {
+			rec, err := br.ReadSlice(0)
+			if errors.Is(err, io.EOF) && len(rec) == 0 {
+				return nil
+			}
 			if err != nil {
-				if errors.Is(err, io.EOF) {
-					if rec != "" {
-						return errors.New("malformed ls-tree record: missing NUL terminator")
-					}
-					return nil
-				}
+				return fmt.Errorf("read git path record: %w", err)
+			}
+			if visited >= structureMaxVisitedEntries {
+				return errStructurePathLimit
+			}
+			meta, name, ok := strings.Cut(string(rec[:len(rec)-1]), "\t")
+			fields := strings.Fields(meta)
+			if !ok || name == "" || len(fields) != 3 {
+				return errors.New("malformed git path record")
+			}
+			if err := visit(fields, name); err != nil {
 				return err
 			}
-			rec = strings.TrimSuffix(rec, "\x00")
-			visited++
-			if visited > structureMaxVisitedEntries {
-				return errStructureBaseTreeLimit
-			}
-			meta, relPath, ok := strings.Cut(rec, "\t")
-			if !ok {
-				return errors.New("malformed ls-tree record")
-			}
-			parts := strings.Fields(meta)
-			if len(parts) != 3 {
-				return errors.New("malformed ls-tree metadata")
-			}
-			mode, objType, oid := parts[0], parts[1], parts[2]
-			// Regular files only; skip symlinks (120000), submodules (160000), and trees.
-			if objType != "blob" || (mode != "100644" && mode != "100755") {
-				continue
-			}
-			if !isStructureHexOID(oid) {
-				return errors.New("malformed ls-tree blob oid")
-			}
-			if shouldSkipStructureRelPath(relPath) {
-				continue
-			}
-			baseName := path.Base(relPath)
-			isMod := baseName == "go.mod"
-			if !isMod && !strings.HasSuffix(baseName, ".go") {
-				continue
-			}
-			entries = append(entries, baseTreeEntry{
-				relPath: path.Clean(relPath),
-				oid:     oid,
-				isMod:   isMod,
-			})
 		}
+	}, args...)
+}
+
+// Consult the current index, not the base revision. A submodule can be
+// staged for addition or replaced by ordinary files since the chosen base.
+func currentStructureGitlinks(ctx context.Context, opts hostgit.CommandOptions) (map[string]bool, error) {
+	links := make(map[string]bool)
+	err := readStructurePaths(ctx, opts, func(fields []string, name string) error {
+		if fields[0] == "160000" {
+			links[name] = true
+		}
+		return nil
+	}, "ls-files", "--stage", "--no-recurse-submodules", "-z", "--", ".")
+	return links, err
+}
+
+func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID string) (*goTreeSnapshot, error) {
+	var entries []baseTreeEntry
+	err := readStructurePaths(ctx, opts, func(fields []string, relPath string) error {
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		// Regular files only. Skip symlinks (120000), submodules (160000), and trees.
+		if objType != "blob" || (mode != "100644" && mode != "100755") {
+			return nil
+		}
+		if !isStructureHexOID(oid) {
+			return errors.New("malformed ls-tree blob oid")
+		}
+		if shouldSkipStructureRelPath(relPath) {
+			return nil
+		}
+		isMod := path.Base(relPath) == "go.mod"
+		if isMod || strings.HasSuffix(relPath, ".go") {
+			entries = append(entries, baseTreeEntry{relPath: path.Clean(relPath), oid: oid, isMod: isMod})
+		}
+		return nil
 	}, "ls-tree", "-r", "-z", baseOID, "--", ".")
 	if err != nil {
 		return nil, err
 	}
 
-	modules := make(map[string]string)
-	var files []parsedGoFile
-	var skipped []skippedGoFile
+	tree := structureTree{side: "base", modules: make(map[string]string)}
 	if len(entries) == 0 {
-		return buildGoTreeSnapshot(modules, files, skipped), nil
+		return tree.snapshot(), nil
 	}
 
 	var batchInput strings.Builder
@@ -450,7 +487,7 @@ func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID st
 			header = strings.TrimSuffix(header, "\n")
 			hParts := strings.Fields(header)
 			if len(hParts) == 2 && hParts[1] == "missing" {
-				skipped = append(skipped, skippedGoFile{Side: "base", Path: e.relPath, Reason: "object missing in base tree"})
+				tree.skip(e.relPath, "object missing in base tree")
 				continue
 			}
 			if len(hParts) != 3 || hParts[0] != e.oid || hParts[1] != "blob" {
@@ -472,9 +509,7 @@ func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID st
 				if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
 					return err
 				}
-				if !e.isMod {
-					skipped = append(skipped, skippedGoFile{Side: "base", Path: e.relPath, Reason: "exceeds 2 MiB size limit"})
-				}
+				tree.skip(e.relPath, structureSizeReason(e.isMod))
 				continue
 			}
 			buf := make([]byte, size)
@@ -485,31 +520,7 @@ func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID st
 			if err != nil || nl != '\n' {
 				return errors.New("malformed git cat-file --batch record terminator")
 			}
-			if e.isMod {
-				if modPath := parseGoModModulePath(buf); modPath != "" {
-					dir := path.Dir(e.relPath)
-					if dir == "." {
-						dir = ""
-					}
-					modules[dir] = modPath
-				}
-				continue
-			}
-			pkgName, imports, perr := parseGoFileImports(e.relPath, buf)
-			if perr != nil {
-				skipped = append(skipped, skippedGoFile{Side: "base", Path: e.relPath, Reason: "parse error"})
-				continue
-			}
-			relDir := path.Dir(e.relPath)
-			if relDir == "." {
-				relDir = ""
-			}
-			files = append(files, parsedGoFile{
-				relPath: e.relPath,
-				relDir:  relDir,
-				isTest:  isTestGoFile(e.relPath, pkgName),
-				imports: imports,
-			})
+			tree.add(e.relPath, buf)
 		}
 		return nil
 	}, "cat-file", "--batch")
@@ -517,13 +528,11 @@ func scanBaseGoTree(ctx context.Context, opts hostgit.CommandOptions, baseOID st
 		return nil, err
 	}
 
-	return buildGoTreeSnapshot(modules, files, skipped), nil
+	return tree.snapshot(), nil
 }
 
-func scanCurrentGoTree(ctx context.Context, rootFS *os.Root) (*goTreeSnapshot, error) {
-	modules := make(map[string]string)
-	var files []parsedGoFile
-	var skipped []skippedGoFile
+func scanCurrentGoTree(ctx context.Context, rootFS *os.Root, gitlinks map[string]bool) (*goTreeSnapshot, error) {
+	tree := structureTree{side: "current", modules: make(map[string]string)}
 	visited := 0
 
 	var walk func(relDir string, depth int) error
@@ -553,7 +562,7 @@ func scanCurrentGoTree(ctx context.Context, rootFS *os.Root) (*goTreeSnapshot, e
 			}
 			visited++
 			if visited > structureMaxVisitedEntries {
-				return errors.New("workspace exceeded file traversal safety cap")
+				return errStructurePathLimit
 			}
 			name := de.Name()
 			if de.Type()&os.ModeSymlink != 0 {
@@ -564,7 +573,7 @@ func scanCurrentGoTree(ctx context.Context, rootFS *os.Root) (*goTreeSnapshot, e
 				childRel = relDir + "/" + name
 			}
 			if de.IsDir() {
-				if shouldSkipStructureDir(name) {
+				if shouldSkipStructureDir(name) || gitlinks[childRel] {
 					continue
 				}
 				if err := walk(childRel, depth+1); err != nil {
@@ -585,34 +594,14 @@ func scanCurrentGoTree(ctx context.Context, rootFS *os.Root) (*goTreeSnapshot, e
 			}
 			data, tooLarge, rerr := readRootRegularFile(rootFS, childRel, limit)
 			if rerr != nil {
-				if !isMod {
-					skipped = append(skipped, skippedGoFile{Side: "current", Path: childRel, Reason: "unreadable file"})
-				}
+				tree.skip(childRel, "unreadable file")
 				continue
 			}
 			if tooLarge {
-				if !isMod {
-					skipped = append(skipped, skippedGoFile{Side: "current", Path: childRel, Reason: "exceeds 2 MiB size limit"})
-				}
+				tree.skip(childRel, structureSizeReason(isMod))
 				continue
 			}
-			if isMod {
-				if modPath := parseGoModModulePath(data); modPath != "" {
-					modules[relDir] = modPath
-				}
-				continue
-			}
-			pkgName, imports, perr := parseGoFileImports(childRel, data)
-			if perr != nil {
-				skipped = append(skipped, skippedGoFile{Side: "current", Path: childRel, Reason: "parse error"})
-				continue
-			}
-			files = append(files, parsedGoFile{
-				relPath: childRel,
-				relDir:  relDir,
-				isTest:  isTestGoFile(childRel, pkgName),
-				imports: imports,
-			})
+			tree.add(childRel, data)
 		}
 		return nil
 	}
@@ -620,7 +609,51 @@ func scanCurrentGoTree(ctx context.Context, rootFS *os.Root) (*goTreeSnapshot, e
 	if err := walk("", 0); err != nil {
 		return nil, err
 	}
-	return buildGoTreeSnapshot(modules, files, skipped), nil
+	return tree.snapshot(), nil
+}
+
+// Both scans use the same file handling. Resolve package paths only after
+// all go.mod files have been seen, regardless of directory or Git order.
+type structureTree struct {
+	side    string
+	modules map[string]string
+	files   []parsedGoFile
+	skipped []skippedGoFile
+}
+
+func (t *structureTree) skip(name, reason string) {
+	t.skipped = append(t.skipped, skippedGoFile{Side: t.side, Path: name, Reason: reason})
+}
+
+func structureSizeReason(isMod bool) string {
+	if isMod {
+		return "exceeds 256 KiB size limit"
+	}
+	return "exceeds 2 MiB size limit"
+}
+
+func (t *structureTree) add(name string, data []byte) {
+	dir := path.Dir(name)
+	if dir == "." {
+		dir = ""
+	}
+	if path.Base(name) == "go.mod" {
+		if mod := parseGoModModulePath(data); mod != "" {
+			t.modules[dir] = mod
+		} else {
+			t.skip(name, "module path unavailable")
+		}
+		return
+	}
+	pkg, imports, err := parseGoFileImports(name, data)
+	if err != nil {
+		t.skip(name, "parse error")
+		return
+	}
+	t.files = append(t.files, parsedGoFile{
+		relPath: name, relDir: dir, isTest: isTestGoFile(name, pkg),
+		imports: imports, digest: sha256.Sum256(data),
+	})
 }
 
 func readRootRegularFile(rootFS *os.Root, relPath string, maxBytes int64) (data []byte, tooLarge bool, err error) {
@@ -815,20 +848,21 @@ func resolveGoPackagePath(relDir string, modules map[string]string) string {
 	return bestMod + "/" + sub
 }
 
-func buildGoTreeSnapshot(modules map[string]string, files []parsedGoFile, skipped []skippedGoFile) *goTreeSnapshot {
+func (t *structureTree) snapshot() *goTreeSnapshot {
 	snap := &goTreeSnapshot{
-		goFileCount:   len(files),
-		packages:      make(map[string]struct{}),
-		rootModule:    modules[""],
-		modules:       modules,
+		files:         make(map[string]structureFileState, len(t.files)),
+		modulePaths:   make(map[string]bool, len(t.modules)),
 		prodEdges:     make(map[importEdge]struct{}),
 		testOnlyEdges: make(map[importEdge]struct{}),
-		skipped:       skipped,
+		skipped:       t.skipped,
+	}
+	for _, mod := range t.modules {
+		snap.modulePaths[mod] = true
 	}
 	testRaw := make(map[importEdge]struct{})
-	for _, f := range files {
-		pkgPath := resolveGoPackagePath(f.relDir, modules)
-		snap.packages[pkgPath] = struct{}{}
+	for _, f := range t.files {
+		pkgPath := resolveGoPackagePath(f.relDir, t.modules)
+		snap.files[f.relPath] = structureFileState{pkg: pkgPath, digest: f.digest}
 		for _, imp := range f.imports {
 			edge := importEdge{From: pkgPath, To: imp}
 			if f.isTest {
@@ -1009,18 +1043,20 @@ func isSafeSingleLine(s string) bool {
 	return true
 }
 
-func evaluateLayeringRules(rules []structureRule, addedProd, addedTestOnly []importEdge, rootModule string) []layeringViolation {
+func evaluateLayeringRules(rules []structureRule, addedProd, addedTestOnly []importEdge, modulePaths map[string]bool) []layeringViolation {
 	var violations []layeringViolation
 	checkEdge := func(edge importEdge, testOnly bool) {
+		from := moduleRelativePackage(edge.From, modulePaths)
+		to := moduleRelativePackage(edge.To, modulePaths)
 		for _, rule := range rules {
 			if testOnly && !rule.IncludeTests {
 				continue
 			}
-			if !matchesLayerPattern(rule.From, edge.From, rootModule) {
+			if !matchesLayerPattern(rule.From, edge.From, from) {
 				continue
 			}
 			for _, forbid := range rule.Forbid {
-				if matchesLayerPattern(forbid, edge.To, rootModule) {
+				if matchesLayerPattern(forbid, edge.To, to) {
 					violations = append(violations, layeringViolation{
 						RuleName: rule.Name,
 						Reason:   rule.Reason,
@@ -1053,30 +1089,31 @@ func evaluateLayeringRules(rules []structureRule, addedProd, addedTestOnly []imp
 	return violations
 }
 
-// matchesLayerPattern matches a Go package pattern ("pkg", "pkg/...", or "...")
-// against a canonical package import path and, when fullPkg resides inside
-// rootModule, against its module-relative path as well.
-func matchesLayerPattern(pattern, fullPkg, rootModule string) bool {
+// Resolve the two endpoints independently. An import can cross workspace
+// modules, and a nested module takes precedence over its parent.
+func moduleRelativePackage(pkg string, modulePaths map[string]bool) string {
+	if modulePaths[pkg] {
+		return "."
+	}
+	for prefix := pkg; ; {
+		i := strings.LastIndexByte(prefix, '/')
+		if i < 0 {
+			return ""
+		}
+		prefix = prefix[:i]
+		if modulePaths[prefix] {
+			return pkg[i+1:]
+		}
+	}
+}
+
+func matchesLayerPattern(pattern, fullPkg, relativePkg string) bool {
 	norm := strings.TrimPrefix(pattern, "./")
 	if norm == "" {
 		norm = "."
 	}
-	if matchSingleLayerPattern(norm, fullPkg) {
-		return true
-	}
-	if rootModule == "" {
-		return false
-	}
-	var relPkg string
-	switch {
-	case fullPkg == rootModule:
-		relPkg = "."
-	case strings.HasPrefix(fullPkg, rootModule+"/"):
-		relPkg = strings.TrimPrefix(fullPkg, rootModule+"/")
-	default:
-		return false
-	}
-	return matchSingleLayerPattern(norm, relPkg)
+	return matchSingleLayerPattern(norm, fullPkg) ||
+		(relativePkg != "" && matchSingleLayerPattern(norm, relativePkg))
 }
 
 func matchSingleLayerPattern(pattern, candidate string) bool {
@@ -1124,6 +1161,17 @@ func formatStructureDelta(r structureDeltaReport, maxItems int) string {
 			len(r.Violations), pluralNoun(len(r.Violations), "violation", "violations"),
 			len(r.RulesState.Rules), pluralNoun(len(r.RulesState.Rules), "rule", "rules"),
 			r.RulesState.Source)
+	}
+
+	if total := len(r.TouchedPackages); total > 0 {
+		fmt.Fprintf(&b, "\ntouched packages (%d):\n", total)
+		shown := min(total, maxItems)
+		for _, pkg := range r.TouchedPackages[:shown] {
+			fmt.Fprintf(&b, "  %s\n", truncateMessage(screenedField(pkg)))
+		}
+		if omitted := total - shown; omitted > 0 {
+			fmt.Fprintf(&b, "  ... %d more touched %s omitted\n", omitted, pluralNoun(omitted, "package", "packages"))
+		}
 	}
 
 	writeEdgeSection(&b, "added production edges", "+", "", r.AddedProd, maxItems)
@@ -1206,6 +1254,9 @@ func structureFailureText(ctx context.Context, baseRef string, err error) string
 	}
 	if errors.Is(err, errStructureBaseTreeLimit) {
 		return "base revision exceeded safety bounds for in-process parsing"
+	}
+	if errors.Is(err, errStructurePathLimit) {
+		return "workspace exceeded file traversal safety cap"
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return "git is unavailable"

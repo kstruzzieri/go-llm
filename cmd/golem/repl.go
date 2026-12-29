@@ -2299,7 +2299,7 @@ const golemHelp = `commands:
   /git-context refresh
                  re-capture the repository snapshot (branch, status, recent commits) in the system prompt
   /structure [base]
-                 show the Go package import-edge delta against base (default HEAD) from in-process AST parsing and check optional .golem-structure.json rules
+                 show touched Go packages and import changes against base (default HEAD) and check optional .golem-structure.json rules
   /think [off|on|low|medium|high|default]
                  show or set reasoning control for the rest of this process
   /remember [--global] <text>
