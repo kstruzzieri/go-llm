@@ -1563,6 +1563,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleUse(ctx, out, sess, fields)
 	case "/escalate":
 		handleEscalate(ctx, out, sess, line)
+	case "/review":
+		handleReview(ctx, out, sess, line)
 	case "/profile":
 		handleProfileDisambiguation(out)
 	case "/status":
@@ -2261,6 +2263,8 @@ const golemHelp = `commands:
                  list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /escalate [profile-id] [prompt...]
                  run one tool-capable turn against an escalation Model Profile (or golem.escalation_profile) with a bounded handoff and return to the primary profile
+  /review [--with <consultant>] [--no-self-review] [target]
+                 run an isolated read-only structured code review (zero prior history; optional --with consultant comparison by location) and stage the result for the next goal
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants
