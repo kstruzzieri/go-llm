@@ -127,8 +127,12 @@ func verifyDecisionTip(ctx context.Context, raw []byte, workspace string, verifi
 	canonical, err := signing.MarshalCanonical(doc)
 	b := doc.Body
 	if err != nil || !bytes.Equal(raw, canonical) || b.Sequence < 0 || !isLowerHex64(b.Digest) ||
-		(b.Sequence == 0) != (b.Digest == DecisionLedgerGenesisDigest) || b.Workspace != workspace || b.Agent != verifier.KeyID() {
+		(b.Sequence == 0) != (b.Digest == DecisionLedgerGenesisDigest) || b.Workspace != workspace ||
+		!isLowerHex64(b.Agent) || doc.Signature.KeyID != b.Agent {
 		return decisionTip{}, errInvalidDecisionCheckpoint
+	}
+	if b.Agent != verifier.KeyID() || doc.Signature.Alg != verifier.Algorithm() {
+		return decisionTip{}, fmt.Errorf("%w: %w", errInvalidDecisionCheckpoint, signing.ErrKeyMismatch)
 	}
 	payload, err := signing.MarshalCanonical(b)
 	if err != nil {

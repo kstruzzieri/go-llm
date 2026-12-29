@@ -179,6 +179,9 @@ func openDecisionLedgerLocked(ctx context.Context, getenv func(string) string, c
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", decisionLedgerSchemaVersion)); err != nil {
 			return fail(err)
 		}
+		if err := memory.SecureResolvedDBFiles(disk); err != nil {
+			return fail(err)
+		}
 	}
 	return s, nil
 }

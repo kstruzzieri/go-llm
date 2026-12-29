@@ -97,6 +97,9 @@ func auditDecisionCheckpoint(ctx context.Context, root string, getenv func(strin
 	if ctx.Err() != nil {
 		return unavailable()
 	}
+	if errors.Is(err, signing.ErrKeyMismatch) {
+		return fail("incomplete", "decisions-key", "Trusted decision ledger verifier is unavailable or mismatched.")
+	}
 	if err != nil {
 		return fail("violation", "decision-checkpoint-invalid", "Decision checkpoint signature or workspace binding is invalid.")
 	}

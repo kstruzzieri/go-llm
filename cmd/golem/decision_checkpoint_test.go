@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 type checkpointFixture struct {
@@ -298,4 +300,58 @@ func TestDecisionCheckpointWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.audit(t, "valid", "")
+}
+
+func TestDecisionCheckpointKeyMismatchAndV1UpgradePermissions(t *testing.T) {
+	t.Run("mismatched_key_reports_incomplete_decisions_key", func(t *testing.T) {
+		f, s := newCheckpointFixture(t)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(f.data, "golem", "signing", "agent-ed25519.pem")
+		if err := os.Remove(keyPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := signing.LoadOrCreateEd25519(keyPath); err != nil {
+			t.Fatal(err)
+		}
+		f.audit(t, "incomplete", "decisions-key")
+		f.refuseReopen(t)
+	})
+
+	t.Run("v1_upgrade_hardens_sidecars", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file mode check")
+		}
+		f, s := newCheckpointFixture(t)
+		if err := appendTestDecision(t.Context(), s, "legacy"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(t.Context(), "PRAGMA user_version = 1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(f.file); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := f.open(t)
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			info, err := os.Lstat(f.db + suffix)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got&0o077 != 0 {
+				t.Fatalf("%s mode = %04o, want owner-only", f.db+suffix, got)
+			}
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.audit(t, "valid", "")
+	})
 }
