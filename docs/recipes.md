@@ -210,7 +210,7 @@ prefix matches. Suggestions never execute automatically.
 
 ```text
 recipes: /tmp/example-config/go-llm/commands
-  /review <target> [focus] - Review a change for actionable defects.
+  /review-change <target> [focus] - Review a change for actionable defects.
   /summary <path> - Summarize a markdown file.
 ```
 

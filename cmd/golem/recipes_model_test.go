@@ -26,7 +26,7 @@ import (
 func installModelRecipe(sess *replSession, hint *recipe.ModelHint) {
 	r := reviewRecipe()
 	r.ModelHint = hint
-	sess.recipes = map[string]recipe.Recipe{"review": r}
+	sess.recipes = map[string]recipe.Recipe{"review-change": r}
 }
 
 func TestRecipeModelOneTurn(t *testing.T) {
@@ -34,7 +34,7 @@ func TestRecipeModelOneTurn(t *testing.T) {
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
 		before := snapshotModelTuple(sess).withoutTurnState()
-		src := newCountingSource(sess, "/review \"Project A\"\nnext goal\n")
+		src := newCountingSource(sess, "/review-change \"Project A\"\nnext goal\n")
 		var out strings.Builder
 		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 			t.Fatal(err)
@@ -89,12 +89,12 @@ func TestRecipeModelAdvisoryLookup(t *testing.T) {
 					cfg.Models["swap"] = m
 				}
 				installModelRecipe(sess, &tc.hint)
-				src := newCountingSource(sess, "/review project\n")
+				src := newCountingSource(sess, "/review-change project\n")
 				var out strings.Builder
 				if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 					t.Fatal(err)
 				}
-				want := "recipes: /review: model hint " + tc.want + " unavailable; using current model\n"
+				want := "recipes: /review-change: model hint " + tc.want + " unavailable; using current model\n"
 				if strings.Count(out.String(), want) != 1 {
 					t.Fatalf("missing exact advisory notice %q: %s", want, out.String())
 				}
@@ -113,7 +113,7 @@ func TestRecipeModelConsentRefusal(t *testing.T) {
 			fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 				installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
 				before := snapshotModelTuple(sess).withoutTurnState()
-				src := newCountingSource(sess, "/review project\n"+answer+"\nnext goal\n")
+				src := newCountingSource(sess, "/review-change project\n"+answer+"\nnext goal\n")
 				var out strings.Builder
 				if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 					t.Fatal(err)
@@ -146,7 +146,7 @@ func TestRecipeModelConsentSectionWriteFailureEndsTheREPL(t *testing.T) {
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
 		before := snapshotModelTuple(sess).withoutTurnState()
-		src := newCountingSource(sess, "/review project\nyes\nnext goal\n")
+		src := newCountingSource(sess, "/review-change project\nyes\nnext goal\n")
 		sess.destAdmission.setReplOut(failWriter{})
 		err := runREPL(t.Context(), src, io.Discard, nil, sess)
 		checkREPLEndedUnshown(t, err, src, 0, "yes")
@@ -185,7 +185,7 @@ func TestRecipeModelStrictShortcut(t *testing.T) {
 				tc.mutate(sess)
 				before := snapshotModelTuple(sess)
 				requests := fx.primary.requests() + fx.alt.requests()
-				restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "agent"}})
+				restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "agent"}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -217,7 +217,7 @@ func TestRecipeModelThinkingBudgetTraceAndPressure(t *testing.T) {
 		sess.obs = obs
 		before := snapshotModelTuple(sess).withoutTurnState()
 		var out strings.Builder
-		res, err := runOnceWithRecipeHint(t.Context(), &out, nil, sess, interceptorScoredGoal, nil, &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+		res, err := runOnceWithRecipeHint(t.Context(), &out, nil, sess, interceptorScoredGoal, nil, &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 		if err != nil || res.Answer != "alt answer" || res.Risk == nil || res.Risk.Score != 10 {
 			t.Fatalf("hint turn %+v %v", res, err)
 		}
@@ -317,19 +317,19 @@ func TestRecipeModelSelectionSequences(t *testing.T) {
 				}
 				installModelRecipe(sess, hint)
 				if mode == "slash-like" {
-					r := sess.recipes["review"]
+					r := sess.recipes["review-change"]
 					r.Goal = "/model set weak"
 					r.Context = ""
-					sess.recipes["review"] = r
+					sess.recipes["review-change"] = r
 				}
 				before := snapshotModelTuple(sess).withoutTurnState()
-				script := "/review project\nnext goal\n"
+				script := "/review-change project\nnext goal\n"
 				if mode == "two hints" {
 					r := reviewRecipe()
 					r.Name = "second"
 					r.ModelHint = &recipe.ModelHint{Role: "agentb"}
 					sess.recipes["second"] = r
-					script = "/review project\n/second other\nnext goal\n"
+					script = "/review-change project\n/second other\nnext goal\n"
 				}
 				src := newCountingSource(sess, script)
 				if err := runREPL(t.Context(), src, io.Discard, nil, sess); err != nil {
@@ -337,7 +337,7 @@ func TestRecipeModelSelectionSequences(t *testing.T) {
 				}
 				after := snapshotModelTuple(sess).withoutTurnState()
 				if mode == "persistent" {
-					if !strings.Contains(after.history, "Review project.") || strings.Contains(after.history, "/review") {
+					if !strings.Contains(after.history, "Review project.") || strings.Contains(after.history, "/review-change") {
 						t.Fatalf("persisted history %s", after.history)
 					}
 					before.history = after.history
@@ -389,7 +389,7 @@ func TestRecipeModelPreparationFailureAndCancellation(t *testing.T) {
 					sess.runtime = nil
 					role = "missing"
 				}
-				restore, err := applyRecipeModelHint(ctx, io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: role}})
+				restore, err := applyRecipeModelHint(ctx, io.Discard, sess, recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: role}})
 				sess.runtime = rt
 				if restore != nil || !errors.Is(err, errRecipeHintRefused) {
 					t.Fatalf("preparation refusal %v restore %v", err, restore != nil)
@@ -452,7 +452,7 @@ func TestRecipeModelRestorationFailureStopsREPL(t *testing.T) {
 						t.Error(err)
 					}
 				}}
-				src := newCountingSource(sess, "/review "+goal+"\nnext goal\n")
+				src := newCountingSource(sess, "/review-change "+goal+"\nnext goal\n")
 				err := runREPL(t.Context(), src, out, nil, sess)
 				var restore *modelRestoreError
 				if !errors.Is(err, errModelRestoreFailed) || !errors.Is(err, golemruntime.ErrClosed) || !errors.As(err, &restore) {
@@ -491,12 +491,12 @@ func TestRecipeModelMissingDefaultDoesNotSelectEmptyRole(t *testing.T) {
 		cfg := sess.selection.effective.Config()
 		cfg.Models[""] = cfg.Models["swap"]
 		installModelRecipe(sess, &recipe.ModelHint{UseCase: "unconfigured"})
-		src := newCountingSource(sess, "/review project\n")
+		src := newCountingSource(sess, "/review-change project\n")
 		var out strings.Builder
 		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 			t.Fatal(err)
 		}
-		const want = "recipes: /review: model hint use_case \"unconfigured\" unavailable; using current model\n"
+		const want = "recipes: /review-change: model hint use_case \"unconfigured\" unavailable; using current model\n"
 		if strings.Count(out.String(), want) != 1 || fx.alt.chats.Load() != 0 || fx.primary.chats.Load() != 1 {
 			t.Fatalf("missing exact default selected empty role: %s", out.String())
 		}
@@ -521,7 +521,7 @@ func TestRecipeModelInterruptRestores(t *testing.T) {
 			fx.withSession(t, []string{"-think", "high", "-output-reserve", "1024"}, func(t *testing.T, sess *replSession) {
 				installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
 				before := snapshotModelTuple(sess).withoutTurnState()
-				src := newCountingSource(sess, "/review project\nnext goal\n")
+				src := newCountingSource(sess, "/review-change project\nnext goal\n")
 				interrupts := make(chan struct{}, 1)
 				done := make(chan error, 1)
 				var out strings.Builder
@@ -586,7 +586,7 @@ func TestRecipeModelDispatchWholeTurn(t *testing.T) {
 				before := snapshotModelTuple(sess).withoutTurnState()
 				beforeCanary := sess.canary
 				grantEntries := maps.Clone(sess.grants.keys)
-				res, err := runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, interceptorScoredGoal, nil, &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+				res, err := runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, interceptorScoredGoal, nil, &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 				if err != nil || res.Answer != "alt answer" || parentSteps.Load() != 2 {
 					t.Fatalf("multi-step parent %+v %v steps %d", res, err, parentSteps.Load())
 				}
@@ -647,7 +647,7 @@ func TestRecipeModelProviderAndCanaryFailure(t *testing.T) {
 			fx.withSession(t, []string{"-interceptors"}, func(t *testing.T, sess *replSession) {
 				installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
 				before := snapshotModelTuple(sess).withoutTurnState()
-				src := newCountingSource(sess, "/review project\nnext goal\n")
+				src := newCountingSource(sess, "/review-change project\nnext goal\n")
 				if err := runREPL(t.Context(), src, io.Discard, nil, sess); err != nil {
 					t.Fatal(err)
 				}
@@ -704,7 +704,7 @@ func TestRecipeModelPreRunFailuresRestore(t *testing.T) {
 					ctx = c
 				}
 				var out strings.Builder
-				_, err := runOnceWithRecipeHint(ctx, &out, nil, sess, "review project", nil, &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+				_, err := runOnceWithRecipeHint(ctx, &out, nil, sess, "review project", nil, &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 				if mode == "journal" && !errors.Is(err, sentinel) {
 					t.Fatalf("journal cause %v", err)
 				}
@@ -755,7 +755,7 @@ func TestRecipeModelCurrentSystemAndTrustedContext(t *testing.T) {
 		slash(t, sess, "/trust "+trustFixtureDigest(t, sess.root))
 		writeTrustDocument(t, sess.root, "updated recipe project guidance")
 		slash(t, sess, "/trust "+trustFixtureDigest(t, sess.root))
-		_, err = runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, "review", nil, &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+		_, err = runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, "review", nil, &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -769,7 +769,7 @@ func TestRecipeModelCurrentSystemAndTrustedContext(t *testing.T) {
 		}
 		// The restoration must read the current system even when a legitimate
 		// publication changes it after the saved model tuple was captured.
-		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -797,14 +797,14 @@ func TestRecipeModelHintConsumedOnEarlyExit(t *testing.T) {
 					role = "agent"
 				}
 				installModelRecipe(sess, &recipe.ModelHint{Role: role})
-				script := "/review project\n"
+				script := "/review-change project\n"
 				if mode == "utf8" || mode == "size" {
-					r := sess.recipes["review"]
+					r := sess.recipes["review-change"]
 					r.Goal = string([]byte{0xff})
 					if mode == "size" {
 						r.Goal = strings.Repeat("x", maxGoalBytes+1)
 					}
-					sess.recipes["review"] = r
+					sess.recipes["review-change"] = r
 				}
 				if mode == "admission" || mode == "shortcut revoked consent" {
 					route, err := providerbootstrap.PlanRoleRoute(sess.selection.effective.Config(), "cloudrole", "agent")
@@ -878,7 +878,7 @@ func TestRecipeModelMetadataFollowsConsent(t *testing.T) {
 				observed := &recipeObservedModels{capChecker: sess.selection.models}
 				sess.selection.models = observed
 				installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
-				counted := newCountingSource(sess, "/review project\n"+answer+"\n")
+				counted := newCountingSource(sess, "/review-change project\n"+answer+"\n")
 				src := recipeConsentSource{lineSource: counted, beforeAnswer: func() {
 					if observed.lookups != 0 {
 						t.Errorf("candidate metadata before consent: %d", observed.lookups)
@@ -932,7 +932,7 @@ func TestRecipeModelSealTurnRestoration(t *testing.T) {
 				done := make(chan error, 1)
 				var out strings.Builder
 				go func() {
-					_, err := runOnceWithRecipeHint(t.Context(), &out, interrupts, sess, "review project", nil, &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+					_, err := runOnceWithRecipeHint(t.Context(), &out, interrupts, sess, "review project", nil, &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 					done <- err
 				}()
 				if mode != "storage failure" {
@@ -991,7 +991,7 @@ func TestRecipeModelActualFallbackRoute(t *testing.T) {
 				if arm == "use_case" {
 					hint = recipe.ModelHint{UseCase: "code-review"}
 				}
-				result, err := runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, "review fallback", nil, &recipeInvocationHint{command: "/review", hint: hint})
+				result, err := runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, "review fallback", nil, &recipeInvocationHint{command: "/review-change", hint: hint})
 				if err != nil || result.Answer != "primary answer" || len(result.Steps) != 1 {
 					t.Fatalf("hinted fallback %+v: %v", result, err)
 				}
@@ -1024,7 +1024,7 @@ func TestRecipeModelUseCaseFallbackResolves(t *testing.T) {
 		cfg := sess.selection.effective.Config()
 		cfg.Defaults["reasoning"] = "swap"
 		installModelRecipe(sess, &recipe.ModelHint{UseCase: "planning"})
-		src := newCountingSource(sess, "/review project\n")
+		src := newCountingSource(sess, "/review-change project\n")
 		var out strings.Builder
 		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 			t.Fatal(err)
@@ -1049,7 +1049,7 @@ func TestRecipeSuccessWithWarnings(t *testing.T) {
 	fx.addRoles(t, `"swapfb": {"name": "alt-model", "provider": "alt", "type": "dense", "context_window": 16384, "think_mode": "none", "capabilities": ["chat", "generate", "stream", "tool_call"], "fallbacks": ["weak"]}`)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		installModelRecipe(sess, &recipe.ModelHint{Role: "swapfb"})
-		src := newCountingSource(sess, "/review project\n")
+		src := newCountingSource(sess, "/review-change project\n")
 		var out strings.Builder
 		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 			t.Fatal(err)
@@ -1076,7 +1076,7 @@ func TestRecipeRefusedGrantLineAfterDiagnostic(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
-		src := newCountingSource(sess, "/review project\nyes\n")
+		src := newCountingSource(sess, "/review-change project\nyes\n")
 		var out strings.Builder
 		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 			t.Fatal(err)
@@ -1106,7 +1106,7 @@ func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
 		}
 		_ = closed.Close()
 		sess.destAdmission.setReplOut(closed)
-		src := newCountingSource(sess, "/review project\nyes\nhello\n")
+		src := newCountingSource(sess, "/review-change project\nyes\nhello\n")
 		var out strings.Builder
 		err = runREPL(t.Context(), src, &out, nil, sess)
 		checkREPLEndedUnshown(t, err, src, 0, "yes")

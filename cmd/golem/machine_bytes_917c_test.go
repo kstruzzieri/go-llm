@@ -576,7 +576,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			fx.withSession(t, []string{"-interceptors"}, func(t *testing.T, sess *replSession) {
 				installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
 				out := &recipeAfterRunWriter{match: "done", after: func() { _ = sess.runtime.Close() }}
-				err = runREPL(t.Context(), newCountingSource(sess, "/review project\nnext goal\n"), out, nil, sess)
+				err = runREPL(t.Context(), newCountingSource(sess, "/review-change project\nnext goal\n"), out, nil, sess)
 			})
 			return err
 		}},
