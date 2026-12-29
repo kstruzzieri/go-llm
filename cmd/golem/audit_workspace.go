@@ -73,15 +73,20 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 	if err := store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return auditStoreReadFailure(store.dbPath, err)
 	}
-	if version != 3 {
+	if version != 3 && version != checkpointSchemaVersion {
 		return fail("incomplete", "workspace-schema", store.dbPath, "Workspace evidence schema is unsigned or unsupported.")
 	}
+	hasApprovals := version >= 4
 	// Validate the whole supported schema even when every ledger is empty.
-	for _, query := range []string{
+	schemaQueries := []string{
 		`SELECT id,created_at,goal,state FROM checkpoints LIMIT 0`,
 		`SELECT id,checkpoint_id,path,prior_content,prior_hash,existed,after_hash,summary,at,applied,restored,after_mode,forward_mutation_id,inverse_mutation_id FROM checkpoint_files LIMIT 0`,
 		`SELECT sequence,mutation_id,intent_json,applied_json FROM mutation_receipts LIMIT 0`,
-	} {
+	}
+	if hasApprovals {
+		schemaQueries = append(schemaQueries, `SELECT mutation_id,approval_json FROM mutation_approvals LIMIT 0`)
+	}
+	for _, query := range schemaQueries {
 		rows, err := store.db.QueryContext(ctx, query)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -108,6 +113,18 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 	}
 	if invalid {
 		return fail("violation", "workspace-schema", store.dbPath, "Required workspace evidence structure is invalid.")
+	}
+	if hasApprovals {
+		var badApprovals bool
+		err := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mutation_approvals WHERE typeof(mutation_id)!='text' OR approval_json IS NULL)
+ OR EXISTS(SELECT 1 FROM mutation_approvals GROUP BY mutation_id HAVING COUNT(*)>1)
+ OR EXISTS(SELECT 1 FROM mutation_approvals a LEFT JOIN mutation_receipts r ON r.mutation_id=a.mutation_id WHERE r.mutation_id IS NULL)`).Scan(&badApprovals)
+		if err != nil {
+			return auditStoreReadFailure(store.dbPath, err)
+		}
+		if badApprovals {
+			return fail("violation", "approval-binding", store.dbPath, "Mutation approval provenance does not bind retained receipt.")
+		}
 	}
 	incomplete := func(code, target, message string) {
 		result.outcome = "incomplete"
@@ -145,6 +162,20 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 				return fail("incomplete", "workspace-key", key, "Trusted workspace verifier is unavailable or mismatched.")
 			}
 		}
+		var approvals map[string]checkpointApproval
+		if hasApprovals {
+			ids := make([]string, len(entries))
+			for i, entry := range entries {
+				ids[i] = entry.mutationID
+			}
+			approvals, err = store.loadApprovals(ctx, ids)
+			if err != nil {
+				if ctx.Err() != nil {
+					return auditStoreReadFailure(store.dbPath, err)
+				}
+				return evidenceFailure(err, "approval-invalid", store.dbPath, "Retained mutation approval provenance is invalid.")
+			}
+		}
 		for _, entry := range entries {
 			if entry.intent.Body.AgentID != verifier.KeyID() || entry.intent.Signature.Alg != verifier.Algorithm() {
 				return fail("incomplete", "workspace-key", entry.mutationID, "Trusted workspace verifier is unavailable or mismatched.")
@@ -157,6 +188,23 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 			if body.WorkspaceHash != store.workspaceHash {
 				return fail("violation", "receipt-binding", entry.mutationID, "Receipt identity or lineage does not bind retained evidence.")
 			}
+			approvalMode := "unknown"
+			if approvalEntry, ok := approvals[entry.mutationID]; ok {
+				if approvalEntry.approval.Body.AgentID != verifier.KeyID() || approvalEntry.approval.Signature.Alg != verifier.Algorithm() {
+					return fail("incomplete", "workspace-key", entry.mutationID, "Trusted workspace verifier is unavailable or mismatched.")
+				}
+				if err := agenttools.VerifyMutationApproval(ctx, verifier, approvalEntry.approval); err != nil {
+					return fail("violation", "approval-invalid", entry.mutationID, "Retained mutation approval provenance is invalid.")
+				}
+				if err := agenttools.BindMutationApproval(intent, approvalEntry.approval); err != nil {
+					return fail("violation", "approval-binding", entry.mutationID, "Mutation approval provenance does not bind retained receipt.")
+				}
+				approvalMode = approvalEntry.approval.Body.ApprovalMode
+			}
+			if result.approvalModes == nil {
+				result.approvalModes = make(map[string]int64)
+			}
+			result.approvalModes[approvalMode]++
 			if body.UndoOf != "" {
 				original, err := store.loadReceipt(ctx, body.UndoOf)
 				if err != nil {

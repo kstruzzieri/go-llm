@@ -261,3 +261,40 @@ func (a *headlessApprover) ApproveKeyed(ctx context.Context, call provider.ToolC
 	// record and the tool-result event.
 	return agent.ApprovalDecision{Approved: a.allow.authorized(call.Function.Name)}, nil
 }
+
+// trackedHeadlessApprover wraps a headlessApprover for one turn so approved
+// write calls record headless_allow_tool provenance on the turn's checkpoint
+// journal without mutating the shared headlessApprover (ADR 0005).
+type trackedHeadlessApprover struct {
+	inner      *headlessApprover
+	onDecision func(ctx context.Context, ev approvalEvent)
+}
+
+var (
+	_ agent.Approver      = (*trackedHeadlessApprover)(nil)
+	_ agent.KeyedApprover = (*trackedHeadlessApprover)(nil)
+)
+
+func (a *trackedHeadlessApprover) Approve(ctx context.Context, call provider.ToolCall, preview string) (bool, error) {
+	d, err := a.ApproveKeyed(ctx, call, preview, "")
+	return d.Approved, err
+}
+
+func (a *trackedHeadlessApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall, preview, key string) (agent.ApprovalDecision, error) {
+	d, err := a.inner.ApproveKeyed(ctx, call, preview, key)
+	if err != nil {
+		return d, err
+	}
+	if a.onDecision != nil {
+		mode := ""
+		if d.Approved && (call.Function.Name == "write_file" || call.Function.Name == "edit_file") {
+			mode = agenttools.ApprovalModeHeadlessAllowTool
+		}
+		a.onDecision(ctx, approvalEvent{
+			Call:         call,
+			Approved:     d.Approved,
+			ApprovalMode: mode,
+		})
+	}
+	return d, nil
+}

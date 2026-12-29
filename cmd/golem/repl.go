@@ -211,6 +211,7 @@ type replSession struct {
 	advisory          *agent.Advisory
 	journal           *checkpointJournal // nil unless writes or /rewind opened the store
 	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
+	changes           *sessionChangeTracker
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -316,6 +317,23 @@ func (s *replSession) env() func(string) string {
 		return s.getenv
 	}
 	return os.Getenv
+}
+
+func (s *replSession) changeTracker() *sessionChangeTracker {
+	if s == nil {
+		return nil
+	}
+	if s.changes == nil {
+		s.changes = newSessionChangeTracker()
+	}
+	return s.changes
+}
+
+func (s *replSession) bindJournalCallbacks(j *checkpointJournal) {
+	if s == nil || j == nil {
+		return
+	}
+	j.setOnCommitted(s.changeTracker().recordMutation)
 }
 
 // repairFacts is what a command response's repair lines may name: the
@@ -862,11 +880,21 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// checked FIRST because a headless run has no line source by construction,
 	// so the interactive branch could never be reached for it.
 	var approver agent.Approver
+	onApprovalDecision := func(actx context.Context, ev approvalEvent) {
+		if ev.Approved && ev.ApprovalMode != "" {
+			if tj := sess.turnJournal(); tj != nil {
+				tj.recordCallApproval(agent.ToolCallScope(actx), ev.ApprovalMode)
+			}
+		}
+	}
 	switch {
 	case turnReadOnly:
 		// Read-only recipe turns cannot approve writes or commands.
 	case sess.headlessApprover != nil:
-		approver = sess.headlessApprover
+		approver = &trackedHeadlessApprover{
+			inner:      sess.headlessApprover,
+			onDecision: onApprovalDecision,
+		}
 	case src != nil && needsApprover(sess.allowWrite, sess.allowExec, sess.mcpAttached):
 		ap := newReplApprover(src, renderOut, sess.color)
 		ap.beforeWrite = rend.breakLine
@@ -874,6 +902,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
 		ap.mode = turnMode
 		ap.allowPrefixGrants = sess.stdinTerminal
+		ap.onDecision = onApprovalDecision
 		approver = ap
 	}
 
@@ -930,6 +959,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// slash commands remain usable. Read-only recipe turns cannot mutate files,
 	// so they skip arming the write journal.
 	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
+		sess.bindJournalCallbacks(tj)
 		if jerr := tj.beginTurn(runCtx, line, cancel); jerr != nil {
 			if canaryAborted(jerr) {
 				sess.canary.burn()
@@ -939,6 +969,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 			}
 			return agent.Result{}, jerr
+		}
+		if approver != nil {
+			tj.setRequireApproval(true)
 		}
 	}
 
@@ -1467,6 +1500,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.changes.reset()
 		if sess.session == nil {
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1491,6 +1525,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.changes.reset()
 		if sess.session == nil {
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1550,6 +1585,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			sess.pressure = nil
 			sess.advisory = nil
 			sess.recentFailures, sess.lastGoal = nil, ""
+			sess.changes.reset()
 			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())
 		}
@@ -1610,6 +1646,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 		}
+	case "/changes":
+		handleChanges(ctx, out, sess, fields)
 	case "/jobs":
 		handleJobs(ctx, out, sess, fields)
 	case "/remember":
@@ -1819,6 +1857,7 @@ func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer
 		return fail(err)
 	}
 	s.journal = journal
+	s.bindJournalCallbacks(journal)
 	s.lateStore = store
 	s.rewindOnlyJournal = !s.allowWrite && s.writeToolCount == 0
 	s.refreshCheckpoints(ctx)
@@ -2278,6 +2317,7 @@ const golemHelp = `commands:
   /checkpoints   list turn checkpoints, newest first (read-only)
                  receipts verified: authentic receipts, not live files; unconfirmed: missing applied evidence;
                  unsigned: undo unavailable; invalid receipts: invalid evidence or metadata
+  /changes       list session-changed files grouped by approval mode and unverified blanket-approved changes
   /jobs [stop <handle>]
                  list background jobs, or stop one (when exec is enabled)
   /auto-edits [on|off]

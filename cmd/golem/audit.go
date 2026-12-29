@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -250,6 +251,18 @@ func renderAuditResult(out *strings.Builder, result auditResult) {
 	switch result.scope {
 	case "workspace":
 		fmt.Fprintf(out, " paths=%d", result.paths)
+		if len(result.approvalModes) > 0 {
+			modes := make([]string, 0, len(result.approvalModes))
+			for mode := range result.approvalModes {
+				modes = append(modes, mode)
+			}
+			sort.Strings(modes)
+			parts := make([]string, len(modes))
+			for i, mode := range modes {
+				parts[i] = fmt.Sprintf("%s=%d", mode, result.approvalModes[mode])
+			}
+			fmt.Fprintf(out, " approvals=%s", strconv.Quote(strings.Join(parts, ",")))
+		}
 	case "memory":
 		if result.total == nil {
 			out.WriteString(" total=unavailable")

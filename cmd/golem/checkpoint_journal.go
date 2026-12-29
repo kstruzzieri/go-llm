@@ -50,15 +50,18 @@ type checkpointJournal struct {
 	// so DB intent order always equals filesystem write order.
 	prepSem chan struct{}
 
-	mu       sync.Mutex
-	turnOpen bool
-	goal     string
-	turnAt   time.Time
-	cancel   context.CancelFunc
-	cpID     int64 // 0 = no intent recorded this turn yet
-	fatal    error // first storage/hardening failure; latches until process exit
-	quota    error // quota refusal for this turn; cleared by sealTurn
-	turnErr  error // non-latching turn refusal (e.g. lease contention / interrupted undo); cleared by sealTurn
+	mu              sync.Mutex
+	turnOpen        bool
+	goal            string
+	turnAt          time.Time
+	cancel          context.CancelFunc
+	cpID            int64             // 0 = no intent recorded this turn yet
+	fatal           error             // first storage/hardening failure; latches until process exit
+	quota           error             // quota refusal for this turn; cleared by sealTurn
+	turnErr         error             // non-latching turn refusal (e.g. lease contention / interrupted undo); cleared by sealTurn
+	callApprovals   map[string]string // per-call dispatch scope -> closed-enum approval mode (ADR 0005)
+	requireApproval bool              // armed on host-approved turns so missing provenance fails closed
+	onCommitted     func(mutationID, path, approvalMode, undoOf string, at time.Time)
 
 	// crashAfterRestore, when non-nil, runs after a file's content is
 	// restored but before its progress flag persists. Test seam for the
@@ -105,6 +108,54 @@ func (j *checkpointJournal) snapshotHandles() (*checkpointStore, signing.Signer,
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.store, j.signer, j.verifier
+}
+
+// recordCallApproval binds an opaque per-call dispatch scope to the closed-enum
+// write-approval mode determined by the host approver (ADR 0005).
+func (j *checkpointJournal) recordCallApproval(scope, mode string) {
+	if j == nil || scope == "" || !agenttools.ValidMutationApprovalMode(mode) {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.callApprovals == nil {
+		j.callApprovals = make(map[string]string)
+	}
+	j.callApprovals[scope] = mode
+}
+
+// setRequireApproval enforces that every Prepare inside the current turn must
+// match a host-recorded approval provenance entry.
+func (j *checkpointJournal) setRequireApproval(require bool) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.requireApproval = require
+}
+
+// setOnCommitted registers a host callback invoked when a forward or inverse
+// mutation commits to the checkpoint store.
+func (j *checkpointJournal) setOnCommitted(fn func(mutationID, path, approvalMode, undoOf string, at time.Time)) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.onCommitted = fn
+}
+
+func (j *checkpointJournal) notifyCommitted(mutationID, path, approvalMode, undoOf string, at time.Time) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	fn := j.onCommitted
+	j.mu.Unlock()
+	if fn != nil {
+		fn(mutationID, path, approvalMode, undoOf, at)
+	}
 }
 
 // Close releases the checkpoint store if it was acquired lazily by this
@@ -286,6 +337,8 @@ func (j *checkpointJournal) beginTurn(ctx context.Context, goal string, cancel c
 	}
 	j.turnOpen, j.goal, j.turnAt, j.cancel = true, goal, time.Now(), cancel
 	j.cpID, j.quota, j.turnErr = 0, nil, nil
+	j.callApprovals = nil
+	j.requireApproval = false
 	return nil
 }
 
@@ -311,7 +364,20 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 	}
 	goal, at, cancel := j.goal, j.turnAt, j.cancel
 	needsAcquire := j.store == nil
+	approvalMode := ""
+	if rec.CallScope != "" && j.callApprovals != nil {
+		approvalMode = j.callApprovals[rec.CallScope]
+		delete(j.callApprovals, rec.CallScope)
+	}
+	requireApproval := j.requireApproval
 	j.mu.Unlock()
+
+	if requireApproval && approvalMode == "" {
+		err := errors.New("golem: missing write approval provenance")
+		j.latch(err)
+		release()
+		return nil, err
+	}
 
 	if needsAcquire {
 		if err := j.ensureAcquired(context.Background(), j.emit); err != nil {
@@ -378,7 +444,22 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 		release()
 		return nil, err
 	}
-	cpID, fileID, err := store.prepareSignedIntent(context.Background(), goal, at, rec, raw)
+	var approvalRaw []byte
+	if approvalMode != "" {
+		approval, aerr := signApprovalWith(signer, verifier, intent, approvalMode)
+		if aerr != nil {
+			j.latch(aerr)
+			release()
+			return nil, aerr
+		}
+		approvalRaw, aerr = signing.MarshalCanonical(approval)
+		if aerr != nil {
+			j.latch(aerr)
+			release()
+			return nil, aerr
+		}
+	}
+	cpID, fileID, err := store.prepareSignedIntentWithApproval(context.Background(), goal, at, rec, raw, approvalRaw)
 	if err != nil {
 		if checkpointQuotaOnly(err) {
 			// Expected policy refusal (D7/D8): cancel this turn, keep the
@@ -398,7 +479,7 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 	j.mu.Lock()
 	j.cpID = cpID
 	j.mu.Unlock()
-	return &checkpointPrepared{j: j, store: store, signer: signer, verifier: verifier, fileID: fileID, intent: intent, release: release}, nil
+	return &checkpointPrepared{j: j, store: store, signer: signer, verifier: verifier, fileID: fileID, intent: intent, approvalMode: approvalMode, release: release}, nil
 }
 
 func checkpointQuotaOnly(err error) bool {
@@ -460,17 +541,44 @@ func signIntentWith(store *checkpointStore, signer signing.Signer, verifier sign
 	return intent, nil
 }
 
+func signApprovalWith(signer signing.Signer, verifier signing.Verifier, receipt agenttools.MutationReceipt, approvalMode string) (agenttools.MutationApproval, error) {
+	if signer == nil || verifier == nil {
+		return agenttools.MutationApproval{}, signing.ErrUninitializedKey
+	}
+	body := agenttools.MutationApprovalBody{
+		MutationID:    receipt.Body.MutationID,
+		WorkspaceHash: receipt.Body.WorkspaceHash,
+		Path:          receipt.Body.Path,
+		AfterHash:     receipt.Body.AfterHash,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+		AgentID:       signer.KeyID(),
+		ApprovalMode:  approvalMode,
+	}
+	approval, err := agenttools.SignMutationApproval(context.Background(), signer, body)
+	if err != nil {
+		return agenttools.MutationApproval{}, err
+	}
+	if err := agenttools.VerifyMutationApproval(context.Background(), verifier, approval); err != nil {
+		return agenttools.MutationApproval{}, err
+	}
+	if err := agenttools.BindMutationApproval(receipt, approval); err != nil {
+		return agenttools.MutationApproval{}, err
+	}
+	return approval, nil
+}
+
 // checkpointPrepared is the open intent handle for one mutation. Exactly one
 // of Commit or Abort runs; either releases the serialization slot.
 type checkpointPrepared struct {
-	j        *checkpointJournal
-	store    *checkpointStore
-	signer   signing.Signer
-	verifier signing.Verifier
-	fileID   int64
-	intent   agenttools.MutationReceipt
-	release  func()
-	once     sync.Once
+	j            *checkpointJournal
+	store        *checkpointStore
+	signer       signing.Signer
+	verifier     signing.Verifier
+	fileID       int64
+	intent       agenttools.MutationReceipt
+	approvalMode string
+	release      func()
+	once         sync.Once
 }
 
 func (p *checkpointPrepared) Commit() error { return p.resolve(true) }
@@ -515,7 +623,11 @@ func (p *checkpointPrepared) commit() error {
 	if err != nil {
 		return err
 	}
-	return p.store.commitSignedIntent(context.Background(), p.fileID, raw)
+	commitErr := p.store.commitSignedIntent(context.Background(), p.fileID, raw)
+	if checkpointCommitted(commitErr) {
+		p.j.notifyCommitted(body.MutationID, body.Path, p.approvalMode, "", time.Now().UTC())
+	}
+	return commitErr
 }
 
 // sealedCheckpoint reports the sealed turn checkpoint ID and distinct file count.
@@ -535,6 +647,8 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) (sealedCheckpoint, err
 	defer j.mu.Unlock()
 	j.turnOpen = false
 	j.cancel = nil
+	j.callApprovals = nil
+	j.requireApproval = false
 	var errs []error
 	if j.quota != nil {
 		errs = append(errs, j.quota)
@@ -1057,7 +1171,15 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	if err != nil {
 		return fail(err, notRestored)
 	}
-	if err := j.store.prepareInverseIntent(ctx, f.id, raw); err != nil {
+	undoApproval, err := signApprovalWith(j.signer, j.verifier, intent, agenttools.ApprovalModeUndo)
+	if err != nil {
+		return fail(err, notRestored)
+	}
+	approvalRaw, err := signing.MarshalCanonical(undoApproval)
+	if err != nil {
+		return fail(err, notRestored)
+	}
+	if err := j.store.prepareInverseIntentWithApproval(ctx, f.id, raw, approvalRaw); err != nil {
 		return fail(err, notRestored)
 	}
 	// Signing/persistence may take time; recheck immediately before the operation.
@@ -1102,7 +1224,11 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	if err != nil {
 		return fail(err, unrecorded)
 	}
-	return finish(j.store.commitInverseIntent(ctx, f.id, raw), undid)
+	commitErr := j.store.commitInverseIntent(ctx, f.id, raw)
+	if checkpointCommitted(commitErr) {
+		j.notifyCommitted(body.MutationID, body.Path, agenttools.ApprovalModeUndo, body.UndoOf, time.Now().UTC())
+	}
+	return finish(commitErr, undid)
 }
 
 // formatCheckpointBytes renders a prior-content byte count for /checkpoints.
@@ -1183,11 +1309,19 @@ func (j *checkpointJournal) listCheckpoints(ctx context.Context, out io.Writer) 
 // verifyCheckpointSnapshotSchema validates the required checkpoint tables and
 // columns before read-only listing or /rewind browsing.
 func verifyCheckpointSnapshotSchema(ctx context.Context, store *checkpointStore) error {
-	for _, query := range []string{
+	queries := []string{
 		`SELECT id,created_at,goal,state FROM checkpoints LIMIT 0`,
 		`SELECT id,checkpoint_id,path,prior_content,prior_hash,existed,after_hash,summary,at,applied,restored,after_mode,forward_mutation_id,inverse_mutation_id FROM checkpoint_files LIMIT 0`,
 		`SELECT sequence,mutation_id,intent_json,applied_json FROM mutation_receipts LIMIT 0`,
-	} {
+	}
+	version, err := store.schemaVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if version >= 4 {
+		queries = append(queries, `SELECT mutation_id,approval_json FROM mutation_approvals LIMIT 0`)
+	}
+	for _, query := range queries {
 		rows, err := store.db.QueryContext(ctx, query)
 		if err != nil {
 			return err

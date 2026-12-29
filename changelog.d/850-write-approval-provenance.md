@@ -1,0 +1,6 @@
+### Added — Signed write-approval provenance and `/changes` review short list (#850)
+
+- Published [ADR 0005](docs/adr/0005-golem-signed-approval-decision-ledger-and-write-provenance.md) defining adjacent Ed25519-signed write-approval provenance (`"go-llm/mutation-approval/v1"`) alongside untouched v1 mutation receipts (`"go-llm/mutation-receipt/v1"`).
+- Recorded signed write-approval provenance in an additive v4 `mutation_approvals` checkpoint table across all six write paths: interactive per-call approval (`prompt`), blanket session/mode grants (`grant_all_edits`, `mode_edit`, `mode_auto`), headless `-allow-tool` (`headless_allow_tool`), late `/allow-write`, scratch promotion (`promote_artifact`), and `/undo`/`/rewind` inverse mutations (`undo`).
+- Preserved backward compatibility in `golem audit -scope workspace`: legacy v3 stores and migrated v1 receipts without `mutation_approvals` rows verify unchanged with approval mode `unknown`, while tampered, unbound, or orphaned approval records fail with `violation`.
+- Added post-write `verify_command` outcome tracking (`passed`, `failed`, `not_run`) and the `/changes` REPL command grouping changed files by honest approval mode (`"approved at a prompt"`, never `"read"` or `"reviewed"`) plus the short list of blanket-approved changes with no subsequent passing verification.
