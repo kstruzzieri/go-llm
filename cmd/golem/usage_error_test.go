@@ -73,6 +73,10 @@ func TestArgsRequestOneShot(t *testing.T) {
 		{[]string{"-p", "hi", "-nope"}, true},
 		{[]string{"--p", "hi"}, true},
 		{[]string{"-p=hi"}, true},
+		{[]string{"-p", "plan=work", "-nope"}, true},
+		{[]string{"-p", "goal=work", "-nope"}, true},
+		{[]string{"-p", "agentflow-status", "-nope"}, true},
+		{[]string{"-p", "agentflow-resume=true", "-nope"}, true},
 		{[]string{"-nope"}, false},
 		{[]string{"-plan", "x.json"}, false}, // -plan is not -p
 		{[]string{"-config", "-p"}, true},    // conservative: a literal -p token counts

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/kstruzzieri/go-llm/agentflow"
 )
@@ -122,6 +124,25 @@ func runAgentflowStatus(ctx context.Context, out io.Writer, root, source string,
 	return runAgentflowStatusWithRunner(ctx, out, root, jsonOutput, mustAgentflowRunner(root, source, envNames))
 }
 
+// writeAgentflowStatusJSON relays the original bytes even for a malformed
+// projection. On stdout, catch SIGPIPE only during the write so a closed
+// reader yields EPIPE and the status command can still report exit 3.
+func writeAgentflowStatusJSON(out io.Writer, payload []byte, code int) error {
+	if out == os.Stdout {
+		brokenPipe := make(chan os.Signal, 1)
+		signal.Notify(brokenPipe, syscall.SIGPIPE)
+		defer signal.Stop(brokenPipe)
+	}
+	if _, err := out.Write(payload); err != nil {
+		return &agentflowStatusExit{
+			code:       3,
+			diagnostic: withErrno("golem could not write the AgentFlow status", err),
+			err:        fmt.Errorf("write Agentflow status: %w", err),
+		}
+	}
+	return statusExit(code)
+}
+
 func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root string, jsonOutput bool, runner agentflow.Runner) error {
 	client := agentflow.NewOwnedClient(runner, root, "golem")
 	// #612 R6: refuse an unsupported AgentFlow before relaying anything it says.
@@ -133,14 +154,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 	if err != nil {
 		if state.RawJSON != nil {
 			if jsonOutput {
-				if _, writeErr := out.Write(state.RawJSON); writeErr != nil {
-					return &agentflowStatusExit{
-						code:       3,
-						diagnostic: withErrno("golem could not write the AgentFlow status", writeErr),
-						err:        fmt.Errorf("write Agentflow status: %w", writeErr),
-					}
-				}
-				return statusExit(3)
+				return writeAgentflowStatusJSON(out, state.RawJSON, 3)
 			}
 			disposition := recoveryDisposition{action: failClosed, exitCode: 3, description: "blocked by malformed Agentflow projection",
 				blockErr: golemText("agentflow's next-action projection is malformed")}
@@ -198,14 +212,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 		}
 	}
 	if jsonOutput {
-		if _, err := out.Write(state.RawJSON); err != nil {
-			return &agentflowStatusExit{
-				code:       3,
-				diagnostic: withErrno("golem could not write the AgentFlow status", err),
-				err:        fmt.Errorf("write Agentflow status: %w", err),
-			}
-		}
-		return statusExit(disposition.exitCode)
+		return writeAgentflowStatusJSON(out, state.RawJSON, disposition.exitCode)
 	}
 	renderAgentflowStatus(out, state, proof, disposition, true)
 	return statusExit(disposition.exitCode)

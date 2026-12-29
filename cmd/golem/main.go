@@ -466,9 +466,14 @@ func validateFlags(f flags) error {
 			return err
 		}
 	}
-	// #352: same ordering discipline as -output-format — the mode check first
-	// (plain error, exit 1), then the headless-only exact-name check (usage
-	// error, exit 2).
+	// Reject AgentFlow mode conflicts before newAllowToolSet can return
+	// a one-shot usage error (exit 2) for an invalid tool name.
+	if f.planPath != "" && f.promptSet {
+		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
+	}
+	if f.goalSet && f.promptSet {
+		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
+	}
 	if len(f.allowTools) > 0 && !f.promptSet {
 		return golemText("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
 	}
@@ -526,9 +531,6 @@ func validateFlags(f flags) error {
 	if f.workflowHandoffPath != "" && (profileSet || reasonSet) {
 		return golemText("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
 	}
-	if f.planPath != "" && f.promptSet {
-		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
-	}
 	if f.planPath != "" && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
 	}
@@ -552,9 +554,6 @@ func validateFlags(f flags) error {
 	}
 	if f.goalSet && f.planPath != "" {
 		return golemText("golem: -goal (planning mode) is incompatible with -plan (task execution)")
-	}
-	if f.goalSet && f.promptSet {
-		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
 	}
 	if f.goalSet && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")

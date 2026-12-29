@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -283,7 +284,19 @@ func configDiagnosticSentence(d config.Diagnostic, err error) string {
 	case config.CodeIO:
 		return withErrno("file could not be read", err)
 	case config.CodeParseError:
-		return "invalid JSON"
+		// The same code covers syntax, type mismatches and custom decoders
+		// (e.g. durations). Their error text can contain file contents.
+		var syntax *json.SyntaxError
+		var badUTF8 *config.InvalidUTF8Error
+		var wrongType *json.UnmarshalTypeError
+		switch {
+		case errors.As(err, &syntax), errors.As(err, &badUTF8):
+			return "invalid JSON"
+		case errors.As(err, &wrongType):
+			return "a configuration value has the wrong type"
+		default:
+			return "a configuration value could not be decoded"
+		}
 	case config.CodeRenderError:
 		return "configuration could not be formatted"
 	case config.CodeDuplicateKeys:
@@ -303,8 +316,14 @@ func configDiagnosticSentence(d config.Diagnostic, err error) string {
 	case config.CodeThinkInvalid:
 		return withSubj("invalid thinking configuration", "invalid thinking configuration for %s")
 	case config.CodeProviderNotFound:
+		if d.SubjectKind == config.SubjectRole {
+			return withSubj("a role refers to an unknown provider", "role %s refers to an unknown provider")
+		}
 		return withSubj("unknown provider", "unknown provider %s")
 	case config.CodeDefaultsInvalid:
+		if d.SubjectKind == config.SubjectRole {
+			return withSubj("defaults refer to an unknown role", "defaults refer to unknown role %s")
+		}
 		return withSubj("invalid defaults", "invalid default for %s")
 	case config.CodeKeyReferenceMalformed:
 		return withSubj("malformed API key reference", "malformed API key reference for provider %s")

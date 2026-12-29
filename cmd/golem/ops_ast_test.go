@@ -133,7 +133,7 @@ var scopedClosedNames = map[astScope]map[string][]string{
 			"CodeRoleNotFound", "CodeSelectorConflict", "CodeSlotPolicyInvalid", "CodeTargetExists", "CodeThinkInvalid",
 			"CodeUseCaseNotFound", "Config", "DefaultDocument",
 			"Diagnostic", "DiagnosticOf", "Document", "ErrConfigNotFound", "InvalidUTF8Error", "LoadDocument",
-			"Origin", "OriginProgrammatic",
+			"Origin", "OriginProgrammatic", "SubjectRole",
 		},
 		goLLM + "configview":           {"Build", "BuildInput", "DocSnapshot", "Inventory", "Snapshot"},
 		goLLM + "internal/promptfence": {"FlattenLine"},

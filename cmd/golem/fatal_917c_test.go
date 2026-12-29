@@ -1324,6 +1324,40 @@ func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 // every subcommand that loads it; -ollama-url is named when it is the input
 // that failed.
 func TestConfigLoadFacts(t *testing.T) {
+	t.Run("diagnostic subjects and JSON decoding", func(t *testing.T) {
+		const providers = `"providers":{"local":{"base_url":"http://127.0.0.1:1"}}`
+		for _, tc := range []struct {
+			name, body, want, code string
+		}{
+			{"unknown explicit provider", `{` + providers + `,"models":{"writer":{"name":"m","type":"dense","provider":"` + hostileMarker + `"}}}`,
+				"role writer refers to an unknown provider", "provider_not_found writer"},
+			{"missing implicit provider", `{` + providers + `,"models":{"writer":{"name":"m","type":"dense"}}}`,
+				"role writer refers to an unknown provider", "provider_not_found writer"},
+			{"unknown default role", `{` + providers + `,"golem":{"dispatch_role":"writer"}}`,
+				"defaults refer to unknown role writer", "defaults_invalid writer"},
+			{"wrong type", `{"providers":[]}`, "a configuration value has the wrong type", "parse_error"},
+			{"invalid duration", `{"providers":{"local":{"timeout":"` + hostileMarker + `"}}}`,
+				"a configuration value could not be decoded", "parse_error"},
+			{"invalid syntax", `{"providers":`, "invalid JSON", "parse_error"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "models.json")
+				if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				got := runC2(t, nil, "ops", "-config", path)
+				const lead = "golem ops: models.json not loaded: "
+				wantC2(t, got, "golem: "+lead+tc.want, 1)
+				if got.stdout != "" || got.err == nil || got.err.Error() != lead+tc.code {
+					t.Errorf("stdout = %q, error = %v, want empty stdout and %q", got.stdout, got.err, lead+tc.code)
+				}
+			})
+		}
+		d := config.Diagnostic{Code: config.CodeProviderNotFound, SubjectKind: config.SubjectProvider, Subject: "local"}
+		if got := configDiagnosticSentence(d, nil); got != "unknown provider local" {
+			t.Errorf("provider subject = %q", got)
+		}
+	})
 	t.Run("missing -config", func(t *testing.T) {
 		tmp := t.TempDir()
 		missing := filepath.Join(tmp, "missing.json")
@@ -2801,6 +2835,33 @@ func TestPlanEntryNamesInput(t *testing.T) {
 type errnoWriter struct{ err error }
 
 func (w errnoWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// A real pipe on fd 1 can terminate the process before Write returns EPIPE.
+func TestStatusClosedStdoutPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix SIGPIPE and shell fixture")
+	}
+	t.Setenv("PATH", writeFakeAgentflow(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, payload := range []string{`{"state":"uninitialized"}`, "not json"} {
+		t.Run(payload, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Close() }()
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			in, _, stderr := runTestFiles(t)
+			exit := runGolemMainFiles(t, in, w, stderr, []string{"GOLEM_AGENTFLOW_STATUS_PAYLOAD=" + payload},
+				"-agentflow-status", "-json", "-root", t.TempDir(), "-agentflow-env", "GOLEM_AGENTFLOW_STATUS_PAYLOAD")
+			want := "golem: golem could not write the AgentFlow status (" + syscall.EPIPE.Error() + ")\n"
+			if got := readRunTestFile(t, stderr); exit != 3 || got != want {
+				t.Fatalf("exit = %d, stderr = %q, want 3 and %q", exit, got, want)
+			}
+		})
+	}
+}
 
 // TestStatusWriteFailure: -agentflow-status -json that cannot write its
 // payload says so with errno words and exits 3 under the status contract (#934).

@@ -90,18 +90,16 @@ func headlessExitApplies(f flags) bool {
 func argsRequestOneShot(args []string) bool {
 	sawPrompt := false
 	for _, a := range args {
-		if a == "-p" || a == "--p" || strings.HasPrefix(a, "-p=") || strings.HasPrefix(a, "--p=") {
-			sawPrompt = true
+		name, flag := strings.CutPrefix(a, "-")
+		if !flag {
+			continue // a prompt or a value such as the "plan" in -mode plan
 		}
-		trimmed := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
-		switch trimmed {
+		name, _, _ = strings.Cut(strings.TrimPrefix(name, "-"), "=")
+		switch name {
+		case "p":
+			sawPrompt = true
 		case "agentflow-status", "agentflow-resume", "plan", "goal":
 			return false
-		}
-		for _, prefix := range []string{"agentflow-status=", "agentflow-resume=", "plan=", "goal="} {
-			if strings.HasPrefix(trimmed, prefix) {
-				return false
-			}
 		}
 	}
 	return sawPrompt

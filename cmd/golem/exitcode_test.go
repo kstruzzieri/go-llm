@@ -31,6 +31,9 @@ func TestExitCodeTaxonomy(t *testing.T) {
 		want  int
 	}{
 		{"unknown flag with -p", []string{"-p", "hi", "-nope"}, "", 2},
+		{"plan prompt with bad flag", []string{"-p", "plan", "-nope"}, "", 2},
+		{"goal prompt with bad flag", []string{"-p", "goal", "-nope"}, "", 2},
+		{"plan mode value with bad flag", []string{"-p", "hi", "-mode", "plan", "-nope"}, "", 2},
 		{"unknown flag without -p", []string{"-nope"}, "", 1},
 		{"bad output-format", []string{"-p", "hi", "-output-format", "yaml"}, "", 2},
 		{"empty output-format", []string{"-p", "hi", "-output-format="}, "", 2},
@@ -63,6 +66,8 @@ func TestExitCodeTaxonomy(t *testing.T) {
 		{"plan with -p and a bad flag", []string{"-plan", "x", "-p", "hi", "-nope"}, "", 1},
 		{"goal with -p", []string{"-goal", "g", "-p", "hi"}, "", 1},
 		{"goal with -p and a bad flag", []string{"-goal", "g", "-p", "hi", "-nope"}, "", 1},
+		{"plan with -p and a bad tool", []string{"-plan", "x", "-p", "hi", "-allow-tool", "bogus"}, "", 1},
+		{"goal with -p and a bad tool", []string{"-goal", "g", "-p", "hi", "-allow-tool", "bogus"}, "", 1},
 		// #934: sandbox flag/setup errors under -p exit 2 like other flag errors.
 		{"sandbox-read-root missing with -p", []string{"-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-934", "-p", "hi"}, "", 2},
 	}

@@ -742,6 +742,22 @@ func TestMachineBytes917CExitCodesProducersHeadless(t *testing.T) {
 	writeHeadless := func(t *testing.T, tmp string) []string {
 		return append(liveArgs917c(t, tmp), "-p", "hi", "-allow-tool", "write_file")
 	}
+	t.Run("I2-20 checkpoint state -p", func(t *testing.T) {
+		root, data := t.TempDir(), t.TempDir()
+		s, err := openCheckpointStore(ctx, testGetenv(data), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Recovery visits only open rows. An unknown state reaches the
+		// countSummary check after recovery on the next startup.
+		checkpointSQL(t, s.db, `PRAGMA ignore_check_constraints=ON`)
+		checkpointSQL(t, s.db, `INSERT INTO checkpoints (created_at, goal, state) VALUES ('2026-01-01T00:00:00Z', 'test', 'invalid')`)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, writeHeadless(t, root)...)
+		wantC2(t, got, "golem: the checkpoint store could not be read", 1)
+	})
 	run917cRows(t, []row917c{
 		{
 			id: "I2-16 checkpoint store -p", want: 1, raw: true,
