@@ -1,0 +1,7 @@
+### Added — `/structure [base]` in-process Go import-edge structure delta (#855)
+
+- Added the `/structure [base]` REPL slash command (default `HEAD`, reserved in `internal/golemmeta` and documented in `/help` and `docs/golem.md`) to compute Go package import-edge deltas purely in-process with `go/parser` (`parser.ImportsOnly`) and hardened read-only host Git reads (`internal/hostgit.PrepareReadOnly` + `StreamWithInput`, rejecting leading `-` and range/pathspec syntax on `base`).
+- Runs zero `go` toolchain commands, zero workspace commands, and zero model calls so `/structure` works in Runtime Profile `Inspect` and guarantees every reported edge comes strictly from parsed Go AST `import` declarations rather than model output.
+- Lists touched packages even when imports stay the same, skips Git submodules on both sides, and reports skipped Go source and module files. Layering rules can use paths relative to each discovered module.
+- Separates imports appearing only in `*_test.go` files (or `_test` packages) with explicit `[test-only]` labels instead of merging them into production edges, reports non-Go workspaces as unavailable, and bounds large sections deterministically with exact omitted counts.
+- Supports optional declarative workspace layering rules in `.golem-structure.json` (read as data via `os.OpenRoot` with symlink rejection and a 64 KiB cap, never executed), flagging added edges that break a declared rule by name and explicitly reporting `none declared` when no rules are configured.
