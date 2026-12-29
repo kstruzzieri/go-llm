@@ -441,8 +441,7 @@ func (c *bwrapGitCollector) noteMetadata(rel string, fi fs.FileInfo) {
 }
 
 // lookupEntry resolves name inside dirRel, using gitLookupPath when dirRel may
-// fold names, and normalizes the result to the exact on-disk directory entry
-// spelling matching (st_dev, st_ino).
+// fold names. It uses the listed spelling when that entry is unambiguous.
 func (c *bwrapGitCollector) lookupEntry(dirRel, name string) (entryRel string, fi fs.FileInfo, ok bool, err error) {
 	if err := c.ctx.Err(); err != nil {
 		return "", nil, false, err
@@ -471,9 +470,8 @@ func (c *bwrapGitCollector) lookupEntry(dirRel, name string) (entryRel string, f
 	return joinRel(dirRel, name), fi, true, nil
 }
 
-// matchListedEntry finds the on-disk directory entry in dirRel that shares
-// (st_dev, st_ino) with target so case-insensitive filesystems never produce
-// duplicate case spellings for the same directory or metadata entry.
+// matchListedEntry prefers an exact name and uses file identity to normalize
+// alternate spellings only when it identifies a single directory entry.
 func (c *bwrapGitCollector) matchListedEntry(dirRel, name string, target fs.FileInfo) (string, error) {
 	entries, err := c.readDir(dirRel)
 	if err != nil {
@@ -486,10 +484,7 @@ func (c *bwrapGitCollector) matchListedEntry(dirRel, name string, target fs.File
 	}); exact {
 		return name, nil
 	}
-	want, ok := target.Sys().(*syscall.Stat_t)
-	if !ok {
-		return name, nil
-	}
+	var match string
 	for _, e := range entries {
 		if err := c.ctx.Err(); err != nil {
 			return "", err
@@ -501,15 +496,24 @@ func (c *bwrapGitCollector) matchListedEntry(dirRel, name string, target fs.File
 		if lerr != nil {
 			return "", lerr
 		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Dev == want.Dev && st.Ino == want.Ino {
-			return e.Name(), nil
+		if !os.SameFile(fi, target) {
+			continue
 		}
+		if match != "" {
+			// Hard links have distinct mount paths. Keep the spelling
+			// that Lstat already resolved when the inode is ambiguous.
+			return name, nil
+		}
+		match = e.Name()
+	}
+	if match != "" {
+		return match, nil
 	}
 	return name, nil
 }
 
 // onDiskPath converts a path under pinnedRoot (possibly canonicalized to Git's
-// lowercase spelling by baseline.finish) into its exact on-disk relative path.
+// lowercase spelling by baseline.finish) into a workspace-relative lookup path.
 func (c *bwrapGitCollector) onDiskPath(p string) (string, bool, error) {
 	if err := c.ctx.Err(); err != nil {
 		return "", false, err

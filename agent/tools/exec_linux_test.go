@@ -900,6 +900,13 @@ func TestBwrapPrepareProtectsLookupGitDirs(t *testing.T) {
 	// containment: GITMETA-BWRAP-PREPARE
 	ws := wsTempDir(t)
 	writeGitFixture(t, ws)
+	// Both metadata names must be mounted under their own spellings even
+	// when an ordinary sibling with the same inode sorts before them.
+	for _, name := range []string{"a-backup", "config.worktree"} {
+		if err := os.Link(filepath.Join(ws, ".git", "config"), filepath.Join(ws, ".git", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Use casefold-only H<zwj>EAD inside src/.g<zwj>it so on ordinary ext4
 	// (no casefold flag) src/.g<zwj>it is neither a .git dir nor a bare repo
 	// layout; on casefold ext4 (+F) git resolves both .g<zwj>it and H<zwj>EAD.
@@ -960,7 +967,12 @@ func TestBwrapPrepareProtectsLookupGitDirs(t *testing.T) {
 		t.Fatalf("casefold ext4 prepare failed: %v", err)
 	}
 	joined := " " + strings.Join(foldArgv, " ") + " "
+	if slices.Contains(foldArgv, filepath.Join(ws, ".git", "a-backup")) {
+		t.Error("ordinary hard link received a metadata mount")
+	}
 	for _, m := range [][2]string{
+		{"--ro-bind", "/.git/config"},
+		{"--ro-bind", "/.git/config.worktree"},
 		{"--bind", "/src/.g" + zwj + "it"},
 		{"--ro-bind", "/src/.g" + zwj + "it/config"},
 		{"--ro-bind", "/src/.g" + zwj + "it/hooks"},
@@ -988,6 +1000,33 @@ func TestBwrapPrepareProtectsLookupGitDirs(t *testing.T) {
 	}
 	if strings.Contains(subJoined, " "+ws+"/Y ") {
 		t.Errorf("ext4 sibling Y unexpectedly mounted: %q", submountArgv)
+	}
+}
+
+func TestBwrapMatchListedEntryHardLinks(t *testing.T) {
+	ws := wsTempDir(t)
+	writeGitFixture(t, ws)
+	if err := os.Link(filepath.Join(ws, ".git", "config"), filepath.Join(ws, ".git", "a-backup")); err != nil {
+		t.Fatal(err)
+	}
+	c := bwrapGitCollector{ctx: t.Context(), pinnedRoot: ws, dirCache: make(map[string][]fs.DirEntry)}
+	// Simulate a filesystem that accepts a lookup spelling absent from
+	// ReadDir by passing the identity returned by that lookup.
+	for _, tc := range []struct{ lookup, listed, want string }{
+		{"config", "config", "config"},
+		{"a-backup", "a-backup", "a-backup"},
+		{"head", "HEAD", "HEAD"},
+		{"CONFIG", "config", "CONFIG"},
+		{"A-BACKUP", "a-backup", "A-BACKUP"},
+	} {
+		fi, err := os.Lstat(filepath.Join(ws, ".git", tc.listed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.matchListedEntry(".git", tc.lookup, fi)
+		if err != nil || got != tc.want {
+			t.Errorf("matchListedEntry(%q) = %q, %v, want %q", tc.lookup, got, err, tc.want)
+		}
 	}
 }
 
