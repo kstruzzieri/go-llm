@@ -289,6 +289,11 @@ func validate(c *Consultant) error {
 	return nil
 }
 
+// afterCommandLstat runs between validateCommand's Lstat and its EvalSymlinks.
+// Nil in production; exists only so tests can exercise EvalSymlinks failure
+// after Lstat succeeds. Package-level state, so tests setting it must not t.Parallel.
+var afterCommandLstat func(path string)
+
 // validateCommand is shared by config loading and every executable launch.
 // Its refusals are ConfigErrors about the file; Load names the declaration.
 func validateCommand(path string) (os.FileInfo, error) {
@@ -298,6 +303,9 @@ func validateCommand(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, configError("command could not be checked", fmt.Errorf("command: %w", err))
+	}
+	if afterCommandLstat != nil {
+		afterCommandLstat(path)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, configError("command must not be a symlink", errors.New("command must not be a symlink"))

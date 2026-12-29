@@ -167,7 +167,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 			}
 			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
 			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
-				_, _ = fmt.Fprintln(out, "writes not enabled: checkpoint store: "+describeFailure(err).line("it could not be opened"))
+				_, _ = fmt.Fprintln(out, "writes not enabled: "+describeFailure(err).line("the checkpoint store could not be opened"))
 				return
 			}
 			sess.refreshCheckpoints(ctx)
@@ -239,7 +239,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 		}
 		if !sess.journal.acquired() {
 			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
-				fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+				fail(turnLine{"", "the checkpoint store could not be opened"}, err, nil)
 				return false
 			}
 			recovered = true
@@ -247,14 +247,14 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 		journal = sess.journal
 		store = journal.currentStore()
 		if store == nil {
-			fail(turnLine{"checkpoint store: ", "it could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
+			fail(turnLine{"", "the checkpoint store could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
 			return false
 		}
 		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
 	} else {
 		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
 		if err != nil {
-			fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+			fail(turnLine{"", "the checkpoint store could not be opened"}, err, nil)
 			return false
 		}
 		ownedStore = store
@@ -269,7 +269,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 	// failure must not hide work a retry can never rediscover.
 	if !recovered {
 		if err := journal.recoverStartup(ctx, receipt); err != nil {
-			fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
+			fail(turnLine{"", "checkpoint recovery could not finish"}, err, ownedStore)
 			return false
 		}
 	}
@@ -480,7 +480,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 		}
 		if !sess.journal.acquired() {
 			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
-				fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+				fail(turnLine{"", "the checkpoint store could not be opened"}, err, nil)
 				return false
 			}
 			recovered = true
@@ -488,14 +488,14 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 		journal = sess.journal
 		store = journal.currentStore()
 		if store == nil {
-			fail(turnLine{"checkpoint store: ", "it could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
+			fail(turnLine{"", "the checkpoint store could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
 			return false
 		}
 		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
 	} else {
 		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
 		if err != nil {
-			fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+			fail(turnLine{"", "the checkpoint store could not be opened"}, err, nil)
 			return false
 		}
 		ownedStore = store
@@ -507,7 +507,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 	}
 	if !recovered {
 		if err := journal.recoverStartup(ctx, receipt); err != nil {
-			fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
+			fail(turnLine{"", "checkpoint recovery could not finish"}, err, ownedStore)
 			return false
 		}
 	}

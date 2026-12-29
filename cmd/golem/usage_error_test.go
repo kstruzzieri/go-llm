@@ -73,6 +73,10 @@ func TestArgsRequestOneShot(t *testing.T) {
 		{[]string{"-p", "hi", "-nope"}, true},
 		{[]string{"--p", "hi"}, true},
 		{[]string{"-p=hi"}, true},
+		{[]string{"-p", "plan=work", "-nope"}, true},
+		{[]string{"-p", "goal=work", "-nope"}, true},
+		{[]string{"-p", "agentflow-status", "-nope"}, true},
+		{[]string{"-p", "agentflow-resume=true", "-nope"}, true},
 		{[]string{"-nope"}, false},
 		{[]string{"-plan", "x.json"}, false}, // -plan is not -p
 		{[]string{"-config", "-p"}, true},    // conservative: a literal -p token counts
@@ -80,6 +84,10 @@ func TestArgsRequestOneShot(t *testing.T) {
 		// belongs to -agentflow-status's own semantics (resume serially).
 		{[]string{"-agentflow-status", "-p", "hi", "-nope"}, false},
 		{[]string{"-p", "hi", "--agentflow-resume", "-nope"}, false},
+		{[]string{"-plan", "x.json", "-p", "hi", "-nope"}, false},
+		{[]string{"--plan=x.json", "-p", "hi", "-nope"}, false},
+		{[]string{"-goal", "g", "-p", "hi", "-nope"}, false},
+		{[]string{"--goal=g", "-p", "hi", "-nope"}, false},
 		{nil, false},
 	}
 	for _, tc := range cases {

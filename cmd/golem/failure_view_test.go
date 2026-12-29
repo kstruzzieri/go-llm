@@ -70,6 +70,63 @@ func TestDescribeFailureCorpus(t *testing.T) {
 	}
 }
 
+// TestWithLead pins withLead directly (#934): an inner error with no human
+// facts yields nil facts so describeFailure falls through to causes/fallback,
+// while an inner error with multiple facts prepends lead (minus any leading
+// "golem: ") to only the first fact, keeps every later fact, and never mutates
+// the inner slice.
+func TestWithLead(t *testing.T) {
+	t.Run("empty facts returns nil and falls through", func(t *testing.T) {
+		raw := errors.New(hostileText)
+		wrapped := withLead("golem models: ", raw)
+		if facts := firstHumanFacts(wrapped); facts != nil {
+			t.Errorf("firstHumanFacts = %v, want nil", facts)
+		}
+		if wrapped.Error() != "golem models: "+hostileText || !errors.Is(wrapped, raw) {
+			t.Errorf("Error()/Is = %q / %v", wrapped.Error(), errors.Is(wrapped, raw))
+		}
+		v := describeFailure(wrapped)
+		if v.recognized() || v.line("fallback") != "fallback" {
+			t.Errorf("view = %+v, line = %q", v, v.line("fallback"))
+		}
+
+		// With an errno cause beneath, empty facts lets causeFact speak.
+		enoent := &fs.PathError{Op: "open", Path: hostileText, Err: syscall.ENOENT}
+		wrappedErr := withLead("golem ops: ", enoent)
+		if facts := firstHumanFacts(wrappedErr); facts != nil {
+			t.Errorf("firstHumanFacts(enoent) = %v, want nil", facts)
+		}
+		if got := describeFailure(wrappedErr).line("fallback"); got != syscall.ENOENT.Error() {
+			t.Errorf("line(enoent) = %q, want %q", got, syscall.ENOENT.Error())
+		}
+	})
+
+	t.Run("keeps later facts and does not mutate inner", func(t *testing.T) {
+		orig := []string{"first fact", "repair advice", "extra detail"}
+		inner := newIndexRefusal(orig, "inner raw")
+		wrapped := withLead("golem: subcmd: ", inner)
+
+		wantFacts := []string{"subcmd: first fact", "repair advice", "extra detail"}
+		gotFacts := firstHumanFacts(wrapped)
+		if !slices.Equal(gotFacts, wantFacts) {
+			t.Errorf("firstHumanFacts = %q, want %q", gotFacts, wantFacts)
+		}
+		if orig[0] != "first fact" {
+			t.Errorf("inner facts mutated: %q", orig)
+		}
+		if wrapped.Error() != "golem: subcmd: inner raw" || !errors.Is(wrapped, inner) {
+			t.Errorf("Error()/Is = %q / %v", wrapped.Error(), errors.Is(wrapped, inner))
+		}
+		v := describeFailure(wrapped)
+		if !v.recognized() {
+			t.Error("expected view to be recognized")
+		}
+		if got, want := v.line("fallback"), "subcmd: first fact; repair advice; extra detail"; got != want {
+			t.Errorf("line = %q, want %q", got, want)
+		}
+	})
+}
+
 // TestDescribeFailureProtectedFirst: a protected run's line is exactly
 // runFailureMessage's fixed text, whatever rides beside it, a failed discard
 // included.
