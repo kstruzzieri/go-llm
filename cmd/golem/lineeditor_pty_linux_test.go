@@ -773,7 +773,7 @@ func TestRecipeStyleMeasuresStdout(t *testing.T) {
 		sess.stdoutFile, sess.noColor = p.slave, false
 		installModelRecipe(sess, &recipe.ModelHint{Role: "swapfb"})
 		var out strings.Builder
-		if err := runREPL(t.Context(), newCountingSource(sess, "/review project\n"), &out, nil, sess); err != nil {
+		if err := runREPL(t.Context(), newCountingSource(sess, "/review-change project\n"), &out, nil, sess); err != nil {
 			t.Fatal(err)
 		}
 		got := out.String()
@@ -806,7 +806,7 @@ func TestRecipeConsentNotShownDiscardsTypedAhead(t *testing.T) {
 	dir := t.TempDir()
 	r := reviewRecipe()
 	r.ModelHint = &recipe.ModelHint{Role: "cloudrole"}
-	writeRecipe(t, dir, "review.recipe.json", r)
+	writeRecipe(t, dir, "review-change.recipe.json", r)
 	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatalf("open /dev/full: %v", err)
@@ -816,7 +816,7 @@ func TestRecipeConsentNotShownDiscardsTypedAhead(t *testing.T) {
 	seen := drainMaster(p)
 	_, _, stderr := runTestFiles(t)
 
-	typeAhead(t, p, seen, "/review project\ny\nhello\n", "hello\r\n")
+	typeAhead(t, p, seen, "/review-change project\ny\nhello\n", "hello\r\n")
 	done := make(chan error, 1)
 	go func() {
 		done <- run(replArgs(fx.configPath, t.TempDir()), p.slave, full, stderr, runHooks{

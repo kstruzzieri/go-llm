@@ -349,6 +349,7 @@ var sentinelSentences = []struct {
 	{provider.ErrProviderMismatch, "a model's provider does not match its qualified name"},
 	{provider.ErrContentDenied, secretsBlockedMessage},
 	{provider.ErrDestinationInvalid, "a provider's name or base_url is not a valid destination"},
+	{provider.ErrSelfReviewRefused, "self-review refused: the selected reviewer authored changes in this session"},
 	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
 	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
 	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
@@ -361,6 +362,7 @@ var sentinelSentences = []struct {
 	{conversation.ErrNotFound, "no saved session matches"},
 	{rag.ErrDocumentChanged, "the managed source changed; retry"},
 	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
+	{analysis.ErrReviewMalformed, "the reviewer's reply was malformed"},
 	// The line editor's framing defects end a goal read and an answer read
 	// alike, so every ReadAnswer caller reads them too (#917 I3-A4).
 	{errSegmentFlagMissing, lineFramingText},

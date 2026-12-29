@@ -24,6 +24,15 @@ func (s *decisionLedgerStore) listVerified(ctx context.Context) ([]DecisionLedge
 	return entries, err
 }
 
+func enableTestDecisionLedger(t *testing.T, sess *replSession, out *bytes.Buffer) {
+	t.Helper()
+	dispatchSlash(t.Context(), out, sess, "/decisions on")
+	if !sess.decisionLedgerActive() {
+		t.Fatalf("enable decision ledger: %s", out.String())
+	}
+	t.Cleanup(func() { _ = sess.closeLateMounts() })
+}
+
 func TestDecisionLedger_SessionViews(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -36,11 +45,7 @@ func TestDecisionLedger_SessionViews(t *testing.T) {
 		if id != "" {
 			s.session = &session{id: id}
 		}
-		dispatchSlash(ctx, &out, s, "/decisions on")
-		if !s.decisionLedgerActive() {
-			t.Fatalf("enable: %s", out.String())
-		}
-		t.Cleanup(func() { _ = s.closeLateMounts() })
+		enableTestDecisionLedger(t, s, &out)
 		return s
 	}
 	// Independent sessions and stateless invocations share one workspace chain.
@@ -85,6 +90,40 @@ func TestDecisionLedger_SessionViews(t *testing.T) {
 	dispatchSlash(ctx, &out, s, "/decisions export")
 	if !strings.Contains(out.String(), "export failed") || strings.Contains(out.String(), "current.txt") {
 		t.Fatalf("export with invalid history: %s", out.String())
+	}
+}
+
+func TestDecisionLedger_ReviewAdvisory(t *testing.T) {
+	dir := initReviewTestRepo(t)
+	writeFixtureFile(t, dir, "main.go", "package main\n\n// review change\n")
+	for _, tc := range []struct {
+		name, reply string
+		staged      bool
+	}{
+		{"invalid", "invalid review", false},
+		{"accepted", sampleValidReviewJSON(nil, nil, "approve"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, tc.reply, nil, "")
+			h.sess.getenv = testGetenv(t.TempDir())
+			var out bytes.Buffer
+			enableTestDecisionLedger(t, h.sess, &out)
+			dispatchSlash(t.Context(), &out, h.sess, "/review")
+			entries, err := h.sess.decisions.listVerified(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.staged {
+				if h.sess.advisory != nil || len(entries) != 0 || !strings.Contains(out.String(), "review failed") {
+					t.Fatalf("invalid review changed the ledger: %s", out.String())
+				}
+				return
+			}
+			if h.sess.advisory == nil || len(entries) != 1 || entries[0].Body.EventType != DecisionEventAdvisoryStaged ||
+				entries[0].Body.Scope != "review" || entries[0].Body.Digest != h.sess.advisory.Digest {
+				t.Fatalf("expected one signed review advisory: %s", out.String())
+			}
+		})
 	}
 }
 

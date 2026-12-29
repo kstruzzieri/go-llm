@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -18,12 +19,7 @@ import (
 func enableDenialLedger(t *testing.T, sess *replSession) {
 	t.Helper()
 	sess.getenv = testGetenv(t.TempDir())
-	var out strings.Builder
-	dispatchSlash(t.Context(), &out, sess, "/decisions on")
-	if !sess.decisionLedgerActive() {
-		t.Fatalf("enable ledger: %s", out.String())
-	}
-	t.Cleanup(func() { _ = sess.closeLateMounts() })
+	enableTestDecisionLedger(t, sess, &bytes.Buffer{})
 }
 
 func TestDecisionLedgerHeadlessDenials(t *testing.T) {

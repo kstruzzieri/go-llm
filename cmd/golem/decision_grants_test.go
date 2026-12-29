@@ -44,24 +44,15 @@ func assertDecisionGrantChanges(t *testing.T, sess *replSession, sessionID strin
 	}
 }
 
-func enableDecisionGrantLedger(t *testing.T, sess *replSession, out *bytes.Buffer) {
-	t.Helper()
-	dispatchSlash(t.Context(), out, sess, "/decisions on")
-	if !sess.decisionLedgerActive() {
-		t.Fatalf("enable decision ledger: %s", out.String())
-	}
-	t.Cleanup(func() { _ = sess.closeLateMounts() })
-}
-
 func TestDecisionLedger_GrantSessionReset(t *testing.T) {
 	for _, command := range []string{"/clear", "/new", "/resume user:other", "/grants clear"} {
-		t.Run(command, func(t *testing.T) {
+		t.Run(strings.TrimPrefix(command, "/"), func(t *testing.T) {
 			root := t.TempDir()
 			sess := newSessionedTestSession(t, &captureCaller{answer: "ok"}, root, "workspace:current")
 			sess.root, sess.allowWrite = root, true
 			outgoing := sess.session.id
 			var out bytes.Buffer
-			enableDecisionGrantLedger(t, sess, &out)
+			enableTestDecisionLedger(t, sess, &out)
 			slash := func(line string) { dispatchSlash(t.Context(), &out, sess, line) }
 			slash("/auto-edits on") // Creates the grant store lazily.
 			sess.grants.grantWithLabel(grantScopeExec, "private-fixture-key", "private-fixture-command")
@@ -94,7 +85,7 @@ func TestDecisionLedger_GrantApprovalAndToggles(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	sess, _ := newWriteProvenanceSession(t, t.TempDir(), t.TempDir(), writeCallScript("a.txt", "private-fixture-content"), modeAsk, nil)
 	var out bytes.Buffer
-	enableDecisionGrantLedger(t, sess, &out)
+	enableTestDecisionLedger(t, sess, &out)
 	sessionID := sess.decisionSessionID()
 	src := newScannerSource(strings.NewReader("a\n"), &out)
 	if _, err := runOnce(t.Context(), &out, nil, sess, "apply edit", src); err != nil {
@@ -121,7 +112,7 @@ func TestDecisionLedger_GrantApprovalAndToggles(t *testing.T) {
 func TestDecisionLedger_GrantProjectTrust(t *testing.T) {
 	sess, _ := newTrustSession(t, "private-fixture-guidance")
 	var out bytes.Buffer
-	enableDecisionGrantLedger(t, sess, &out)
+	enableTestDecisionLedger(t, sess, &out)
 	trust := "/trust " + trustFixtureDigest(t, sess.root)
 	trustSlash(t, sess, trust)
 	trustSlash(t, sess, trust)

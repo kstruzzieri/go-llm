@@ -16,7 +16,7 @@ var reservedSlashCommands = []string{
 	"/sessions", "/search-sessions", "/resume", "/rewind", "/consult", "/model", "/mode", "/undo",
 	"/checkpoints", "/changes", "/jobs", "/remember", "/forget", "/memories", "/records",
 	"/tools", "/auto-edits", "/grants", "/edit", "/allow-write", "/allow-exec",
-	"/git-context", "/structure", "/compact", "/think", "/status", "/use", "/profile", "/destinations", "/decisions", "/escalate",
+	"/git-context", "/structure", "/compact", "/think", "/status", "/use", "/profile", "/destinations", "/decisions", "/escalate", "/review",
 }
 
 // ReservedSlashCommands returns a defensive copy of Golem's built-in slash
