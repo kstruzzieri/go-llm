@@ -16,6 +16,7 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 )
 
 // hostileText is what a server, model, subprocess or database might choose:
@@ -67,6 +68,8 @@ func hostileCorpus() []corpusCase {
 		{"config diagnostic", fmt.Errorf("%s: %w", hostileText, config.ErrConfigNotFound), "models.json: config_not_found"},
 		{"server error", fmt.Errorf("chat: %w", httpStatus500(hostileText)), "HTTP 500 Internal Server Error"},
 		{"no response", &url.Error{Op: "Post", URL: "http://x/" + hostileText, Err: &net.OpError{Op: "read", Net: "tcp", Err: hostile}}, "no response"},
+		{"openaicompat stream missing usage beside foreign text", fmt.Errorf("%s: %w", hostileText, openaicompat.ErrStreamMissingUsage), "the server's reply stream ended before its usage report"},
+		{"ollama malformed stream chunk beside foreign text", fmt.Errorf("ollama: decode chat chunk: %w: %s", ollama.ErrStreamChunkDecode, hostileText), "the server sent a malformed stream chunk"},
 		{"file error", &fs.PathError{Op: hostileText, Path: hostileText, Err: syscall.ENOENT}, syscall.ENOENT.Error()},
 		{"unrecognized", hostile, "x"},
 		{"unrecognized with a failed discard",

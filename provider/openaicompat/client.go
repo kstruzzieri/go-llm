@@ -586,7 +586,7 @@ func decodeJSONOrError(ctx context.Context, resp *http.Response, apiKey string, 
 		return nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("openaicompat: decode response: %w", err)
+		return wrapProtocolCause(ErrDecodeResponse, ErrDecodeResponse.Error(), err)
 	}
 	return nil
 }

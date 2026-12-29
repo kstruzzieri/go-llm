@@ -111,7 +111,7 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"writer argument is not text", `fmt.Fprintln(stderr, "x")`, nil},
 		{"view", `fmt.Fprintln(w, describeFailure(err).line("x"))`, nil},
 		{"run failure text", `writeRunLine("error: %s", runFailureText(err))`, nil},
-		{"cause helpers", `job.notice(causeOr(err, "x") + withCause("y", err) + errnoCause(err))`, nil},
+		{"cause helpers", `job.notice(causeOr(err, "x") + withCause("y", err) + errnoCause(err) + dataPathCause(err))`, nil},
 		{"golem facts", `fmt.Fprintln(w, strings.Join(ue.humanFacts(), "; "))`, nil},
 		{"errors.Is is a bool", `fmt.Fprintln(w, pick(errors.Is(err, io.EOF)))`, nil},
 		{"Sprintf alone is not a sink", `s := fmt.Sprintf("%v", err)`, nil},
@@ -180,6 +180,7 @@ var safePresenters = map[string][]int{
 	"causeOr":         {0}, // #857: bounded remote words, a golem path's errno, or the fallback
 	"withCause":       {1}, // golem's line and causeOr's clause
 	"safeCause":       {0}, // causeOr without the fallback
+	"dataPathCause":   {0}, // safeCause with dataPathFact path screening and cap (#925)
 	// golem's presenters built on those, each reviewed for #917:
 	"failureText":               {0}, // turnLine.failureText: the line's lead and the view
 	"consultFailureLine":        {0}, // fixed codes and an interceptor rule id

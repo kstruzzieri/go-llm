@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -35,6 +36,7 @@ import (
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 	"github.com/kstruzzieri/go-llm/rag"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"github.com/kstruzzieri/go-llm/signing"
@@ -1486,6 +1488,58 @@ func TestRouterRefusalSentences(t *testing.T) {
 			}
 			if got := describeFailure(err).line("x"); got != tc.want {
 				t.Errorf("line = %q\nwant   %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDescribeFailureProtocolSentinels(t *testing.T) {
+	for _, s := range protocolSentinelSentences {
+		t.Run(s.err.Error(), func(t *testing.T) {
+			wrapped := fmt.Errorf("%s: %w", hostileText, s.err)
+			got := describeFailure(wrapped).line("x")
+			assertNoHostile(t, got)
+			if got != s.text {
+				t.Errorf("describeFailure(direct) = %q, want %q", got, s.text)
+			}
+			exhausted := provider.NewChainExhaustedError([]error{wrapped})
+			gotEx := describeFailure(exhausted).line("x")
+			assertNoHostile(t, gotEx)
+			if gotEx != s.text {
+				t.Errorf("describeFailure(chain exhausted) = %q, want %q", gotEx, s.text)
+			}
+		})
+	}
+
+	// Transport/cancel precedence: a timeout, cancel, or TCP reset during a
+	// 2xx JSON body decode must keep its cancel/transport cause rather than
+	// blaming malformed JSON.
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "openaicompat decode canceled",
+			err:  fmt.Errorf("%w: %w", openaicompat.ErrDecodeResponse, context.Canceled),
+			want: "interrupted",
+		},
+		{
+			name: "openaicompat decode timed out",
+			err:  fmt.Errorf("%w: %w", openaicompat.ErrDecodeResponse, context.DeadlineExceeded),
+			want: "timed out",
+		},
+		{
+			name: "ollama decode transport reset",
+			err:  fmt.Errorf("%w: %w", ollama.ErrDecodeResponse, &net.OpError{Op: "read", Net: "tcp", Err: errors.New(hostileText)}),
+			want: "no response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeFailure(tc.err).line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
 			}
 		})
 	}

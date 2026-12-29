@@ -39,7 +39,7 @@ func (c *Client) ChatStream(ctx context.Context, req ChatRequest, fn func(ChatRe
 	return c.doStream(ctx, "/api/chat", req, func(raw json.RawMessage) error {
 		var resp ChatResponse
 		if err := json.Unmarshal(raw, &resp); err != nil {
-			return fmt.Errorf("ollama: decode chat chunk: %w", err)
+			return wrapProtocolCause(ErrStreamChunkDecode, "ollama: decode chat chunk", err)
 		}
 		return fn(resp)
 	})
