@@ -434,7 +434,7 @@ The flag does not select the Trusted profile. The `permissions:` line (under `-v
 - `exposure: unknown (could not read the record)` when the stored record could not be read
 - `exposure: clean (--no-session: each turn starts fresh)` under `-no-session`
 
-In an exposed conversation, or one whose record could not be read, `/grants`, `/tools` and `/auto-edits` show a held write grant as `auto-edits: on (suspended: this conversation is exposed)`. `/auto-edits on` still stores the grant, but no prompt in an exposed conversation consults it.
+In an exposed conversation, or one whose record could not be read, `/grants`, `/tools` and `/auto-edits` show a held write grant as `auto-edits: on (suspended: this conversation is exposed)`. `/auto-edits on` still stores the grant, but no prompt in an exposed conversation consults it. Under `-strict-approval`, each grant row in `/grants` also shows `active` or `suspended (<reason>)` with the bounded exposure reason; project-context snapshot trust (`project context`) stays `active` because strict approval suspends only tool and verifier grants.
 
 **What starts fresh.** The record belongs to the conversation, not to the grants:
 

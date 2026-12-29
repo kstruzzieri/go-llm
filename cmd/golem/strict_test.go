@@ -1126,3 +1126,166 @@ func TestApproveFreshNoteCannotSpoofItsPrompt(t *testing.T) {
 		t.Fatalf("the fake header must appear once, only as a marked line:\n%s", out)
 	}
 }
+
+func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
+	const secret = "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
+	seedAllScopes := func(sess *replSession) {
+		sess.allowWrite = true
+		sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
+		sess.grants.grantWithLabel(grantScopeExec, "exec:v3:1", "run_command: go test ./agent")
+		sess.grants.grantWithLabel(grantScopeExecPrefix, "exec-prefix:v1:2", "go test")
+		sess.grants.grant(grantScopeVerify, "verify:v2:3")
+		sess.grants.grant(grantScopeProjectContext, "pc:snapshot")
+	}
+
+	t.Run("clean strict conversation marks every grant active", func(t *testing.T) {
+		sess := newExposureSession(t)
+		sess.strictApproval = true
+		seedAllScopes(sess)
+
+		got := slashOutput(t, sess, "/grants")
+		want := "session grants: 5\n" +
+			cleanExposure + "\n" +
+			"auto-edits: on\n" +
+			"  g1  all-edits    active  workspace edits\n" +
+			"  g2  exact        active  run_command: go test ./agent\n" +
+			"  g3  exec-prefix  active  go test\n" +
+			"  g4  exact        active  verification command\n" +
+			"  g5  exact        active  project context\n"
+		if got != want {
+			t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("no-session strict marks every grant active", func(t *testing.T) {
+		sess := newExposureSession(t)
+		sess.strictApproval = true
+		sess.session, sess.runtime = nil, nil
+		seedAllScopes(sess)
+
+		got := slashOutput(t, sess, "/grants")
+		want := "session grants: 5\n" +
+			"exposure: clean (--no-session: each turn starts fresh)\n" +
+			"auto-edits: on\n" +
+			"  g1  all-edits    active  workspace edits\n" +
+			"  g2  exact        active  run_command: go test ./agent\n" +
+			"  g3  exec-prefix  active  go test\n" +
+			"  g4  exact        active  verification command\n" +
+			"  g5  exact        active  project context\n"
+		if got != want {
+			t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		record       *agent.Exposure
+		closeRuntime bool
+		wantExposure string
+		wantReason   string
+	}{
+		{
+			name:         "foreign mcp tool",
+			record:       &foreignExposure,
+			wantExposure: "exposure: foreign (mcp__docs__fetch)",
+			wantReason:   "foreign: mcp__docs__fetch",
+		},
+		{
+			name:         "foreign mcp tool redacted in header and rows",
+			record:       &agent.Exposure{Recorded: true, Foreign: true, First: "tool:mcp__docs__" + secret},
+			wantExposure: "exposure: foreign (mcp__docs__[REDACTED_SECRET])",
+			wantReason:   "foreign: mcp__docs__[REDACTED_SECRET]",
+		},
+		{
+			name:         "foreign consult",
+			record:       &agent.Exposure{Recorded: true, Foreign: true, First: "consult"},
+			wantExposure: "exposure: foreign (consult)",
+			wantReason:   "foreign: consult",
+		},
+		{
+			name:         "foreign without source",
+			record:       &agent.Exposure{Recorded: true, Foreign: true},
+			wantExposure: "exposure: foreign",
+			wantReason:   "foreign",
+		},
+		{
+			name:         "workspace detector hit",
+			record:       &agent.Exposure{Recorded: true, Foreign: true, First: "detector:typoglycemia path:docs/notes.txt"},
+			wantExposure: "exposure: workspace (detector:typoglycemia path:docs/notes.txt)",
+			wantReason:   "workspace: detector:typoglycemia path:docs/notes.txt",
+		},
+		{
+			name:         "unknown legacy history",
+			record:       &agent.Exposure{},
+			wantExposure: "exposure: unknown (history)",
+			wantReason:   "unknown: history",
+		},
+		{
+			name:         "unreadable exposure record",
+			closeRuntime: true,
+			wantExposure: "exposure: unknown (could not read the record)",
+			wantReason:   "unknown: could not read the record",
+		},
+	} {
+		t.Run("exposed "+tc.name, func(t *testing.T) {
+			sess := newExposureSession(t)
+			sess.strictApproval = true
+			if tc.record != nil {
+				seedRecord(t, sess, *tc.record)
+			}
+			if tc.closeRuntime {
+				if err := sess.runtime.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seedAllScopes(sess)
+
+			got := slashOutput(t, sess, "/grants")
+			if strings.Contains(got, secret) {
+				t.Fatal("/grants exposed the synthetic credential")
+			}
+			susp := "suspended (" + tc.wantReason + ")"
+			want := "session grants: 5\n" +
+				tc.wantExposure + "\n" +
+				suspendedEdits + "\n" +
+				"  g1  all-edits    " + susp + "  workspace edits\n" +
+				"  g2  exact        " + susp + "  run_command: go test ./agent\n" +
+				"  g3  exec-prefix  " + susp + "  go test\n" +
+				"  g4  exact        " + susp + "  verification command\n" +
+				"  g5  exact        active  project context\n"
+			if got != want {
+				t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+
+	t.Run("hostile and secret-bearing exposure reason stays bounded inert and redacted", func(t *testing.T) {
+		sess := newExposureSession(t)
+		sess.strictApproval = true
+		exp := agent.Exposure{
+			Recorded: true,
+			Foreign:  true,
+			First:    "detector:typoglycemia path:" + secret + "\n\x1b[2J\u202e" + strings.Repeat("Z", 10<<10),
+		}
+		seedRecord(t, sess, exp)
+		sess.grants.grantWithLabel(grantScopeExec, "exec:v3:1", "run_command: go test")
+
+		got := slashOutput(t, sess, "/grants")
+		if strings.Contains(got, secret) {
+			t.Fatal("/grants exposed the synthetic credential")
+		}
+		lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("want 3 lines (count, exposure, grant), got %d:\n%q", len(lines), got)
+		}
+		const label = "detector:typoglycemia path:[REDACTED_SECRET]"
+		requireOneInertLine(t, lines[1])
+		requireOneInertLine(t, lines[2])
+		if !strings.HasPrefix(lines[1], "exposure: workspace ("+label) || !strings.Contains(lines[2], "suspended (workspace: "+label) {
+			t.Fatal("expected a redacted workspace label in both the exposure header and grant row")
+		}
+		if notice := suspendedNotice(exp); strings.Contains(notice, secret) || !strings.Contains(notice, label) {
+			t.Fatal("approval notice did not redact the workspace label")
+		}
+	})
+}

@@ -143,17 +143,16 @@ func suspendedNotice(e agent.Exposure) string {
 // exposureSource reads an exposed record for the strict notice and /grants
 // (#584): the kind and label of the first exposing source. Classify the
 // original prefix before stripping "tool:" so a tool name cannot impersonate
-// a detector. The label is First, bounded, without its "tool:" prefix
-// and made one inert line as riskLine makes its badge, because an MCP tool
-// name comes from the server. A missing record reads as unknown "history",
-// as the agent reads it, and so does an unknown one with no First; a foreign
-// one with no First has no label.
+// a detector. Screen the bounded label here so the notice, exposure header
+// and grant rows all show one inert line with recognized secrets redacted.
+// Missing records and unknown records without First read as unknown
+// "history". A foreign record without First has no label.
 func exposureSource(e agent.Exposure) (kind, label string) {
 	if !e.Recorded {
 		return "unknown", "history"
 	}
 	label = strings.TrimPrefix(conversation.BoundExposureFirst(e.First), "tool:")
-	label = sanitizeApprovalPreview(promptfence.FlattenLine(label))
+	label = screenedField(promptfence.FlattenLine(label))
 	if e.Foreign {
 		if strings.HasPrefix(e.First, "detector:") {
 			return "workspace", label
