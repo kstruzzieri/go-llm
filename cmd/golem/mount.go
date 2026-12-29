@@ -371,12 +371,18 @@ func (s *replSession) closeLateMounts() error {
 		s.lateManager.Shutdown()
 		s.lateManager = nil
 	}
-	if s.lateStore == nil {
-		return nil
+	var errs []error
+	if s.lateDecisions != nil {
+		d := s.lateDecisions
+		s.lateDecisions = nil
+		errs = append(errs, d.Close())
 	}
-	store := s.lateStore
-	s.lateStore = nil
-	return store.Close()
+	if s.lateStore != nil {
+		store := s.lateStore
+		s.lateStore = nil
+		errs = append(errs, store.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // handleAllowExec implements /allow-exec (#372): the startup -allow-exec set

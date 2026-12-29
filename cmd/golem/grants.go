@@ -287,10 +287,10 @@ func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
 }
 
 // revoke removes one grant by (scope, key) (used by /auto-edits off and
-// project-context replacement).
-func (g *approvalGrants) revoke(scope, key string) {
+// project-context replacement) and reports the removed grant snapshot.
+func (g *approvalGrants) revoke(scope, key string) (grantRecord, bool) {
 	if g == nil {
-		return
+		return grantRecord{}, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -298,7 +298,9 @@ func (g *approvalGrants) revoke(scope, key string) {
 	if entry, ok := g.keys[gid]; ok {
 		delete(g.keys, gid)
 		delete(g.byID, entry.id)
+		return grantRecord{id: entry.id, scope: entry.key.scope, label: entry.label}, true
 	}
+	return grantRecord{}, false
 }
 
 // revokeByID removes a single active grant by its stable opaque ID (used by

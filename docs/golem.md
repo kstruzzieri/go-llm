@@ -741,7 +741,7 @@ Native confinement through Golem's own startup and late-mount paths is exercised
 
 ## REPL commands
 
-Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/changes`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/destinations`, `/grants`, `/auto-edits`, and `/mode` to switch the Permission Mode; `/allow-write` takes the checkpoint lease early, Trusted profile only, and Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), single-turn tool-capable profile escalation (`/escalate [profile-id] [prompt...]`), plus `/status`, `/context`, `/think`, `/model`, `/use`, `/tools`, `/edit`, and `/exit` (`/profile` points to `/use` for Model Profiles, to `-runtime-profile` for the Runtime Profile and to `/mode` for the Permission Mode). Any other line is sent to the agent as the current goal.
+Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/changes`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/destinations`, `/decisions`, `/grants`, `/auto-edits`, and `/mode` to switch the Permission Mode; `/allow-write` takes the checkpoint lease early, Trusted profile only, and Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), single-turn tool-capable profile escalation (`/escalate [profile-id] [prompt...]`), plus `/status`, `/context`, `/think`, `/model`, `/use`, `/tools`, `/edit`, and `/exit` (`/profile` points to `/use` for Model Profiles, to `-runtime-profile` for the Runtime Profile and to `/mode` for the Permission Mode). Any other line is sent to the agent as the current goal.
 
 `/status` redraws the startup view from the session's current state: the golem section, the details, the model-server section and needs attention. It reads local state only: it makes no network request, opens no database and asks no question. Its needs-attention block carries the dim qualifier `at startup, the model chain at its last check, and recipe names now`: most problems were recorded at startup; the model chain, and an input ceiling that fell back for it, is the one from the last tool-capability check, whose inconclusive entries keep the reason that check recorded and show the cooldown's end only while it still holds when `/status` draws; and recipe name clashes are the current set, which a successful `/recipes reload` replaces. Things you changed since startup show as they are now: `/allow-write` and `/allow-exec` mounts, an approved or cleared project-context trust, a completed `/undo`. The project-context row also says whether the current documents are published or an earlier snapshot is still installed. `status` is a reserved recipe name: a recipe called `status` is listed under needs attention as clashing with a built-in command, with a `Fix:` to change its `name` and run `/recipes reload`.
 
@@ -984,6 +984,35 @@ by a short list of blanket-approved changes (`grant_all_edits`, `mode_edit`,
 verification. When no blanket-approved changes exist, `/changes` says so
 explicitly and never claims that any file was read or reviewed.
 
+### Opt-in signed decision ledger (`-decision-ledger` and `/decisions`)
+
+Pass `-decision-ledger` at startup (or toggle `/decisions on` / `/decisions off`
+in the REPL) to record a sequence-numbered, SHA-256 hash-chained, Ed25519-signed
+ledger of host approval-boundary events under domain `"go-llm/decision-ledger/v1"`
+([ADR 0005](adr/0005-golem-signed-approval-decision-ledger-and-write-provenance.md)).
+When the feature is off (the default), every prompt and every stored byte is
+unchanged and no decision-ledger database is created.
+
+Entries are stored outside the repository under
+`<data-dir>/golem/decisions/<workspace-key>.db`, use the existing per-user
+Ed25519 signing key, and record content-light fields only (identifiers, paths,
+and SHA-256 digests — never raw prompts, answers, tool arguments, or tool
+outputs) across all six host approval-boundary events:
+
+- `goal_submitted` — SHA-256 digest of the submitted goal,
+- `approval_denied` — tool name, target path or digest, and an optional one-line
+  `operator`-authored reason prompted only when the ledger is enabled and
+  screened through `internal/secretscan` and control sanitization before storage,
+- `grant_changed` — created, revoked, or cleared opaque grant ID and scope
+  (never raw secret-bearing command arguments),
+- `strict_fresh_approval` — fresh `[y/N]` approval under `-strict-approval`,
+- `advisory_staged` — consultant or review source plus 64-hex SHA-256 digest,
+- `undo_applied` — checkpoint ID, affected paths, and inverse receipt IDs.
+
+Any signing or storage failure surfaces visibly and never silently drops an
+entry. Run `/decisions` to list verified entries or `/decisions export` to
+produce a PR-ready Markdown table.
+
 ### Offline integrity audit
 
 **Offline integrity audit:** close Golem, MCP, and other database writers cleanly
@@ -994,9 +1023,11 @@ golem audit -root /path/to/project
 golem audit -root /path/to/project -scope workspace
 golem audit -scope memory
 golem audit -root /path/to/project -scope proofs -agentflow-src /path/to/agentflow
+golem audit -root /path/to/project -scope decisions
 ```
 
-`-scope` accepts one of `all` (the default), `workspace`, `memory`, or `proofs`.
+`-scope` accepts one of `all` (the default), `workspace`, `memory`, `proofs`, or
+`decisions`.
 Audit runs without a model, session, or network service. It reads existing state
 without creating storage, signing records, migrating schemas, repairing evidence,
 or changing file permissions. Databases must already be checkpointed: a nonempty
@@ -1020,6 +1051,12 @@ consistency check, not an atomic snapshot of a running system.
   distinguishes an unavailable total from zero. Signed `legacy-unreviewed` records
   can verify without gaining a higher trust level. User `/remember` entries and
   FTS indexes are outside the signed-record claim.
+- `decisions` verifies the opt-in signed decision ledger
+  (`"go-llm/decision-ledger/v1"`) offline: Ed25519 signatures, workspace
+  binding, contiguous sequence numbers, and SHA-256 `prev_digest` hash-chain
+  continuity. Tampered, reordered, or dropped entries fail with `violation`.
+  `-scope all` includes `decisions` only when a decision ledger database is
+  present.
 - `proofs` covers `.agent/proof-pack.json` and its referenced evidence through
   AgentFlow's proposed versioned `verify-proof --integrity-only --json` interface.
   This upstream interface is not yet available; existing providers report

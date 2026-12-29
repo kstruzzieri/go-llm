@@ -212,6 +212,9 @@ type replSession struct {
 	journal           *checkpointJournal // nil unless writes or /rewind opened the store
 	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
 	changes           *sessionChangeTracker
+	decisionLedger    bool                 // opt-in -decision-ledger / /decisions on (ADR 0005)
+	decisions         *decisionLedgerStore // nil unless -decision-ledger or /decisions on opened it
+	lateDecisions     *decisionLedgerStore // closed by closeLateMounts when opened via /decisions on
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -334,6 +337,7 @@ func (s *replSession) bindJournalCallbacks(j *checkpointJournal) {
 		return
 	}
 	j.setOnCommitted(s.changeTracker().recordMutation)
+	j.setOnUndoApplied(s.recordDecisionUndoApplied)
 }
 
 // repairFacts is what a command response's repair lines may name: the
@@ -886,6 +890,32 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				tj.recordCallApproval(agent.ToolCallScope(actx), ev.ApprovalMode)
 			}
 		}
+		if !sess.decisionLedgerActive() {
+			return
+		}
+		if !ev.Approved {
+			body := DecisionLedgerBody{
+				EventType: DecisionEventApprovalDenied,
+				ToolName:  ev.Call.Function.Name,
+				Target:    decisionTargetForToolCall(ev.Call),
+			}
+			if ev.Reason != "" {
+				body.ReasonAuthor = "operator"
+				body.Reason = ev.Reason
+			}
+			sess.recordDecisionEntry(renderOut, body)
+			return
+		}
+		if ev.Fresh {
+			sess.recordDecisionEntry(renderOut, DecisionLedgerBody{
+				EventType: DecisionEventStrictFreshApproval,
+				ToolName:  ev.Call.Function.Name,
+				Target:    decisionTargetForToolCall(ev.Call),
+			})
+		}
+		if ev.GrantID != "" {
+			sess.recordDecisionGrantChanged(renderOut, "created", ev.GrantID, ev.GrantScope)
+		}
 	}
 	switch {
 	case turnReadOnly:
@@ -903,6 +933,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.mode = turnMode
 		ap.allowPrefixGrants = sess.stdinTerminal
 		ap.onDecision = onApprovalDecision
+		ap.promptDenialReason = sess.decisionLedgerActive()
 		approver = ap
 	}
 
@@ -1135,6 +1166,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	var preDirtyOK bool
 	if !opts.reviewRun {
 		preDirty, preDirtyOK = sess.capturePreTurnGitBaseline(runCtx)
+	}
+	if sess.decisionLedgerActive() {
+		sess.recordDecisionGoalSubmitted(renderOut, line)
 	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
@@ -1471,6 +1505,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleTrust(ctx, out, sess, fields)
 	case "/destinations":
 		handleDestinations(ctx, out, sess, fields)
+	case "/decisions":
+		handleDecisions(ctx, out, sess, fields)
 	case "/help":
 		_, _ = fmt.Fprint(out, golemHelp)
 		if len(sess.recipes) != 0 {
@@ -1682,11 +1718,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "on":
-			sess.grants.grant(grantScopeFiles, tools.WriteClassApprovalKey)
+			gid := sess.grants.grantWithLabel(grantScopeFiles, tools.WriteClassApprovalKey, "")
+			sess.recordDecisionGrantChanged(out, "created", gid, grantScopeFiles)
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "off":
-			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
+			if removed, ok := sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey); ok {
+				sess.recordDecisionGrantChanged(out, "revoked", removed.id, removed.scope)
+			}
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		default:
@@ -1723,12 +1762,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "session grant not found")
 				return "", false
 			}
+			sess.recordDecisionGrantChanged(out, "revoked", removed.id, removed.scope)
 			_, _ = fmt.Fprintf(out, "revoked session grant %s (%s: %s)\n", removed.id, grantDisplayScope(removed.scope), removed.label)
 			if note := modeApprovalNote(sess); note != "" {
 				_, _ = fmt.Fprintln(out, note)
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
+			sess.recordDecisionGrantChanged(out, "cleared", "all", "session")
 			revokedDest := len(sess.sessionRemoteGrants) > 0
 			sess.sessionRemoteGrants = nil
 			sess.suppressTOFU()
@@ -2326,6 +2367,8 @@ const golemHelp = `commands:
                  inspect project documents or approve their exact snapshot
   /destinations [revoke <id> | clear]
                  list, revoke, or clear remembered remote model destinations
+  /decisions [on|off|export]
+                 show, toggle, or export the opt-in signed decision ledger as PR-ready Markdown
   /grants [revoke <id> | clear]
                  list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)

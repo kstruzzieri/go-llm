@@ -26,6 +26,9 @@ type approvalEvent struct {
 	Fresh        bool
 	ViaGrant     bool
 	ViaMode      string
+	Reason       string
+	GrantID      string
+	GrantScope   string
 }
 
 func writeApprovalModeFor(toolName string, viaGrant bool, viaMode permissionMode) string {
@@ -76,6 +79,10 @@ type replApprover struct {
 	// onDecision, when non-nil, receives every completed approval or denial at
 	// this host boundary (ADR 0005).
 	onDecision func(ctx context.Context, ev approvalEvent)
+	// promptDenialReason prompts for an optional one-line operator reason after
+	// an interactive denial. Strictly false unless the opt-in decision ledger
+	// is enabled (ADR 0005).
+	promptDenialReason bool
 }
 
 func (a *replApprover) notifyDecision(ctx context.Context, ev approvalEvent) {
@@ -376,12 +383,18 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			return agent.ApprovalDecision{Approved: true}, nil
 		case "", "n", "no":
 			_, _ = fmt.Fprintln(a.out)
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
+			reason := ""
+			if a.promptDenialReason {
+				if rline, rok, rerr := a.src.ReadAnswer(ctx, "Denial reason (optional, Enter to skip): "); rerr == nil && rok {
+					reason = screenDecisionReason(rline)
+				}
+			}
+			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh, Reason: reason})
 			return agent.ApprovalDecision{}, nil
 		case "s", "session":
 			if grantable && prefixGrantable {
-				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
-				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
+				gid := a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh, GrantID: gid, GrantScope: scope})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "a", "always":
@@ -389,19 +402,21 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			// ONLY the exact session key so operator muscle memory never widens
 			// scope to a prefix (ADR 0004).
 			if grantable {
-				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				gid := a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
 				a.notifyDecision(ctx, approvalEvent{
 					Call:         call,
 					Approved:     true,
 					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
 					Fresh:        fresh,
+					GrantID:      gid,
+					GrantScope:   scope,
 				})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		case "p", "prefix":
 			if prefixGrantable {
-				a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
-				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
+				gid := a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
+				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh, GrantID: gid, GrantScope: prefixScope})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
 		}

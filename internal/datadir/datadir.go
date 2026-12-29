@@ -64,3 +64,9 @@ func WorkspaceKey(canonicalRoot string) string {
 func CheckpointDBPath(base, canonicalRoot string) string {
 	return filepath.Join(base, "golem", "checkpoints", WorkspaceKey(canonicalRoot)+".db")
 }
+
+// DecisionLedgerDBPath locates the opt-in signed decision ledger for a
+// canonical workspace root (ADR 0005).
+func DecisionLedgerDBPath(base, canonicalRoot string) string {
+	return filepath.Join(base, "golem", "decisions", WorkspaceKey(canonicalRoot)+".db")
+}

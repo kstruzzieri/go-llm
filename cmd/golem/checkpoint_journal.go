@@ -62,6 +62,7 @@ type checkpointJournal struct {
 	callApprovals   map[string]string // per-call dispatch scope -> closed-enum approval mode (ADR 0005)
 	requireApproval bool              // armed on host-approved turns so missing provenance fails closed
 	onCommitted     func(mutationID, path, approvalMode, undoOf string, at time.Time)
+	onUndoApplied   func(out io.Writer, checkpointID int64, paths, receiptIDs []string)
 
 	// crashAfterRestore, when non-nil, runs after a file's content is
 	// restored but before its progress flag persists. Test seam for the
@@ -155,6 +156,27 @@ func (j *checkpointJournal) notifyCommitted(mutationID, path, approvalMode, undo
 	j.mu.Unlock()
 	if fn != nil {
 		fn(mutationID, path, approvalMode, undoOf, at)
+	}
+}
+
+func (j *checkpointJournal) setOnUndoApplied(fn func(out io.Writer, checkpointID int64, paths, receiptIDs []string)) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.onUndoApplied = fn
+}
+
+func (j *checkpointJournal) notifyUndoApplied(out io.Writer, checkpointID int64, paths, receiptIDs []string) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	fn := j.onUndoApplied
+	j.mu.Unlock()
+	if fn != nil {
+		fn(out, checkpointID, paths, receiptIDs)
 	}
 }
 
@@ -1052,11 +1074,25 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 	}
 	for _, g := range groups {
 		unconfirmed := false
+		var restoredPaths []string
+		var inverseIDs []string
 		for _, f := range g.files {
 			e := evidence[f.id]
-			if !f.restored && !j.restoreFile(out, f, e) {
-				_, _ = fmt.Fprintln(out, "undo interrupted; run /undo to resume")
-				return false
+			if !f.restored {
+				ok, invID := j.restoreFile(out, f, e)
+				if !ok {
+					_, _ = fmt.Fprintln(out, "undo interrupted; run /undo to resume")
+					return false
+				}
+				restoredPaths = append(restoredPaths, f.path)
+				if invID != "" {
+					inverseIDs = append(inverseIDs, invID)
+				}
+			} else {
+				restoredPaths = append(restoredPaths, f.path)
+				if e.completedInverse != "" {
+					inverseIDs = append(inverseIDs, e.completedInverse)
+				}
 			}
 			unconfirmed = unconfirmed || e.unconfirmed
 		}
@@ -1068,6 +1104,7 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 				label = "[unconfirmed]"
 			}
 			_, _ = fmt.Fprintf(out, "undid checkpoint: %s %s\n", g.goal, label)
+			j.notifyUndoApplied(out, g.id, restoredPaths, inverseIDs)
 			fallback = undoUnsecuredText
 		}
 		if err != nil {
@@ -1096,16 +1133,16 @@ const (
 // restoreFile is called only after whole-batch authentication. It preserves the
 // immediate live guard, signs one new attempt before touching the filesystem,
 // and atomically commits observed applied evidence with restored progress.
-func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *checkpointEvidence) bool {
+func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *checkpointEvidence) (bool, string) {
 	ctx := context.Background()
 	// phase says how far the undo got; a cause the view names follows it.
-	fail := func(err error, phase string) bool {
+	fail := func(err error, phase string) (bool, string) {
 		j.latch(err)
 		if errors.Is(err, agenttools.ErrPreconditionMismatch) {
 			_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		}
 		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+phaseFailureText(err, phase))
-		return false
+		return false, ""
 	}
 	notRestored, unconfirmed, unrecorded := undoNotRestoredText, undoUnconfirmedText, undoUnrecordedText
 	if !f.existed {
@@ -1114,7 +1151,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	// finish records a file whose target state is reached: a failure before
 	// the store commits leaves the record unsaved, one after it (the receipt
 	// already printed) leaves the database files unsecured.
-	finish := func(err error, receipt string) bool {
+	finish := func(err error, receipt, invID string) (bool, string) {
 		if checkpointCommitted(err) {
 			_, _ = fmt.Fprintln(out, receipt)
 		}
@@ -1125,16 +1162,16 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 			}
 			return fail(err, phase)
 		}
-		return true
+		return true, invID
 	}
 	undid := "undid " + undoPathText(f.path)
 	if e.completedInverse != "" {
-		return finish(j.store.reconcileInverseIntent(ctx, f.id, e.completedInverse), undid+" (reconciled applied receipt)")
+		return finish(j.store.reconcileInverseIntent(ctx, f.id, e.completedInverse), undid+" (reconciled applied receipt)", e.completedInverse)
 	}
 	cur, err := j.liveState(f.path)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
-		return false
+		return false, ""
 	}
 	target := undoTargetFrom(cur, f)
 	if cur.equal(target) {
@@ -1146,11 +1183,11 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		if checkpointCommitted(err) {
 			e.unconfirmed = true
 		}
-		return finish(err, notice+"\n"+undid)
+		return finish(err, notice+"\n"+undid, "")
 	}
 	if !matchesAfter(cur, f) {
 		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
-		return false
+		return false, ""
 	}
 	if j.signer == nil || j.verifier == nil {
 		return fail(signing.ErrUninitializedKey, notRestored)
@@ -1228,7 +1265,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	if checkpointCommitted(commitErr) {
 		j.notifyCommitted(body.MutationID, body.Path, agenttools.ApprovalModeUndo, body.UndoOf, time.Now().UTC())
 	}
-	return finish(commitErr, undid)
+	return finish(commitErr, undid, body.MutationID)
 }
 
 // formatCheckpointBytes renders a prior-content byte count for /checkpoints.

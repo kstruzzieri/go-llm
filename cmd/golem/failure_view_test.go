@@ -969,8 +969,8 @@ func TestChangedErrorChains(t *testing.T) {
 			{"empty source", parseErr("-agentflow-src="), fmt.Errorf("golem audit: -agentflow-src requires a non-empty value"), "-agentflow-src requires a non-empty value"},
 			{"agentflow env", parseErr("-agentflow-env", "NAME=x"), fmt.Errorf("golem audit: -agentflow-env: %w", envChild),
 				"-agentflow-env entry 1 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
-			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", marks),
-				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, or proofs)`},
+			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, proofs, or decisions)", marks),
+				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, proofs, or decisions)`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if tc.err.Error() != tc.old.Error() {
@@ -1395,7 +1395,7 @@ func TestFieldCapsKeepRepairs(t *testing.T) {
 	t.Run("audit scope", func(t *testing.T) {
 		var out, errOut strings.Builder
 		_ = runAuditWith(t.Context(), []string{"-scope", flood}, &out, &errOut, auditScanners{})
-		if want := "golem audit: invalid -scope " + quoted + " (want all, workspace, memory, or proofs)\n"; errOut.String() != want {
+		if want := "golem audit: invalid -scope " + quoted + " (want all, workspace, memory, proofs, or decisions)\n"; errOut.String() != want {
 			t.Errorf("stderr = %q, want %q", errOut.String(), want)
 		}
 	})
