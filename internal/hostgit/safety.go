@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -206,6 +207,65 @@ func Run(ctx context.Context, opts CommandOptions, maxStdout int, args ...string
 		}
 	}
 	return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+}
+
+// StreamWithInput executes one hardened Git command with optional stdin and
+// streams its stdout to consume while capping stderr and honoring WaitDelay.
+// If consume returns an error before EOF, the child process context is canceled
+// so the subprocess exits promptly without hanging on a full stdout pipe.
+func StreamWithInput(ctx context.Context, opts CommandOptions, stdin io.Reader, consume func(io.Reader) error, args ...string) error {
+	if consume == nil {
+		return errors.New("git: nil stdout consumer")
+	}
+	if opts.WaitDelay <= 0 {
+		opts.WaitDelay = DefaultWaitDelay
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd, err := CommandWithOptions(runCtx, opts, args...)
+	if err != nil {
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stderr := &CapWriter{Max: DefaultStderrCap}
+	cmd.Stderr = stderr
+	cmd.WaitDelay = opts.WaitDelay
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	consumeErr := consume(stdout)
+	if consumeErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if consumeErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("git %s: %w", strings.Join(args, " "), ctxErr)
+		}
+		return consumeErr
+	}
+	if waitErr == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), ctxErr)
+	}
+	var exit *exec.ExitError
+	if errors.As(waitErr, &exit) {
+		return &ExitError{
+			Args:   slices.Clone(args),
+			Code:   exit.ExitCode(),
+			Stderr: SanitizeText(strings.TrimSpace(stderr.String())),
+		}
+	}
+	return fmt.Errorf("git %s: %w", strings.Join(args, " "), waitErr)
 }
 
 // VerifyRepository validates that opts.Workspace lies inside a non-bare,

@@ -312,6 +312,10 @@ type replSession struct {
 	// getenv resolves environment variables for session-scoped paths; nil
 	// selects os.Getenv via env().
 	getenv func(string) string
+
+	// structureGitPath overrides the host git executable used by /structure in
+	// tests; empty selects "git".
+	structureGitPath string
 }
 
 // env returns the session's environment lookup, defaulting to os.Getenv.
@@ -1540,13 +1544,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
-		sess.changes.reset()
 		if sess.session == nil {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
 			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
@@ -1565,8 +1570,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
-		sess.changes.reset()
 		if sess.session == nil {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
@@ -1576,6 +1581,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
+				sess.changes.reset()
 				sess.resetAuthorState()
 				sess.pressure = nil
 				_, _ = fmt.Fprintf(out, "session: %s (new)\n", sess.session.id)
@@ -1813,6 +1819,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleAllowExec(ctx, out, sess, fields)
 	case "/git-context":
 		handleGitContext(ctx, out, sess, fields)
+	case "/structure":
+		handleStructure(ctx, out, sess, fields)
 	case "/compact":
 		handleCompact(ctx, out, sess, fields)
 	case "/think":
@@ -2368,6 +2376,8 @@ const golemHelp = `commands:
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
                  re-capture the repository snapshot (branch, status, recent commits) in the system prompt
+  /structure [base]
+                 show touched Go packages and import changes against base (default HEAD) and check optional .golem-structure.json rules
   /think [off|on|low|medium|high|default]
                  show or set reasoning control for the rest of this process
   /remember [--global] <text>

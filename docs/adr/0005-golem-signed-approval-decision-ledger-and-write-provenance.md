@@ -68,6 +68,6 @@ Any signing or storage failure surfaces visibly to the operator and never silent
 - Existing v3 checkpoint stores upgrade additively to v4 without rewriting historical receipts; offline `golem audit -scope workspace` accepts both v3 and v4 stores and reports `unknown` mode for pre-provenance v1 receipts.
 - All six write paths (interactive prompt, blanket session/mode grants, headless `-allow-tool`, late `/allow-write`, `promote_artifact`, and `/undo`/`/rewind`) share the same host-side provenance contract and cannot be forged by tool output.
 - Turning off `-decision-ledger` leaves prompts, checkpoint bytes, and filesystem layout untouched.
-- `golem audit -scope decisions` detects modified, reordered, or deleted ledger entries through per-entry Ed25519 signatures and `prev_digest` hash chaining.
+- `golem audit -scope decisions` detects modified entries, reordering and gaps in retained history. Detecting a missing suffix would require an independently retained chain tip.
 
 The [Golem guide](../golem.md) and [least privilege](../least-privilege.md) describe the CLI flags, REPL commands, and audit scopes in detail.
