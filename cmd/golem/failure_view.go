@@ -352,7 +352,7 @@ var sentinelSentences = []struct {
 	{provider.ErrSelfReviewRefused, "self-review refused: the selected reviewer authored changes in this session"},
 	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
 	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
-	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
+	{errCheckpointLeaseHeld, checkpointLeaseHeldText},
 	{memory.ErrNotFound, "no memory matches that id"},
 	{memory.ErrAmbiguous, "the id prefix matches more than one memory"},
 	{memory.ErrBadScope, "the memory scope is not valid"},
