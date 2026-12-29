@@ -31,13 +31,95 @@ func auditDecisionsWithEnv(ctx context.Context, root string, getenv func(string)
 	if err != nil || validatePathOutsideWorkspace(path, canonical) != nil {
 		return auditStoreFailure(root, "incomplete", "store-unavailable", "Store is unavailable or unsafe.")
 	}
-	return withAuditStore(ctx, path, func(db *sql.DB, _ string) auditResult {
-		return scanAuditDecisions(ctx, canonical, getenv, &decisionLedgerStore{
-			db:            db,
-			dbPath:        path,
-			workspaceHash: agenttools.ContentHash([]byte(canonical)),
-		})
+	store := &decisionLedgerStore{dbPath: path, workspaceHash: agenttools.ContentHash([]byte(canonical))}
+	result = withAuditStore(ctx, path, func(db *sql.DB, _ string) auditResult {
+		store.db = db
+		return scanAuditDecisions(ctx, canonical, getenv, store)
 	})
+	if result.outcome != "not-present" {
+		return result
+	}
+	return auditDecisionCheckpoint(ctx, canonical, getenv, store, result, "")
+}
+
+func decisionAuditVerifier(root string, getenv func(string) string) (signing.Verifier, error) {
+	base, err := dataDirBase(getenv)
+	if err != nil {
+		return nil, err
+	}
+	key := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
+	if err := validatePathOutsideWorkspace(key, root); err != nil {
+		return nil, err
+	}
+	return loadAuditWorkspaceVerifier(key)
+}
+
+// A checkpoint survives deletion of the whole database. Only an authenticated
+// checkpoint can establish that a particular history should be present.
+func auditDecisionCheckpoint(ctx context.Context, root string, getenv func(string) string, store *decisionLedgerStore, result auditResult, last string) auditResult {
+	fail := func(outcome, code, message string) auditResult {
+		failed := auditStoreFailure(store.dbPath, outcome, code, message)
+		failed.checked = result.checked
+		return failed
+	}
+	unavailable := func() auditResult {
+		return fail("incomplete", "decision-checkpoint-unavailable", "A trusted decision checkpoint is unavailable. Ledger completeness is unknown.")
+	}
+	checkpoint, err := newDecisionCheckpoint(getenv, root)
+	if err != nil {
+		return unavailable()
+	}
+	dir, exists, err := checkpoint.open(false)
+	if err != nil {
+		return unavailable()
+	}
+	var raw []byte
+	if exists {
+		raw, err = checkpoint.read(dir)
+		if errors.Join(err, dir.Close()) != nil {
+			return unavailable()
+		}
+	}
+	if raw == nil {
+		if result.outcome == "not-present" {
+			return result
+		}
+		return unavailable()
+	}
+	verifier := store.verifier
+	if verifier == nil {
+		verifier, err = decisionAuditVerifier(root, getenv)
+		if err != nil {
+			return unavailable()
+		}
+	}
+	tip, err := verifyDecisionTip(ctx, raw, store.workspaceHash, verifier)
+	if ctx.Err() != nil {
+		return unavailable()
+	}
+	if err != nil {
+		return fail("violation", "decision-checkpoint-invalid", "Decision checkpoint signature or workspace binding is invalid.")
+	}
+	if result.outcome == "not-present" && tip.Sequence == 0 {
+		return unavailable()
+	}
+	// Even a stale checkpoint must match the verified prefix at its
+	// sequence. A divergent prefix is evidence of conflicting histories.
+	if tip.Sequence < result.checked {
+		last = DecisionLedgerGenesisDigest
+		if tip.Sequence > 0 {
+			if err := store.db.QueryRowContext(ctx, "SELECT entry_hash FROM decision_entries WHERE sequence = ?", tip.Sequence).Scan(&last); err != nil {
+				return auditStoreReadFailure(store.dbPath, err)
+			}
+		}
+	}
+	if tip.Sequence > result.checked || tip.Digest != last {
+		return fail("violation", "decision-rollback", "Decision history is missing or differs from its signed checkpoint.")
+	}
+	if tip.Sequence < result.checked {
+		return fail("incomplete", "decision-checkpoint-stale", "The ledger extends beyond its checkpoint. Verify the last publication before continuing.")
+	}
+	return result
 }
 
 func scanAuditDecisions(ctx context.Context, root string, getenv func(string) string, store *decisionLedgerStore) (result auditResult) {
@@ -70,7 +152,7 @@ func scanAuditDecisions(ctx context.Context, root string, getenv func(string) st
 	if err := store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return auditStoreReadFailure(store.dbPath, err)
 	}
-	if version != decisionLedgerSchemaVersion {
+	if version != 1 && version != decisionLedgerSchemaVersion {
 		return fail("incomplete", "decisions-schema", store.dbPath, "Decision ledger schema is unsupported.")
 	}
 
@@ -95,7 +177,6 @@ func scanAuditDecisions(ctx context.Context, root string, getenv func(string) st
 		return fail("violation", "decisions-schema", store.dbPath, "Required decision ledger structure is invalid.")
 	}
 
-	var verifier signing.Verifier
 	expectedSeq := int64(1)
 	prevDigest := DecisionLedgerGenesisDigest
 	for cursor := int64(0); ; {
@@ -109,20 +190,13 @@ func scanAuditDecisions(ctx context.Context, root string, getenv func(string) st
 		if len(entries) == 0 {
 			break
 		}
-		if verifier == nil {
-			base, err := dataDirBase(getenv)
+		if store.verifier == nil {
+			store.verifier, err = decisionAuditVerifier(root, getenv)
 			if err != nil {
 				return fail("incomplete", "decisions-key", store.dbPath, "Trusted decision ledger verifier is unavailable or mismatched.")
 			}
-			key := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
-			if validatePathOutsideWorkspace(key, root) != nil {
-				return fail("incomplete", "decisions-key", key, "Trusted decision ledger verifier is unavailable or mismatched.")
-			}
-			verifier, err = loadAuditWorkspaceVerifier(key)
-			if err != nil {
-				return fail("incomplete", "decisions-key", key, "Trusted decision ledger verifier is unavailable or mismatched.")
-			}
 		}
+		verifier := store.verifier
 		for _, row := range entries {
 			seqLabel := strconv.FormatInt(row.sequence, 10)
 			if row.sequence != expectedSeq {
@@ -150,5 +224,5 @@ func scanAuditDecisions(ctx context.Context, root string, getenv func(string) st
 			cursor = row.sequence
 		}
 	}
-	return result
+	return auditDecisionCheckpoint(ctx, root, getenv, store, result, prevDigest)
 }

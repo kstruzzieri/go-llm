@@ -1042,6 +1042,22 @@ to produce a Markdown table for that session. Both commands verify the full
 workspace chain before displaying entries. Each invocation without a persisted
 session gets its own ledger ID.
 
+Golem keeps a signed checkpoint for each workspace in
+`<data-dir>/golem/decision-checkpoints/<workspace-key>.json`, separate from
+the decision database. It records the workspace hash, signer ID, last sequence
+number and last entry digest. It contains no decision text. On first enabling
+recording with an older ledger, Golem verifies the retained history, saves its
+first checkpoint and upgrades the database to version 2. Earlier losses cannot
+be detected retroactively. Older binaries cannot append to version 2.
+
+Back up both directories together with writers stopped. If a database commit
+succeeds but checkpoint publication fails, Golem reports an error. A mismatch
+blocks recording, listing and export. Stop all writers, run the offline audit,
+preserve both files and reconcile them against a trusted backup before resuming.
+Restoring or losing both local copies together can go undetected. Retain a
+separate trusted copy of the latest checkpoint if you need to detect a rollback
+of the entire data directory.
+
 ### Offline integrity audit
 
 **Offline integrity audit:** close Golem, MCP, and other database writers cleanly
@@ -1083,11 +1099,13 @@ consistency check, not an atomic snapshot of a running system.
 - `decisions` verifies the opt-in signed decision ledger
   (`"go-llm/decision-ledger/v1"`) offline: Ed25519 signatures, workspace
   binding, contiguous sequence numbers, and SHA-256 `prev_digest` hash-chain
-  continuity. Changed entries, reordering and gaps in retained history fail
-  with `violation`. A missing suffix requires an independent record of the tip
-  to detect.
-  `-scope all` includes `decisions` only when a decision ledger database is
-  present.
+  continuity. It compares the verified history with the signed checkpoint.
+  A modified entry, gap, bad signature, conflicting history, missing final
+  entries or loss of a checkpointed nonempty database yields `violation`.
+  A missing or unreadable checkpoint, an unavailable verifier or a ledger
+  ahead of a matching checkpoint yields `incomplete`. Offline audit never
+  creates a baseline. `-scope all` includes `decisions` when either the
+  database or its checkpoint remains.
 - `proofs` covers `.agent/proof-pack.json` and its referenced evidence through
   AgentFlow's proposed versioned `verify-proof --integrity-only --json` interface.
   This upstream interface is not yet available; existing providers report

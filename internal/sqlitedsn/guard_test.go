@@ -336,7 +336,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/golem/checkpoint_store.go", "openCheckpointStoreAt", resolveOpen, reresolve},
 		{"cmd/golem/checkpoint_store.go", "checkpointStore.secure", []string{"memory.SecureResolvedDBFiles"}, reresolve},
 		// Golem opt-in decision ledger resolves once upfront and secures its resolved Disk (ADR 0005).
-		{"cmd/golem/decision_ledger_store.go", "openDecisionLedgerStore", resolveOpen, reresolve},
+		{"cmd/golem/decision_ledger_store.go", "openDecisionLedgerLocked", resolveOpen, reresolve},
 		// Golem checkpoint snapshot peek/browse resolves its literal path once (#944).
 		{"cmd/golem/checkpoint_store.go", "withCheckpointSnapshot", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withCheckpointSnapshotTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/golem/checkpoint_store.go", "withCheckpointSnapshotTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},

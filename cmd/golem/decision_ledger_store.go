@@ -20,7 +20,7 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
-const decisionLedgerSchemaVersion = 1
+const decisionLedgerSchemaVersion = 2 // requires an independently stored checkpoint
 
 // decisionLedgerStore persists sequence-numbered, hash-chained, Ed25519-signed
 // decision ledger entries in a dedicated hardened per-workspace SQLite DB
@@ -28,6 +28,7 @@ const decisionLedgerSchemaVersion = 1
 // via -decision-ledger or /decisions on.
 type decisionLedgerStore struct {
 	mu            sync.Mutex
+	checkpoint    decisionCheckpoint
 	db            *sql.DB
 	dbPath        string
 	workspaceHash string
@@ -68,6 +69,32 @@ func openDecisionLedgerStore(ctx context.Context, getenv func(string) string, ro
 	canonicalRoot, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
 		return nil, err
+	}
+	checkpoint, err := newDecisionCheckpoint(getenv, canonicalRoot)
+	if err != nil {
+		return nil, err
+	}
+	var store *decisionLedgerStore
+	err = checkpoint.locked(ctx, func(dir *os.Root) error {
+		var openErr error
+		store, openErr = openDecisionLedgerLocked(ctx, getenv, canonicalRoot, path, emit, checkpoint, dir)
+		return openErr
+	})
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("golem: open decision ledger: %w", err), store.Close())
+	}
+	return store, nil
+}
+
+func openDecisionLedgerLocked(ctx context.Context, getenv func(string) string, canonicalRoot, path string, emit func(string), checkpoint decisionCheckpoint, checkpointDir *os.Root) (*decisionLedgerStore, error) {
+	raw, err := checkpoint.read(checkpointDir)
+	if err != nil {
+		return nil, err
+	}
+	if raw != nil {
+		if _, err := os.Lstat(path); err != nil {
+			return nil, fmt.Errorf("golem: checkpoint exists but ledger is unavailable: %w", err)
+		}
 	}
 	target, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
@@ -115,16 +142,44 @@ func openDecisionLedgerStore(ctx context.Context, getenv func(string) string, ro
 
 	s := &decisionLedgerStore{
 		db:            db,
+		checkpoint:    checkpoint,
 		dbPath:        disk,
 		workspaceHash: agenttools.ContentHash([]byte(canonicalRoot)),
 		runID:         "ephemeral:" + rand.Text(),
 	}
-	signer, verifier, err := loadDecisionLedgerSigning(ctx, getenv, canonicalRoot, s, emit)
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fail(err)
+	}
+	if raw == nil && version != 1 {
+		return fail(errInvalidDecisionCheckpoint)
+	}
+	signer, verifier, err := loadDecisionLedgerSigning(ctx, getenv, canonicalRoot, s, emit, raw != nil)
 	if err != nil {
 		return fail(err)
 	}
 	s.signer = signer
 	s.verifier = verifier
+	// v1 has no checkpoint. Establish a baseline only after every retained
+	// entry verifies. Never re-baseline a v2 ledger after checkpoint loss.
+	err = s.walkEntries(ctx, verifier, nil, func(seq int64, digest string) error {
+		if raw != nil {
+			return s.checkTip(ctx, checkpointDir, seq, digest)
+		}
+		initial, err := s.signTip(ctx, seq, digest)
+		if err != nil {
+			return err
+		}
+		return checkpoint.ops.replace(ctx, checkpointDir, checkpoint.name, initial)
+	})
+	if err != nil {
+		return fail(fmt.Errorf("golem: decision ledger history verification failed: %w", err))
+	}
+	if version == 1 {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", decisionLedgerSchemaVersion)); err != nil {
+			return fail(err)
+		}
+	}
 	return s, nil
 }
 
@@ -136,7 +191,7 @@ func migrateDecisionLedger(ctx context.Context, db *sql.DB, disk string) error {
 	if version > decisionLedgerSchemaVersion {
 		return fmt.Errorf("golem: decision ledger db %s is schema v%d; this binary supports up to v%d", disk, version, decisionLedgerSchemaVersion)
 	}
-	if version == decisionLedgerSchemaVersion {
+	if version == 1 || version == decisionLedgerSchemaVersion {
 		return nil
 	}
 	if version != 0 {
@@ -152,7 +207,7 @@ func migrateDecisionLedger(ctx context.Context, db *sql.DB, disk string) error {
 			entry_json TEXT    NOT NULL,
 			entry_hash TEXT    NOT NULL
 		)`,
-		fmt.Sprintf("PRAGMA user_version = %d", decisionLedgerSchemaVersion),
+		`PRAGMA user_version = 1`,
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -165,7 +220,7 @@ func migrateDecisionLedger(ctx context.Context, db *sql.DB, disk string) error {
 	return nil
 }
 
-func loadDecisionLedgerSigning(ctx context.Context, getenv func(string) string, canonicalRoot string, store *decisionLedgerStore, emit func(string)) (signing.Signer, signing.Verifier, error) {
+func loadDecisionLedgerSigning(ctx context.Context, getenv func(string) string, canonicalRoot string, store *decisionLedgerStore, emit func(string), checkpointExists bool) (signing.Signer, signing.Verifier, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
 		return nil, nil, &dataPathError{err: err}
@@ -180,7 +235,7 @@ func loadDecisionLedgerSigning(ctx context.Context, getenv func(string) string, 
 	}
 	var signer *signing.Ed25519Signer
 	created := false
-	if len(first) > 0 {
+	if len(first) > 0 || checkpointExists {
 		signer, err = signing.LoadEd25519(keyPath)
 	} else {
 		signer, created, err = loadOrCreateSigningKey(keyPath)
@@ -194,11 +249,7 @@ func loadDecisionLedgerSigning(ctx context.Context, getenv func(string) string, 
 	if created && emit != nil {
 		emit(fmt.Sprintf("new signing identity: kid %s (key file %s)", signer.KeyID(), dataPathField(keyPath)))
 	}
-	verifier := signer.Verifier()
-	if err := store.walkVerified(ctx, verifier, nil); err != nil {
-		return nil, nil, fmt.Errorf("golem: decision ledger history verification failed: %w", err)
-	}
-	return signer, verifier, nil
+	return signer, signer.Verifier(), nil
 }
 
 func (s *decisionLedgerStore) Close() error {
@@ -229,6 +280,16 @@ func (s *decisionLedgerStore) append(ctx context.Context, body DecisionLedgerBod
 	if s.db == nil || s.signer == nil || s.verifier == nil {
 		return DecisionLedgerEntry{}, errors.New("golem: decision ledger store is closed")
 	}
+	var entry DecisionLedgerEntry
+	err := s.checkpoint.locked(ctx, func(dir *os.Root) error {
+		var appendErr error
+		entry, appendErr = s.appendLocked(ctx, body, dir)
+		return appendErr
+	})
+	return entry, err
+}
+
+func (s *decisionLedgerStore) appendLocked(ctx context.Context, body DecisionLedgerBody, dir *os.Root) (DecisionLedgerEntry, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return DecisionLedgerEntry{}, fmt.Errorf("golem: decision ledger tx begin: %w", err)
@@ -241,6 +302,9 @@ func (s *decisionLedgerStore) append(ctx context.Context, body DecisionLedgerBod
 		lastHash = DecisionLedgerGenesisDigest
 	} else if err != nil {
 		return DecisionLedgerEntry{}, errors.Join(fmt.Errorf("golem: decision ledger tip: %w", err), tx.Rollback())
+	}
+	if err := s.checkTip(ctx, dir, lastSeq, lastHash); err != nil {
+		return DecisionLedgerEntry{}, errors.Join(err, tx.Rollback())
 	}
 	body.Sequence = lastSeq + 1
 	body.PrevDigest = lastHash
@@ -261,6 +325,10 @@ func (s *decisionLedgerStore) append(ctx context.Context, body DecisionLedgerBod
 		return DecisionLedgerEntry{}, errors.Join(err, tx.Rollback())
 	}
 	entryHash := agenttools.ContentHash(raw)
+	tip, err := s.signTip(ctx, body.Sequence, entryHash)
+	if err != nil {
+		return DecisionLedgerEntry{}, errors.Join(err, tx.Rollback())
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO decision_entries (sequence, entry_json, entry_hash) VALUES (?, ?, ?)`,
 		entry.Body.Sequence, string(raw), entryHash); err != nil {
 		return DecisionLedgerEntry{}, errors.Join(fmt.Errorf("golem: insert decision entry: %w", err), tx.Rollback())
@@ -268,8 +336,11 @@ func (s *decisionLedgerStore) append(ctx context.Context, body DecisionLedgerBod
 	if err := tx.Commit(); err != nil {
 		return DecisionLedgerEntry{}, errors.Join(fmt.Errorf("golem: commit decision entry: %w", err), memory.SecureResolvedDBFiles(s.dbPath))
 	}
-	if err := memory.SecureResolvedDBFiles(s.dbPath); err != nil {
-		return entry, fmt.Errorf("golem: harden decision ledger db: %w", err)
+	// After commit finish publication even when the caller cancels. A failed
+	// replacement leaves a detectable mismatch and blocks further appends.
+	publishErr := s.checkpoint.ops.replace(context.WithoutCancel(ctx), dir, s.checkpoint.name, tip)
+	if err := errors.Join(publishErr, memory.SecureResolvedDBFiles(s.dbPath)); err != nil {
+		return entry, &decisionCheckpointError{cause: fmt.Errorf("decision committed but checkpoint publication or file protection failed: %w", err)}
 	}
 	return entry, nil
 }
@@ -305,6 +376,14 @@ func (s *decisionLedgerStore) scan(ctx context.Context, afterSeq int64, limit in
 // walkVerified authenticates the entire workspace chain in order. Callers
 // must discard collected entries on any error, including a later broken link.
 func (s *decisionLedgerStore) walkVerified(ctx context.Context, verifier signing.Verifier, visit func(DecisionLedgerEntry)) error {
+	return s.checkpoint.locked(ctx, func(dir *os.Root) error {
+		return s.walkEntries(ctx, verifier, visit, func(seq int64, digest string) error {
+			return s.checkTip(ctx, dir, seq, digest)
+		})
+	})
+}
+
+func (s *decisionLedgerStore) walkEntries(ctx context.Context, verifier signing.Verifier, visit func(DecisionLedgerEntry), finish func(int64, string) error) error {
 	expectedSeq := int64(1)
 	prevDigest := DecisionLedgerGenesisDigest
 	for cursor := int64(0); ; {
@@ -313,7 +392,7 @@ func (s *decisionLedgerStore) walkVerified(ctx context.Context, verifier signing
 			return err
 		}
 		if len(entries) == 0 {
-			return nil
+			return finish(cursor, prevDigest)
 		}
 		for _, row := range entries {
 			if row.sequence != expectedSeq {

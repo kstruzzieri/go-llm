@@ -460,7 +460,9 @@ func sortDestTrustRecords(records []destinationTrustRecord) {
 	})
 }
 
-type destTrustFileOps struct {
+// privateFileOps shares the rooted I/O, writer lease and durable replacement
+// protocol between destination trust and decision checkpoints.
+type privateFileOps struct {
 	afterLstat    func(string)
 	beforePublish func()
 	write         func(*os.File, []byte) (int, error)
@@ -471,8 +473,8 @@ type destTrustFileOps struct {
 	leaseBudget   time.Duration
 }
 
-func defaultDestTrustFileOps() destTrustFileOps {
-	return destTrustFileOps{
+func defaultPrivateFileOps() privateFileOps {
+	return privateFileOps{
 		write:    (*os.File).Write,
 		syncFile: (*os.File).Sync,
 		rename:   (*os.Root).Rename,
@@ -501,7 +503,7 @@ type destinationTrustStore struct {
 	dir       string
 	workspace string // optional canonical workspace root; when non-empty, dir must stay outside it
 	clock     func() time.Time
-	ops       destTrustFileOps
+	ops       privateFileOps
 }
 
 func newDestinationTrustStore(getenv func(string) string, workspace string) (*destinationTrustStore, error) {
@@ -531,7 +533,7 @@ func newDestinationTrustStoreAt(base, workspace string) (*destinationTrustStore,
 		dir:       dir,
 		workspace: workspace,
 		clock:     time.Now,
-		ops:       defaultDestTrustFileOps(),
+		ops:       defaultPrivateFileOps(),
 	}, nil
 }
 
@@ -575,18 +577,22 @@ func (s *destinationTrustStore) openRoot(create bool) (*os.Root, bool, error) {
 			return nil, false, destTrustUnsafeErr(err)
 		}
 	}
-	volume := filepath.VolumeName(s.base) + string(filepath.Separator)
+	return s.ops.openDataRoot(s.base, true, create)
+}
+
+func (ops privateFileOps) openDataRoot(base string, private, create bool) (*os.Root, bool, error) {
+	volume := filepath.VolumeName(base) + string(filepath.Separator)
 	root, err := os.OpenRoot(volume)
 	if err != nil {
 		return nil, false, err
 	}
-	baseParts := strings.Split(strings.TrimPrefix(s.base, volume), string(filepath.Separator))
+	baseParts := strings.Split(strings.TrimPrefix(base, volume), string(filepath.Separator))
 	parts := append(baseParts, "golem")
 	for i, part := range parts {
 		if part == "" {
 			continue
 		}
-		child, exists, e := s.openDirectory(root, part, i >= len(baseParts), create)
+		child, exists, e := ops.openDirectory(root, part, private && i >= len(baseParts), create)
 		closeErr := root.Close()
 		if e != nil || closeErr != nil {
 			if child != nil {
@@ -602,7 +608,7 @@ func (s *destinationTrustStore) openRoot(create bool) (*os.Root, bool, error) {
 	return root, true, nil
 }
 
-func (s *destinationTrustStore) openDirectory(parent *os.Root, name string, private, create bool) (*os.Root, bool, error) {
+func (ops privateFileOps) openDirectory(parent *os.Root, name string, private, create bool) (*os.Root, bool, error) {
 	before, err := parent.Lstat(name)
 	created := false
 	if errors.Is(err, os.ErrNotExist) {
@@ -622,8 +628,8 @@ func (s *destinationTrustStore) openDirectory(parent *os.Root, name string, priv
 	if !before.IsDir() || (private && !destTrustOwnerModeOK(before)) {
 		return nil, false, destTrustUnsafeErr(fmt.Errorf("unsafe directory %s", name))
 	}
-	if s.ops.afterLstat != nil {
-		s.ops.afterLstat(filepath.Join(parent.Name(), name))
+	if ops.afterLstat != nil {
+		ops.afterLstat(filepath.Join(parent.Name(), name))
 	}
 	root, err := parent.OpenRoot(name)
 	if err != nil {
@@ -634,14 +640,14 @@ func (s *destinationTrustStore) openDirectory(parent *os.Root, name string, priv
 		return nil, false, errors.Join(destTrustUnsafeErr(fmt.Errorf("directory %s changed while opening", name)), err, root.Close())
 	}
 	if create && (private || created) {
-		if err = s.ops.syncDir(parent); err != nil {
+		if err = ops.syncDir(parent); err != nil {
 			return nil, false, errors.Join(destTrustDurabilityErr(err), root.Close())
 		}
 	}
 	return root, true, nil
 }
 
-func (s *destinationTrustStore) openRegular(root *os.Root, name string, create bool) (*os.File, bool, error) {
+func (ops privateFileOps) openRegular(root *os.Root, name string, create bool) (*os.File, bool, error) {
 	before, err := root.Lstat(name)
 	exists := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -653,8 +659,8 @@ func (s *destinationTrustStore) openRegular(root *os.Root, name string, create b
 	if exists && (!before.Mode().IsRegular() || !destTrustOwnerModeOK(before)) {
 		return nil, true, destTrustUnsafeErr(fmt.Errorf("unsafe file %s", name))
 	}
-	if s.ops.afterLstat != nil {
-		s.ops.afterLstat(name)
+	if ops.afterLstat != nil {
+		ops.afterLstat(name)
 	}
 	flags := os.O_RDONLY | destTrustNonblock
 	if create {
@@ -665,7 +671,7 @@ func (s *destinationTrustStore) openRegular(root *os.Root, name string, create b
 	}
 	f, err := root.OpenFile(name, flags, 0o600)
 	if create && !exists && errors.Is(err, os.ErrExist) {
-		return s.openRegular(root, name, create)
+		return ops.openRegular(root, name, create)
 	}
 	if err != nil {
 		return nil, exists, err
@@ -687,7 +693,7 @@ func (s *destinationTrustStore) openRegular(root *os.Root, name string, create b
 }
 
 func (s *destinationTrustStore) readFile(root *os.Root) (raw []byte, exists bool, err error) {
-	f, exists, err := s.openRegular(root, destTrustFileName, false)
+	f, exists, err := s.ops.openRegular(root, destTrustFileName, false)
 	if err != nil || !exists {
 		return nil, exists, err
 	}
@@ -744,8 +750,8 @@ func parseDestTrustBytes(raw []byte) ([]destinationTrustRecord, error) {
 	return out, nil
 }
 
-func (s *destinationTrustStore) acquireLease(ctx context.Context, root *os.Root) (*destTrustLease, error) {
-	budget := s.ops.leaseBudget
+func (ops privateFileOps) acquireLease(ctx context.Context, root *os.Root, name string) (*destTrustLease, error) {
+	budget := ops.leaseBudget
 	if budget <= 0 {
 		budget = destTrustLeaseBudget
 	}
@@ -754,7 +760,7 @@ func (s *destinationTrustStore) acquireLease(ctx context.Context, root *os.Root)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		f, _, err := s.openRegular(root, destTrustLockName, true)
+		f, _, err := ops.openRegular(root, name, true)
 		if err != nil {
 			return nil, err
 		}
@@ -769,7 +775,7 @@ func (s *destinationTrustStore) acquireLease(ctx context.Context, root *os.Root)
 		if time.Now().After(deadline) {
 			return nil, errors.Join(destTrustBusyErr(err), closeErr)
 		}
-		if werr := s.ops.wait(ctx); werr != nil {
+		if werr := ops.wait(ctx); werr != nil {
 			return nil, errors.Join(werr, closeErr)
 		}
 	}
@@ -797,7 +803,11 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 		return destTrustCorruptErr(errors.New("serialized destination trust exceeds size limit"))
 	}
 
-	temp := "." + destTrustFileName + ".tmp-" + rand.Text()
+	return s.ops.replace(ctx, root, destTrustFileName, raw)
+}
+
+func (ops privateFileOps) replace(ctx context.Context, root *os.Root, name string, raw []byte) (err error) {
+	temp := "." + name + ".tmp-" + rand.Text()
 	f, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|destTrustNonblock, 0o600)
 	if err != nil {
 		return err
@@ -824,14 +834,14 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 	if err = chmodDestTrustFile(f); err != nil {
 		return err
 	}
-	n, err := s.ops.write(f, raw)
+	n, err := ops.write(f, raw)
 	if err != nil {
 		return err
 	}
 	if n != len(raw) {
 		return io.ErrShortWrite
 	}
-	if err = s.ops.syncFile(f); err != nil {
+	if err = ops.syncFile(f); err != nil {
 		return err
 	}
 	err = f.Close()
@@ -839,8 +849,8 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 	if err != nil {
 		return err
 	}
-	if s.ops.beforePublish != nil {
-		s.ops.beforePublish()
+	if ops.beforePublish != nil {
+		ops.beforePublish()
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -849,11 +859,11 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 	if err != nil || !os.SameFile(createdInfo, currentInfo) || !currentInfo.Mode().IsRegular() || !destTrustOwnerModeOK(currentInfo) {
 		return errors.Join(destTrustUnsafeErr(errors.New("temporary file changed before publication")), err)
 	}
-	if err = s.ops.rename(root, temp, destTrustFileName); err != nil {
+	if err = ops.rename(root, temp, name); err != nil {
 		return err
 	}
 	published = true
-	if err = s.ops.syncDir(root); err != nil {
+	if err = ops.syncDir(root); err != nil {
 		return destTrustDurabilityErr(err)
 	}
 	return nil
@@ -911,7 +921,7 @@ func (s *destinationTrustStore) Remember(ctx context.Context, additions ...desti
 		return err
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
-	lease, err := s.acquireLease(ctx, root)
+	lease, err := s.ops.acquireLease(ctx, root, destTrustLockName)
 	if err != nil {
 		return err
 	}
@@ -977,7 +987,7 @@ func (s *destinationTrustStore) Revoke(ctx context.Context, id string) (removed 
 	if _, lerr := root.Lstat(destTrustFileName); errors.Is(lerr, os.ErrNotExist) {
 		return destinationTrustRecord{}, false, nil
 	}
-	lease, err := s.acquireLease(ctx, root)
+	lease, err := s.ops.acquireLease(ctx, root, destTrustLockName)
 	if err != nil {
 		return destinationTrustRecord{}, false, err
 	}
@@ -1027,13 +1037,13 @@ func (s *destinationTrustStore) Clear(ctx context.Context) (count int, cleared b
 	if _, lerr := root.Lstat(destTrustFileName); errors.Is(lerr, os.ErrNotExist) {
 		return 0, false, nil
 	}
-	lease, err := s.acquireLease(ctx, root)
+	lease, err := s.ops.acquireLease(ctx, root, destTrustLockName)
 	if err != nil {
 		return 0, false, err
 	}
 	defer func() { err = errors.Join(err, lease.Close()) }()
 
-	f, fileExists, err := s.openRegular(root, destTrustFileName, false)
+	f, fileExists, err := s.ops.openRegular(root, destTrustFileName, false)
 	if err != nil || !fileExists {
 		return 0, false, err
 	}

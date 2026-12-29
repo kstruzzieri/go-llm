@@ -56,6 +56,23 @@ When enabled, Golem captures events exclusively at **host approval boundaries** 
 
 Any signing or storage failure surfaces visibly to the operator and never silently drops an entry. Operators inspect and export PR-ready Markdown via `/decisions` and `/decisions export`, and verify signatures and hash-chain continuity offline via `golem audit -scope decisions` (also included in `-scope all` when a decision ledger database is present).
 
+### Independent decision checkpoints (#1022)
+
+A second signed record under `go-llm/decision-checkpoint/v1` binds the workspace
+hash, signer ID, sequence and digest of the latest signed entry. Sequence zero
+uses the genesis digest. The host keeps this record in a private sibling
+directory outside the decision database directory. Entry bytes remain unchanged.
+On an opt-in open, version 1 can establish a baseline after verifying its
+retained history. Version 2 requires the checkpoint. Offline audit is read-only.
+
+Writers hold a per-workspace file lease across tip verification, SQLite commit
+and durable checkpoint replacement. A crash between commit and replacement
+can leave a verified prefix. Audit returns `incomplete` for that case and
+`violation` for a conflicting prefix or missing checkpointed entries. Golem
+refuses to advance inconsistent evidence. This favors preserving evidence over
+automatic recovery. A trusted external copy is needed to detect simultaneous
+rollback of both local stores.
+
 ## Considered Options
 
 - **Add `approval_mode` directly to `MutationReceiptBody` v1:** Rejected because `DecodeMutationReceipt` enforces a closed 10-field schema; mutating it would invalidate existing signatures and break backward compatibility with v3 stores.
@@ -68,6 +85,6 @@ Any signing or storage failure surfaces visibly to the operator and never silent
 - Existing v3 checkpoint stores upgrade additively to v4 without rewriting historical receipts; offline `golem audit -scope workspace` accepts both v3 and v4 stores and reports `unknown` mode for pre-provenance v1 receipts.
 - All six write paths (interactive prompt, blanket session/mode grants, headless `-allow-tool`, late `/allow-write`, `promote_artifact`, and `/undo`/`/rewind`) share the same host-side provenance contract and cannot be forged by tool output.
 - Turning off `-decision-ledger` leaves prompts, checkpoint bytes, and filesystem layout untouched.
-- `golem audit -scope decisions` detects modified entries, reordering and gaps in retained history. Detecting a missing suffix would require an independently retained chain tip.
+- `golem audit -scope decisions` detects modified entries, reordering and gaps in retained history. The signed checkpoint also detects missing final entries through the latest successful publication.
 
 The [Golem guide](../golem.md) and [least privilege](../least-privilege.md) describe the CLI flags, REPL commands, and audit scopes in detail.

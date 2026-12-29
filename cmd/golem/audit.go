@@ -202,8 +202,8 @@ func runAuditWith(ctx context.Context, args []string, out, errOut io.Writer, sca
 	if f.scope == "decisions" && scanners.decisions != nil {
 		results = append(results, scanners.decisions(ctx, root))
 	} else if f.scope == "all" && scanners.decisions != nil {
-		// Opt-in decision ledger (ADR 0005): include in -scope all only when a
-		// ledger store is present so feature-off runs remain byte-unchanged.
+		// Opt-in decision ledger (ADR 0005): include in -scope all when a
+		// ledger or independent checkpoint survives.
 		if dr := scanners.decisions(ctx, root); dr.outcome != "not-present" {
 			results = append(results, dr)
 		}

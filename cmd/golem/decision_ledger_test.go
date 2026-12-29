@@ -391,6 +391,9 @@ func TestDecisionLedger_FeatureOffInvariance(t *testing.T) {
 	if strings.Contains(auditOut.String(), "decisions:") {
 		t.Fatalf("-scope all must omit decisions when absent:\n%s", auditOut.String())
 	}
+	if _, err := os.Stat(filepath.Join(data, "golem", checkpointDirectory)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feature off created checkpoint storage: %v", err)
+	}
 }
 
 func TestDecisionLedger_WriteFailureSurfacesVisibly(t *testing.T) {
