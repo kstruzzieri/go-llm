@@ -548,6 +548,34 @@ func TestAuditWorkspaceTamperedApprovalFailsWithViolation(t *testing.T) {
 	})
 }
 
+func TestChangesViewSessionReset(t *testing.T) {
+	t.Parallel()
+	for _, cmd := range []string{"/clear", "/new"} {
+		t.Run(strings.TrimPrefix(cmd, "/"), func(t *testing.T) {
+			t.Parallel()
+			sess := newCanarySession(t, &captureCaller{answer: "ok"})
+			sess.changeTracker().recordMutation("M1", "pending.go", agenttools.ApprovalModeModeEdit, "", time.Now())
+			store, entropy := sess.session.store, sess.canary.entropy
+			sess.session.store = canaryDeleteFailureStore{store}
+			sess.canary.entropy = errorCanaryReader{}
+			var out bytes.Buffer
+			dispatchSlash(t.Context(), &out, sess, cmd)
+			dispatchSlash(t.Context(), &out, sess, "/changes")
+			if !strings.Contains(out.String(), "failed:") || !strings.Contains(out.String(), "pending.go  mode edit  verify: not_run") {
+				t.Fatalf("failed %s lost unverified changes:\n%s", cmd, out.String())
+			}
+
+			sess.session.store, sess.canary.entropy = store, entropy
+			out.Reset()
+			dispatchSlash(t.Context(), &out, sess, cmd)
+			dispatchSlash(t.Context(), &out, sess, "/changes")
+			if strings.Contains(out.String(), "failed:") || !strings.Contains(out.String(), "no changes recorded in this session") {
+				t.Fatalf("successful %s kept old changes:\n%s", cmd, out.String())
+			}
+		})
+	}
+}
+
 func TestChangesViewAndUnverifiedBlanketShortList(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -1504,13 +1504,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
-		sess.changes.reset()
 		if sess.session == nil {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
 			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
@@ -1529,8 +1530,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		sess.advisory = nil
 		sess.recentFailures, sess.lastGoal = nil, ""
-		sess.changes.reset()
 		if sess.session == nil {
+			sess.changes.reset()
 			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
@@ -1540,6 +1541,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
+				sess.changes.reset()
 				sess.resetAuthorState()
 				sess.pressure = nil
 				_, _ = fmt.Fprintf(out, "session: %s (new)\n", sess.session.id)
