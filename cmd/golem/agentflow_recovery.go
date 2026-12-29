@@ -91,13 +91,28 @@ func agentflowStateText(state string) string {
 
 // agentflowStatusExit carries a status exit code. diagnostic, when set, is the
 // one stderr line main prints before exiting; stdout stays the JSON contract.
+// err, when set, preserves the underlying error text and unwrap chain (e.g.
+// for a failed status write, which still exits 3 per the status contract).
 type agentflowStatusExit struct {
 	code       int
 	diagnostic string
+	err        error
 }
 
-func (e *agentflowStatusExit) Error() string { return fmt.Sprintf("agentflow status exit %d", e.code) }
+func (e *agentflowStatusExit) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("agentflow status exit %d", e.code)
+}
+func (e *agentflowStatusExit) Unwrap() error { return e.err }
 func (e *agentflowStatusExit) ExitCode() int { return e.code }
+func (e *agentflowStatusExit) humanFacts() []string {
+	if e.diagnostic == "" {
+		return nil
+	}
+	return []string{e.diagnostic}
+}
 
 func runAgentflowStatus(ctx context.Context, out io.Writer, root, source string, envNames []string, jsonOutput bool) error {
 	source, err := resolveTaskAgentflowSource(root, source)
@@ -119,7 +134,11 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 		if state.RawJSON != nil {
 			if jsonOutput {
 				if _, writeErr := out.Write(state.RawJSON); writeErr != nil {
-					return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", writeErr)}, "write Agentflow status: %w", writeErr)
+					return &agentflowStatusExit{
+						code:       3,
+						diagnostic: withErrno("golem could not write the AgentFlow status", writeErr),
+						err:        fmt.Errorf("write Agentflow status: %w", writeErr),
+					}
 				}
 				return statusExit(3)
 			}
@@ -180,7 +199,11 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 	}
 	if jsonOutput {
 		if _, err := out.Write(state.RawJSON); err != nil {
-			return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", err)}, "write Agentflow status: %w", err)
+			return &agentflowStatusExit{
+				code:       3,
+				diagnostic: withErrno("golem could not write the AgentFlow status", err),
+				err:        fmt.Errorf("write Agentflow status: %w", err),
+			}
 		}
 		return statusExit(disposition.exitCode)
 	}

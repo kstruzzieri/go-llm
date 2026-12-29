@@ -80,6 +80,10 @@ func TestArgsRequestOneShot(t *testing.T) {
 		// belongs to -agentflow-status's own semantics (resume serially).
 		{[]string{"-agentflow-status", "-p", "hi", "-nope"}, false},
 		{[]string{"-p", "hi", "--agentflow-resume", "-nope"}, false},
+		{[]string{"-plan", "x.json", "-p", "hi", "-nope"}, false},
+		{[]string{"--plan=x.json", "-p", "hi", "-nope"}, false},
+		{[]string{"-goal", "g", "-p", "hi", "-nope"}, false},
+		{[]string{"--goal=g", "-p", "hi", "-nope"}, false},
 		{nil, false},
 	}
 	for _, tc := range cases {

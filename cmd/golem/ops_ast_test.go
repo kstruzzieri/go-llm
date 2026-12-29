@@ -112,7 +112,7 @@ var opsClosedNames = map[string][]string{
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
 	goLLM + "agent": {"SanitizePreview", "UseCaseRequirements"},
-	"main": {"cappedField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
+	"main": {"configDiagnosticFacts", "configDiagnosticText", "golemText", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
 		"sanitizeApprovalPreview", "termOps", "warnLiteralAPIKeys", "withErrno", "withLead"},
 }
 
@@ -121,9 +121,17 @@ var opsClosedNames = map[string][]string{
 var scopedClosedNames = map[astScope]map[string][]string{
 	scopeOps: {
 		"os":      {"File", "Getenv", "Interrupt", "Signal"},
-		"syscall": {"Getpgrp", "Getsid", "SIGCONT", "SIGSTOP", "SIGTERM", "SIGTSTP", "SYS_GETSID"},
+		"syscall": {"Errno", "Getpgrp", "Getsid", "SIGCONT", "SIGSTOP", "SIGTERM", "SIGTSTP", "SYS_GETSID"},
 		goLLM + "config": {
-			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "Config", "DefaultDocument",
+			"CodeConfigDiscoveryInvalid", "CodeConfigNotFound", "CodeCredentialAccessDenied", "CodeCredentialNotFound",
+			"CodeCredentialStoreUnavailable", "CodeDefaultsInvalid", "CodeDropConfirmationRequired", "CodeDuplicateKeys",
+			"CodeDurabilityUncertain", "CodeEligibilityIneligible", "CodeEligibilityUnknown", "CodeIO",
+			"CodeInvalidArgument", "CodeKeyReferenceMalformed", "CodeKeyReferenceRefused", "CodeKeyReferenceUnavailable",
+			"CodeModelInvalid", "CodeParseError", "CodeProviderEndpointInvalid", "CodeProviderExists",
+			"CodeProviderFormatInvalid", "CodeProviderInUse", "CodeProviderNameInvalid", "CodeProviderNotFound",
+			"CodeProviderRequired", "CodeRenderError", "CodeRevisionConflict", "CodeRoleExists", "CodeRoleInUse",
+			"CodeRoleNotFound", "CodeSelectorConflict", "CodeSlotPolicyInvalid", "CodeTargetExists", "CodeThinkInvalid",
+			"CodeUseCaseNotFound", "Config", "DefaultDocument",
 			"Diagnostic", "DiagnosticOf", "Document", "ErrConfigNotFound", "InvalidUTF8Error", "LoadDocument",
 			"Origin", "OriginProgrammatic",
 		},

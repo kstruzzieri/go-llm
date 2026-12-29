@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -497,8 +498,9 @@ func TestAllowWriteFailsClosedBeforeConstruction(t *testing.T) {
 	before, system := strings.Join(names(sess.tools), ","), sess.baseSystem
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.HasPrefix(out.String(), "writes not enabled: checkpoint store:") {
-		t.Fatalf("out = %q", out.String())
+	want := "writes not enabled: " + checkpointLeaseHeldText + " (lock " + dataPathFact(held.dbPath+".lock") + ")\n"
+	if out.String() != want {
+		t.Fatalf("out = %q, want %q", out.String(), want)
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.baseSystem != system || strings.Join(names(sess.tools), ",") != before {
 		t.Fatal("a failed mount changed the session")
@@ -1202,7 +1204,7 @@ func TestLateMountLinesCorpus(t *testing.T) {
 		name, command, lead, fallback string
 		inject                        func(err error)
 	}{
-		{"checkpoint store", "/allow-write", "writes not enabled: checkpoint store: ", "it could not be opened", func(err error) {
+		{"checkpoint store", "/allow-write", "writes not enabled: ", "the checkpoint store could not be opened", func(err error) {
 			openCheckpointStoreFn = func(context.Context, func(string) string, string) (*checkpointStore, error) { return nil, err }
 		}},
 		{"verifier", "/allow-write", "writes not enabled: verifier: ", "the post-write verifier could not be set up", func(err error) {
@@ -1459,6 +1461,33 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			}
 			return "the checkpoint database holds unfinished checkpoints from an older golem; finish their recovery or undo with that golem before upgrading", ""
 		}},
+		{"store path blocked by file", true, func(t *testing.T, root string) (string, string) {
+			data := os.Getenv("XDG_DATA_HOME")
+			if err := os.MkdirAll(data, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path, err := checkpointDBPath(os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "the checkpoint store at " + dataPathFact(path) + " could not be opened (" + syscall.ENOTDIR.Error() + ")", ""
+		}},
+		{"corrupt checkpoint database", true, func(t *testing.T, root string) (string, string) {
+			path, err := checkpointDBPath(os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("not a sqlite database "+hostileMarker), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "the checkpoint store at " + dataPathFact(path) + " could not be opened (file is not a database)", ""
+		}},
 		{"signing key missing", false, func(t *testing.T, root string) (string, string) {
 			keyPath, kid, receipt := history(t, root)
 			if err := os.Remove(keyPath); err != nil {
@@ -1497,13 +1526,9 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
 			t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "d\x1b[31m"))
 			facts, hidden := tc.setup(t, root)
-			lead := ""
-			if tc.store {
-				lead = "checkpoint store: "
-			}
 			var out strings.Builder
 			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-			if want := "writes not enabled: " + lead + facts + "\n"; out.String() != want || sess.allowWrite {
+			if want := "writes not enabled: " + facts + "\n"; out.String() != want || sess.allowWrite {
 				t.Errorf("/allow-write = %q, want %q and no writes", out.String(), want)
 			}
 			assertNoHostile(t, out.String())

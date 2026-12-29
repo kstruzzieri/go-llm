@@ -177,9 +177,9 @@ func TestFlagRefusalsKeepWords(t *testing.T) {
 			want: `golem: invalid -output-format "yaml" (want text, json, or stream-json)`},
 		{id: "I1-25 p with session", args: []string{"-p", "hi", "-session", "s"}, exit: 2,
 			want: "golem: -p (one-shot) is incompatible with -session and -fresh"},
-		{id: "I1-25 plan with p", args: []string{"-plan", "x", "-p", "hi"}, exit: 2,
+		{id: "I1-25 plan with p", args: []string{"-plan", "x", "-p", "hi"}, exit: 1,
 			want: "golem: -plan (task mode) is incompatible with -p (one-shot)"},
-		{id: "I1-25 goal with p", args: []string{"-goal", "g", "-p", "hi"}, exit: 2,
+		{id: "I1-25 goal with p", args: []string{"-goal", "g", "-p", "hi"}, exit: 1,
 			want: "golem: -goal (planning mode) is incompatible with -p (one-shot)"},
 		{id: "I1-26 fresh and session", args: []string{"-fresh", "-session", "s"}, exit: 1,
 			want: "golem: -fresh and -session are mutually exclusive"},
@@ -375,10 +375,18 @@ func TestEmptyPromptBothSites(t *testing.T) {
 	tmp := t.TempDir()
 	base := []string{"-config", filepath.Join(tmp, "missing.json"), "-root", tmp}
 	want := "golem: -p requires a non-empty prompt\n"
-	for _, mode := range [][]string{nil, {"-output-format", "json"}, {"-output-format", "stream-json"}, {"-goal", "x"}} {
-		stderr, exit, recognized := fatalRun917c(t, nil, append(append(append([]string{}, base...), mode...), "-p", "")...)
-		if stderr != want || exit != 2 || !recognized {
-			t.Errorf(`-p "" %q: stderr %q exit %d recognized %v`, mode, stderr, exit, recognized)
+	for _, tc := range []struct {
+		mode []string
+		exit int
+	}{
+		{nil, 2},
+		{[]string{"-output-format", "json"}, 2},
+		{[]string{"-output-format", "stream-json"}, 2},
+		{[]string{"-goal", "x"}, 1}, // #934: AgentFlow modes veto headless exit 2
+	} {
+		stderr, exit, recognized := fatalRun917c(t, nil, append(append(append([]string{}, base...), tc.mode...), "-p", "")...)
+		if stderr != want || exit != tc.exit || !recognized {
+			t.Errorf(`-p "" %q: stderr %q exit %d (want %d) recognized %v`, tc.mode, stderr, exit, tc.exit, recognized)
 		}
 	}
 	err := validateFlags(flags{promptSet: true, prompt: ""})
@@ -583,9 +591,12 @@ func TestSetupRefusalFacts(t *testing.T) {
 	t.Run("I2-02 sandbox-read-root", func(t *testing.T) {
 		_, canonErr := agenttools.CanonicalToolchainRoot("/nonexistent-917c")
 		want := `golem: -sandbox-read-root "/nonexistent-917c" is not usable as a toolchain root (no such file or directory); pass a toolchain directory outside the workspace and golem's data stores`
-		for _, extra := range [][]string{nil, {"-p", "hi"}} {
-			got := runC2(t, nil, quiet(t.TempDir(), append([]string{"-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-917c"}, extra...)...)...)
-			wantC2(t, got, want, 1)
+		for _, tc := range []struct {
+			extra []string
+			exit  int
+		}{{nil, 1}, {[]string{"-p", "hi"}, 2}} {
+			got := runC2(t, nil, quiet(t.TempDir(), append([]string{"-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-917c"}, tc.extra...)...)...)
+			wantC2(t, got, want, tc.exit)
 			if got.err == nil || got.err.Error() != "golem: -sandbox-read-root: "+canonErr.Error() || errors.Is(got.err, agenttools.ErrSandboxPolicy) != errors.Is(canonErr, agenttools.ErrSandboxPolicy) {
 				t.Errorf("Error() = %v, want %q", got.err, "golem: -sandbox-read-root: "+canonErr.Error())
 			}
@@ -695,6 +706,42 @@ func TestSetupRefusalFacts(t *testing.T) {
 			}
 		}
 	})
+	// roleFacts fallback branch (#934): role exists in models.json, but its
+	// fallbacks cannot be resolved (e.g. cycle or missing fallback target).
+	t.Run("I2-08 I2-09 roleFacts fallbacks", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: map[string]config.ProviderConfig{"local": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
+			Models: map[string]config.ModelConfig{
+				"coding":  {Name: "m", Provider: "local", Fallbacks: []string{"missing-fb"}},
+				"explore": {Name: "m", Provider: "local", Fallbacks: []string{"explore"}},
+			},
+		}
+		for _, tc := range []struct {
+			name string
+			err  func() error
+			want string
+		}{
+			{"delegate", func() error { _, err := resolveDelegateChain(cfg, "coding"); return err },
+				`golem: -delegate-role "coding"'s fallbacks could not be resolved in models.json; check that role's fallbacks in models.json`},
+			{"dispatch", func() error {
+				_, err := resolveDispatchChain(cfg, "explore", providerbootstrap.PlannedRoute{})
+				return err
+			}, `golem: -dispatch-role "explore"'s fallbacks could not be resolved in models.json; check that role's fallbacks in models.json`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.err()
+				if err == nil {
+					t.Fatal("expected error for broken role fallback")
+				}
+				if got := lineC2(t, err); got != tc.want+"\n" {
+					t.Errorf("line = %q, want %q", got, tc.want+"\n")
+				}
+				if !describeFailure(err).recognized() {
+					t.Error("main's line is not golem's words")
+				}
+			})
+		}
+	})
 	t.Run("I2-10 base-url", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -750,6 +797,26 @@ func TestSetupRefusalFacts(t *testing.T) {
 		if want := fmt.Sprintf("golem: checkpoint store: golem: resolve checkpoint db %q: sqlitedsn: resolve %q: lstat %s: not a directory", path, path, wantDir); got.err == nil || got.err.Error() != want || !errors.Is(got.err, syscall.ENOTDIR) {
 			t.Errorf("Error() = %v\nwant      %q", got.err, want)
 		}
+		// Corrupt (not-a-database) checkpoint DB (#934): names SQLite's
+		// not-a-database cause without suggesting a move-aside repair.
+		t.Run("corrupt database", func(t *testing.T) {
+			root, cdata := t.TempDir(), t.TempDir()
+			dbPath, err := checkpointDBPath(testGetenv(cdata), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dbPath, []byte("not a sqlite database "+hostileMarker), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := runC2(t, map[string]string{"XDG_DATA_HOME": cdata}, append(liveArgs917c(t, root), "-allow-write")...)
+			wantC2(t, got, "golem: the checkpoint store at "+dataPathFact(dbPath)+" could not be opened (file is not a database)", 1)
+			if strings.Contains(got.stderr, "move") || strings.Contains(got.stderr, "delete") || strings.Contains(got.stderr, "remove") {
+				t.Errorf("corrupt checkpoint DB line must not prescribe a move-aside repair: %q", got.stderr)
+			}
+		})
 	})
 	t.Run("I2-17 signing key", func(t *testing.T) {
 		open := func(t *testing.T) (root, data, key string, s *checkpointStore) {
@@ -844,6 +911,18 @@ func TestSetupRefusalFacts(t *testing.T) {
 				if got, want := lineC2(t, err), "golem: "+tc.want(key)+"\n"; got != want {
 					t.Errorf("line = %q, want %q", got, want)
 				}
+				// Signing-link rows also run end to end through startup with
+				// -allow-write (#934), not just the loadMutationSigning producer.
+				if tc.name == "folder is a link" || tc.name == "key file is a link" {
+					if err := s.Close(); err != nil {
+						t.Fatal(err)
+					}
+					got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, append(liveArgs917c(t, root), "-allow-write")...)
+					wantC2(t, got, "golem: "+tc.want(key), 1)
+					if !errors.Is(got.err, tc.sentinel) || !strings.HasPrefix(got.err.Error(), "golem: signing key: ") {
+						t.Errorf("startup err = %v, want %v under golem: signing key: ", got.err, tc.sentinel)
+					}
+				}
 			})
 		}
 		orig := loadOrCreateSigningKey
@@ -915,22 +994,30 @@ func TestSetupRefusalFacts(t *testing.T) {
 			})
 		}
 		t.Run("no intent", func(t *testing.T) {
-			j, tools, _ := newJournalFixture(t)
+			root, data := t.TempDir(), t.TempDir()
+			s, err := openCheckpointStore(ctx, testGetenv(data), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools, j, err := buildWriteTools(root, s, testGetenv(data), nil)
+			if err != nil {
+				_ = s.Close()
+				t.Fatal(err)
+			}
 			beginTestTurn(t, j, "crash")
 			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "abc"}); res.IsError {
+				_ = s.Close()
 				t.Fatal(res.Content)
 			}
-			checkpointSQL(t, j.store.db, `UPDATE checkpoint_files SET forward_mutation_id = NULL`)
-			err := j.recoverStartup(ctx, nil)
-			if err == nil || err.Error() != "golem: checkpoint has no verifiable forward intent" {
-				t.Fatalf("err = %v", err)
+			checkpointSQL(t, s.db, `UPDATE checkpoint_files SET forward_mutation_id = NULL`)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
 			}
-			wrapped := checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", err)
-			if wrapped.Error() != "golem: checkpoint recovery: golem: checkpoint has no verifiable forward intent" {
-				t.Errorf("Error() = %q", wrapped)
-			}
-			if got := lineC2(t, wrapped); got != "golem: an unfinished checkpoint has no verifiable intent, so recovery stopped\n" {
-				t.Errorf("line = %q", got)
+			// Run through real startup with -allow-write (#934), not a hand-built wrapper.
+			got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, append(liveArgs917c(t, root), "-allow-write")...)
+			wantC2(t, got, "golem: an unfinished checkpoint has no verifiable intent, so recovery stopped", 1)
+			if got.err == nil || got.err.Error() != "golem: checkpoint recovery: golem: checkpoint has no verifiable forward intent" {
+				t.Errorf("Error() = %v", got.err)
 			}
 		})
 		t.Run("untyped", func(t *testing.T) {
@@ -1106,13 +1193,45 @@ func TestSetupRefusalFacts(t *testing.T) {
 		if dp := (*dataPathError)(nil); !errors.Is(inside, pathguard.ErrInsideRoot) || errors.As(inside, &dp) {
 			t.Errorf("newObserv inside the workspace = %#v, want the bare pathguard refusal", inside)
 		}
-		boundary := observSetupError(err, func(string) string { return "" }, t.TempDir(), true)
+		boundary := observSetupError(err, "")
 		if got := lineC2(t, boundary); got != "golem: observability setup: the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again\n" {
 			t.Errorf("line = %q", got)
 		}
 		if boundary.Error() != "golem: observability setup: "+err.Error() || errors.Unwrap(boundary) != err {
 			t.Errorf("boundary = %q unwrapping to %v, want one wrapper over %v", boundary, errors.Unwrap(boundary), err)
 		}
+		// Recording the failed path at check time (#934): removing/swapping a
+		// symlink between newObservChecked and observSetupError must still name
+		// the path that failed the check.
+		t.Run("records failed path at check time", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("symlinks")
+			}
+			ws := t.TempDir()
+			data := t.TempDir()
+			golemDir := filepath.Join(data, "golem")
+			if err := os.MkdirAll(golemDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			traceLink := filepath.Join(golemDir, "traces")
+			if err := os.Symlink(ws, traceLink); err != nil {
+				t.Fatal(err)
+			}
+			_, failedPath, cerr := newObservChecked(testGetenv(data), ws, true, true, nil)
+			if !errors.Is(cerr, pathguard.ErrInsideRoot) || failedPath != traceLink {
+				t.Fatalf("newObservChecked = (%q, %v), want (%q, ErrInsideRoot)", failedPath, cerr, traceLink)
+			}
+			// Remove the offending symlink before formatting: observSetupError
+			// must still report traces, never re-check and switch to telemetry.jsonl.
+			if err := os.Remove(traceLink); err != nil {
+				t.Fatal(err)
+			}
+			got := lineC2(t, observSetupError(cerr, failedPath))
+			want := "golem: observability setup: " + dataPathFact(traceLink) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again\n"
+			if got != want {
+				t.Errorf("line = %q, want %q", got, want)
+			}
+		})
 	})
 }
 
@@ -1261,7 +1380,7 @@ func TestConfigLoadFacts(t *testing.T) {
 		if err := os.WriteFile(doc, []byte("note"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		fact := "models.json " + cappedQuotedField(cfg) + ": provider_endpoint_invalid local"
+		fact := "models.json " + cappedQuotedField(cfg) + ": provider local has an invalid base_url"
 		for _, tc := range []struct {
 			name           string
 			args           []string
@@ -1272,6 +1391,7 @@ func TestConfigLoadFacts(t *testing.T) {
 			{"models -json", []string{"models", "-json", "-root", tmp, "-config", cfg}, "", "golem: " + fact},
 			{"index", []string{"index", "-root", tmp, "-config", cfg}, "golem index: setup failed: " + fact, ""},
 			{"source add", []string{"source", "add", "-root", tmp, "-config", cfg, doc}, "", "golem: source add failed: " + fact},
+			{"ops", []string{"ops", "-config", cfg}, "", "golem: golem ops: models.json not loaded: provider local has an invalid base_url"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got := runC2(t, nil, tc.args...)
@@ -1285,6 +1405,12 @@ func TestConfigLoadFacts(t *testing.T) {
 					t.Errorf("stdout %q stderr %q exit %d, want %q %q 1", got.stdout, got.stderr, got.exit, line(tc.stdout), line(tc.stderr))
 				}
 				assertNoMarker(t, got.stdout+got.stderr)
+				if tc.name == "ops" {
+					if want := "golem ops: models.json not loaded: provider_endpoint_invalid local"; got.err == nil || got.err.Error() != want {
+						t.Errorf("Error() = %v, want %q", got.err, want)
+					}
+					return
+				}
 				if d, ok := config.DiagnosticOf(got.err); !ok || d.Code != config.CodeProviderEndpointInvalid {
 					t.Errorf("DiagnosticOf = %+v %v", d, ok)
 				}
@@ -1309,7 +1435,7 @@ func TestConfigLoadFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 		remedy := "not valid UTF-8 at byte offset " + strconv.Itoa(strings.Index(body, "\xe9")) + "; fix that byte or save the file as UTF-8"
-		fact := "models.json " + cappedQuotedField(cfg) + ": parse_error; " + remedy
+		fact := "models.json " + cappedQuotedField(cfg) + ": invalid JSON; " + remedy
 		for _, tc := range []struct {
 			name           string
 			args           []string
@@ -1320,7 +1446,7 @@ func TestConfigLoadFacts(t *testing.T) {
 			{"models -json", []string{"models", "-json", "-root", tmp, "-config", cfg}, "", "golem: " + fact},
 			{"index", []string{"index", "-root", tmp, "-config", cfg}, "golem index: setup failed: " + fact, ""},
 			{"source add", []string{"source", "add", "-root", tmp, "-config", cfg, doc}, "", "golem: source add failed: " + fact},
-			{"ops", []string{"ops", "-config", cfg}, "", "golem: golem ops: models.json not loaded: parse_error; " + remedy},
+			{"ops", []string{"ops", "-config", cfg}, "", "golem: golem ops: models.json not loaded: invalid JSON; " + remedy},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got := runC2(t, nil, tc.args...)
@@ -1350,7 +1476,7 @@ func TestConfigLoadFacts(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := runC2(t, nil, append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg)...)
-			wantC2(t, got, "golem: models.json "+cappedQuotedField(cfg)+": parse_error", 1)
+			wantC2(t, got, "golem: models.json "+cappedQuotedField(cfg)+": invalid JSON", 1)
 		})
 	})
 	// A provider name config lets through: no control or format runes, but
@@ -1372,9 +1498,9 @@ func TestConfigLoadFacts(t *testing.T) {
 			name, line, text string
 			args             []string
 		}{
-			{"main", "golem: models.json " + cappedQuotedField(cfg) + ": provider_endpoint_invalid " + shown, "",
+			{"main", "golem: models.json " + cappedQuotedField(cfg) + ": provider " + shown + " has an invalid base_url", "",
 				append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg)},
-			{"ops", "golem: golem ops: models.json not loaded: provider_endpoint_invalid " + shown,
+			{"ops", "golem: golem ops: models.json not loaded: provider " + shown + " has an invalid base_url",
 				"golem ops: models.json not loaded: provider_endpoint_invalid " + name, []string{"ops", "-config", cfg}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1397,18 +1523,25 @@ func TestConfigLoadFacts(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			args func(tmp string) []string
+			exit int
 		}{
 			{"main scheme", func(tmp string) []string {
 				return append(append([]string{}, quiet917c...), "-root", tmp, "-ollama-url", "ftp://x")
-			}},
+			}, 1},
+			{"main scheme -p", func(tmp string) []string {
+				return append(append([]string{}, quiet917c...), "-root", tmp, "-ollama-url", "ftp://x", "-p", "hi")
+			}, 2},
 			{"main userinfo", func(tmp string) []string {
 				return append(append([]string{}, quiet917c...), "-root", tmp, "-ollama-url", "http://u:"+hostileMarker+"@127.0.0.1:1")
-			}},
-			{"models", func(tmp string) []string { return []string{"models", "-root", tmp, "-ollama-url", "ftp://x"} }},
+			}, 1},
+			{"main userinfo -p", func(tmp string) []string {
+				return append(append([]string{}, quiet917c...), "-root", tmp, "-ollama-url", "http://u:"+hostileMarker+"@127.0.0.1:1", "-p", "hi")
+			}, 2},
+			{"models", func(tmp string) []string { return []string{"models", "-root", tmp, "-ollama-url", "ftp://x"} }, 1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got := runC2(t, nil, tc.args(t.TempDir())...)
-				wantC2(t, got, want, 1)
+				wantC2(t, got, want, tc.exit)
 				if !errors.Is(got.err, provider.ErrDestinationInvalid) || !strings.HasPrefix(got.err.Error(), "providerbootstrap: ") {
 					t.Errorf("Error() = %v", got.err)
 				}
@@ -2461,9 +2594,14 @@ func TestTaskStepAndAnswerLines(t *testing.T) {
 		if err == nil || wsErr == nil || err.Error() != wsErr.Error() || !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("err = %v, want the workspace error %v", err, wsErr)
 		}
+		var errno syscall.Errno
+		if !errors.As(wsErr, &errno) {
+			t.Fatalf("wsErr = %v, want a platform syscall.Errno", wsErr)
+		}
 		got := lineC2(t, err)
-		if got != "golem: golem could not open the workspace for the task (no such file or directory)\n" {
-			t.Errorf("line = %q", got)
+		want := "golem: golem could not open the workspace for the task (" + errno.Error() + ")\n"
+		if got != want {
+			t.Errorf("line = %q, want %q", got, want)
 		}
 		assertNoMarker(t, got)
 	})
@@ -2665,7 +2803,7 @@ type errnoWriter struct{ err error }
 func (w errnoWriter) Write([]byte) (int, error) { return 0, w.err }
 
 // TestStatusWriteFailure: -agentflow-status -json that cannot write its
-// payload says so with errno words, exit 1 as before (#917 I3-D1).
+// payload says so with errno words and exits 3 under the status contract (#934).
 func TestStatusWriteFailure(t *testing.T) {
 	epipe := &fs.PathError{Op: "write", Path: "/dev/stdout", Err: syscall.EPIPE}
 	for _, payload := range []string{`{"state":"complete"}`, "not json"} {
@@ -2674,11 +2812,13 @@ func TestStatusWriteFailure(t *testing.T) {
 			if err == nil || err.Error() != "write Agentflow status: "+epipe.Error() || !errors.Is(err, syscall.EPIPE) {
 				t.Fatalf("err = %v", err)
 			}
-			if got, want := lineC2(t, err), "golem: golem could not write the AgentFlow status (broken pipe)\n"; got != want {
-				t.Errorf("line = %q, want %q", got, want)
+			var buf strings.Builder
+			exit := finishCLI(err, fatalContext{}, &buf)
+			if want := "golem: golem could not write the AgentFlow status (broken pipe)\n"; buf.String() != want {
+				t.Errorf("line = %q, want %q", buf.String(), want)
 			}
-			if exitCodeFor(err) != 1 {
-				t.Errorf("exit = %d, want 1", exitCodeFor(err))
+			if exit != 3 {
+				t.Errorf("exit = %d, want 3", exit)
 			}
 		})
 	}
@@ -2770,7 +2910,7 @@ func TestSubcommandRefusalFacts(t *testing.T) {
 			want: `golem: -root "/nonexistent-917c" could not be resolved (no such file or directory); ` + rootRepairC2},
 		{id: "I4-O3 -json -watch", raw: true, args: []string{"ops", "-json", "-watch"}, exit: 1, want: "golem: golem ops: -json cannot be combined with -watch"},
 		{id: "I4-O5 no terminal", raw: true, args: []string{"ops", "-watch"}, exit: 1, want: "golem: golem ops: -watch needs a terminal on stdout"},
-		{id: "I4-O7 models.json", raw: true, args: []string{"ops", "-config", "/nonexistent-917c/models.json"}, exit: 1, want: "golem: golem ops: models.json not loaded: io"},
+		{id: "I4-O7 models.json", raw: true, args: []string{"ops", "-config", "/nonexistent-917c/models.json"}, exit: 1, want: "golem: golem ops: models.json not loaded: file could not be read (" + syscall.ENOENT.Error() + ")"},
 		{id: "I4-W3 no terminal", raw: true, args: []string{"workbench"}, exit: 1,
 			want: "golem: golem workbench: needs a terminal on stdout so the capability link is never logged"},
 	})
@@ -2883,11 +3023,11 @@ func TestModelsKeepsInnerCause(t *testing.T) {
 		line                string
 	}{
 		{"agent chain", "the agent model chain could not be resolved", "%w", chainErr, "golem: the agent model chain could not be resolved\n"},
-		{"agent chain config", "the agent model chain could not be resolved", "%w", diagErr, "golem: the agent model chain could not be resolved: models.json: provider_endpoint_invalid x\n"},
+		{"agent chain config", "the agent model chain could not be resolved", "%w", diagErr, "golem: the agent model chain could not be resolved: models.json: provider x has an invalid base_url\n"},
 		{"providers HTTP", "the providers could not be started", "bootstrap providers: %w", status, "golem: the providers could not be started: HTTP 500 Internal Server Error\n"},
 		{"providers timeout", "the providers could not be started", "bootstrap providers: %w", timeout, "golem: the providers could not be started: timed out\n"},
 		{"providers interrupted", "the providers could not be started", "bootstrap providers: %w", interrupted, "golem: the providers could not be started: interrupted\n"},
-		{"providers config", "the providers could not be started", "bootstrap providers: %w", diagErr, "golem: the providers could not be started: models.json: provider_endpoint_invalid x\n"},
+		{"providers config", "the providers could not be started", "bootstrap providers: %w", diagErr, "golem: the providers could not be started: models.json: provider x has an invalid base_url\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := modelsPhaseError(tc.phase, tc.format, tc.cause)
@@ -2926,15 +3066,15 @@ func TestFatalTextCorpus(t *testing.T) {
 	history := &historyCloseError{cause: hostile}
 	cases = append(cases,
 		corpusCase{"checkpoint close alone after success", errors.Join(nil, checkpointClosed(hostile)),
-			"golem stopped; the checkpoint store did not close cleanly"},
+			"golem stopped; the checkpoint store did not close cleanly", 1},
 		corpusCase{"untyped setup error and a checkpoint close", errors.Join(hostile, checkpointClosed(hostile)),
-			"golem stopped; the checkpoint store did not close cleanly"},
+			"golem stopped; the checkpoint store did not close cleanly", 1},
 		corpusCase{"goal history close alone", errors.Join(nil, &lineSourceCloseError{cause: errors.Join(history)}),
-			"golem stopped; the goal history could not be saved"},
+			"golem stopped; the goal history could not be saved", 1},
 		corpusCase{"terminal restore alone", errors.Join(errors.Join(nil, restore), &lineSourceCloseError{cause: errors.Join(restore)}),
-			"golem stopped; the terminal may not have been restored"},
+			"golem stopped; the terminal may not have been restored", 1},
 		corpusCase{"terminal restore and goal history", errors.Join(errors.Join(nil, restore), &lineSourceCloseError{cause: errors.Join(restore, history)}),
-			"golem stopped; the terminal may not have been restored; the goal history could not be saved"},
+			"golem stopped; the terminal may not have been restored; the goal history could not be saved", 1},
 	)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2944,12 +3084,8 @@ func TestFatalTextCorpus(t *testing.T) {
 			if want := "golem: " + c.want + "\n"; buf.String() != want {
 				t.Errorf("stderr = %q, want %q", buf.String(), want)
 			}
-			wantExit := 1
-			if c.name == "golem facts beside foreign text" { // a usage error
-				wantExit = 2
-			}
-			if exit != wantExit {
-				t.Errorf("exit = %d, want %d", exit, wantExit)
+			if exit != c.exit {
+				t.Errorf("exit = %d, want %d", exit, c.exit)
 			}
 		})
 	}
