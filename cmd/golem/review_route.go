@@ -760,7 +760,6 @@ type codeReviewModelCaller struct {
 	out        io.Writer
 	opts       codeReviewOptions
 	lastResult codeReviewResult
-	hasResult  bool
 }
 
 func newCodeReviewModelCaller(sess *replSession, out io.Writer, opts codeReviewOptions) *codeReviewModelCaller {
@@ -778,19 +777,16 @@ func (c *codeReviewModelCaller) Chat(
 ) (agent.ModelResult, error) {
 	opts := c.opts
 	isPinned := req.Provider != "" && req.Model != ""
-	if isPinned && c.hasResult && c.lastResult.Reviewer.Key == (provider.ModelKey{Provider: req.Provider, Model: req.Model}) {
+	if isPinned && c.lastResult.Reviewer.Key == (provider.ModelKey{Provider: req.Provider, Model: req.Model}) {
 		opts.suppressPreNotice = true
 	}
 	res, err := executeCodeReviewChat(ctx, c.sess, c.out, req, onToken, opts)
-	if isPinned && c.hasResult && c.lastResult.FallbackSelf && res.Reviewer.Key == c.lastResult.Reviewer.Key {
+	if isPinned && c.lastResult.FallbackSelf && res.Reviewer.Key == c.lastResult.Reviewer.Key {
 		res.FallbackSelf = true
 		res.PlannedSelf = c.lastResult.PlannedSelf
 		res.Label = codeReviewLabel(res.Authorship, res.Reviewer, true, res.ExternalDirty)
 	}
-	if err == nil || (!isPinned && res.RouteOutcome != nil) || !c.hasResult {
-		c.lastResult = res
-		c.hasResult = true
-	}
+	c.lastResult = res
 	return agent.ModelResult{
 		Response:     res.Response,
 		RouteOutcome: res.RouteOutcome,
