@@ -56,6 +56,7 @@ type escalationTurnOptions struct {
 	maxSteps    int
 	tools       []agent.Tool
 	system      string
+	models      *provider.ModelRegistry
 }
 
 // turnFailureEvidence captures a bounded, sanitized record of a recent turn or
@@ -1172,6 +1173,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 
 	_, runErr := runOnceWithOptions(ctx, out, sess.interrupts, sess, handoff.Message, sess.input, turnRunOptions{
+		reviewIntent:          userPrompt, // never the expanded or history-derived handoff
 		foreignExposure:       escalateForeignExposure,
 		retainForeignExposure: true,
 		historyProjection:     handoff.Projection,
@@ -1183,6 +1185,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 			maxSteps:    escMaxSteps,
 			tools:       escTools,
 			system:      traceSystem(escSysInputs),
+			models:      escBundle.Models,
 		},
 	})
 	if errors.Is(runErr, errConsentNotShown) {

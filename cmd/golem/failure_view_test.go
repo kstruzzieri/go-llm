@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -35,6 +36,7 @@ import (
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 	"github.com/kstruzzieri/go-llm/rag"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"github.com/kstruzzieri/go-llm/signing"
@@ -66,6 +68,63 @@ func TestDescribeFailureCorpus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWithLead pins withLead directly (#934): an inner error with no human
+// facts yields nil facts so describeFailure falls through to causes/fallback,
+// while an inner error with multiple facts prepends lead (minus any leading
+// "golem: ") to only the first fact, keeps every later fact, and never mutates
+// the inner slice.
+func TestWithLead(t *testing.T) {
+	t.Run("empty facts returns nil and falls through", func(t *testing.T) {
+		raw := errors.New(hostileText)
+		wrapped := withLead("golem models: ", raw)
+		if facts := firstHumanFacts(wrapped); facts != nil {
+			t.Errorf("firstHumanFacts = %v, want nil", facts)
+		}
+		if wrapped.Error() != "golem models: "+hostileText || !errors.Is(wrapped, raw) {
+			t.Errorf("Error()/Is = %q / %v", wrapped.Error(), errors.Is(wrapped, raw))
+		}
+		v := describeFailure(wrapped)
+		if v.recognized() || v.line("fallback") != "fallback" {
+			t.Errorf("view = %+v, line = %q", v, v.line("fallback"))
+		}
+
+		// With an errno cause beneath, empty facts lets causeFact speak.
+		enoent := &fs.PathError{Op: "open", Path: hostileText, Err: syscall.ENOENT}
+		wrappedErr := withLead("golem ops: ", enoent)
+		if facts := firstHumanFacts(wrappedErr); facts != nil {
+			t.Errorf("firstHumanFacts(enoent) = %v, want nil", facts)
+		}
+		if got := describeFailure(wrappedErr).line("fallback"); got != syscall.ENOENT.Error() {
+			t.Errorf("line(enoent) = %q, want %q", got, syscall.ENOENT.Error())
+		}
+	})
+
+	t.Run("keeps later facts and does not mutate inner", func(t *testing.T) {
+		orig := []string{"first fact", "repair advice", "extra detail"}
+		inner := newIndexRefusal(orig, "inner raw")
+		wrapped := withLead("golem: subcmd: ", inner)
+
+		wantFacts := []string{"subcmd: first fact", "repair advice", "extra detail"}
+		gotFacts := firstHumanFacts(wrapped)
+		if !slices.Equal(gotFacts, wantFacts) {
+			t.Errorf("firstHumanFacts = %q, want %q", gotFacts, wantFacts)
+		}
+		if orig[0] != "first fact" {
+			t.Errorf("inner facts mutated: %q", orig)
+		}
+		if wrapped.Error() != "golem: subcmd: inner raw" || !errors.Is(wrapped, inner) {
+			t.Errorf("Error()/Is = %q / %v", wrapped.Error(), errors.Is(wrapped, inner))
+		}
+		v := describeFailure(wrapped)
+		if !v.recognized() {
+			t.Error("expected view to be recognized")
+		}
+		if got, want := v.line("fallback"), "subcmd: first fact; repair advice; extra detail"; got != want {
+			t.Errorf("line = %q, want %q", got, want)
+		}
+	})
 }
 
 // TestDescribeFailureProtectedFirst: a protected run's line is exactly
@@ -967,8 +1026,8 @@ func TestChangedErrorChains(t *testing.T) {
 			{"empty source", parseErr("-agentflow-src="), fmt.Errorf("golem audit: -agentflow-src requires a non-empty value"), "-agentflow-src requires a non-empty value"},
 			{"agentflow env", parseErr("-agentflow-env", "NAME=x"), fmt.Errorf("golem audit: -agentflow-env: %w", envChild),
 				"-agentflow-env entry 1 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
-			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", marks),
-				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, or proofs)`},
+			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, proofs, or decisions)", marks),
+				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, proofs, or decisions)`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if tc.err.Error() != tc.old.Error() {
@@ -1393,7 +1452,7 @@ func TestFieldCapsKeepRepairs(t *testing.T) {
 	t.Run("audit scope", func(t *testing.T) {
 		var out, errOut strings.Builder
 		_ = runAuditWith(t.Context(), []string{"-scope", flood}, &out, &errOut, auditScanners{})
-		if want := "golem audit: invalid -scope " + quoted + " (want all, workspace, memory, or proofs)\n"; errOut.String() != want {
+		if want := "golem audit: invalid -scope " + quoted + " (want all, workspace, memory, proofs, or decisions)\n"; errOut.String() != want {
 			t.Errorf("stderr = %q, want %q", errOut.String(), want)
 		}
 	})
@@ -1486,6 +1545,58 @@ func TestRouterRefusalSentences(t *testing.T) {
 			}
 			if got := describeFailure(err).line("x"); got != tc.want {
 				t.Errorf("line = %q\nwant   %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDescribeFailureProtocolSentinels(t *testing.T) {
+	for _, s := range protocolSentinelSentences {
+		t.Run(s.err.Error(), func(t *testing.T) {
+			wrapped := fmt.Errorf("%s: %w", hostileText, s.err)
+			got := describeFailure(wrapped).line("x")
+			assertNoHostile(t, got)
+			if got != s.text {
+				t.Errorf("describeFailure(direct) = %q, want %q", got, s.text)
+			}
+			exhausted := provider.NewChainExhaustedError([]error{wrapped})
+			gotEx := describeFailure(exhausted).line("x")
+			assertNoHostile(t, gotEx)
+			if gotEx != s.text {
+				t.Errorf("describeFailure(chain exhausted) = %q, want %q", gotEx, s.text)
+			}
+		})
+	}
+
+	// Transport/cancel precedence: a timeout, cancel, or TCP reset during a
+	// 2xx JSON body decode must keep its cancel/transport cause rather than
+	// blaming malformed JSON.
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "openaicompat decode canceled",
+			err:  fmt.Errorf("%w: %w", openaicompat.ErrDecodeResponse, context.Canceled),
+			want: "interrupted",
+		},
+		{
+			name: "openaicompat decode timed out",
+			err:  fmt.Errorf("%w: %w", openaicompat.ErrDecodeResponse, context.DeadlineExceeded),
+			want: "timed out",
+		},
+		{
+			name: "ollama decode transport reset",
+			err:  fmt.Errorf("%w: %w", ollama.ErrDecodeResponse, &net.OpError{Op: "read", Net: "tcp", Err: errors.New(hostileText)}),
+			want: "no response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeFailure(tc.err).line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
 			}
 		})
 	}

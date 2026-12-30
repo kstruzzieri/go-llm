@@ -67,6 +67,7 @@ type flags struct {
 	allowWrite          bool
 	allowExec           bool
 	strictApproval      bool // -strict-approval: suspend reusable approvals once a conversation is exposed (#584)
+	decisionLedger      bool // -decision-ledger: opt-in signed decision ledger (ADR 0005)
 	scratch             bool
 	delegate            bool
 	delegateSet         bool
@@ -210,6 +211,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.allowWrite, "allow-write", false, "enable approval-gated write_file/edit_file tools")
 	fs.BoolVar(&f.allowExec, "allow-exec", false, "enable the approval-gated run_command and background command tools (start/status/tail/stop)")
 	fs.BoolVar(&f.strictApproval, "strict-approval", false, "suspend reusable approvals (session grants, /auto-edits) after outside content, unknown provenance, command output under Seatbelt or bwrap with network allowed, or a strong workspace detector hit with -interceptors. Each file write or edit, command, background start, verifier run and agent-memory write then asks [y/N] every time or is denied headlessly (including in -p even with -allow-tool). With -sandbox seatbelt|bwrap and -sandbox-network allowed those commands run with network denied (checked at startup). AgentFlow modes only perform the startup check")
+	fs.BoolVar(&f.decisionLedger, "decision-ledger", false, "enable the opt-in signed decision ledger recording host approval-boundary events (zero impact when off)")
 	fs.DurationVar(&f.screenBudget, "credential-screen-budget", 5*time.Second, "time the credential screen may spend reading the workspace before each command (5s to 5m); a longer budget makes a large workspace usable, not fast: every command waits for the read")
 	fs.BoolVar(&f.scratch, "scratch", false, "run approved commands in a disposable snapshot of the workspace with .git omitted (requires -allow-exec): accident isolation on the host runtime, an enforced write boundary under a sandbox runtime; artifacts reach the real workspace only via approved promote_artifact (needs -allow-write)")
 	fs.BoolVar(&f.delegate, "delegate", false, "enable the delegate_code tool (route a scoped codegen sub-task to a specialist model)")
@@ -466,9 +468,14 @@ func validateFlags(f flags) error {
 			return err
 		}
 	}
-	// #352: same ordering discipline as -output-format — the mode check first
-	// (plain error, exit 1), then the headless-only exact-name check (usage
-	// error, exit 2).
+	// Reject AgentFlow mode conflicts before newAllowToolSet can return
+	// a one-shot usage error (exit 2) for an invalid tool name.
+	if f.planPath != "" && f.promptSet {
+		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
+	}
+	if f.goalSet && f.promptSet {
+		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
+	}
 	if len(f.allowTools) > 0 && !f.promptSet {
 		return golemText("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
 	}
@@ -526,9 +533,6 @@ func validateFlags(f flags) error {
 	if f.workflowHandoffPath != "" && (profileSet || reasonSet) {
 		return golemText("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
 	}
-	if f.planPath != "" && f.promptSet {
-		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
-	}
 	if f.planPath != "" && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
 	}
@@ -552,9 +556,6 @@ func validateFlags(f flags) error {
 	}
 	if f.goalSet && f.planPath != "" {
 		return golemText("golem: -goal (planning mode) is incompatible with -plan (task execution)")
-	}
-	if f.goalSet && f.promptSet {
-		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
 	}
 	if f.goalSet && (f.allowWrite || f.allowExec) {
 		return golemText("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
@@ -1386,13 +1387,15 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// cleared first, before this probe or any spawn; host sessions keep them.
 	if nativeSandbox(sandbox) {
 		clearInheritedDescriptors()
-		// #722: once per run and after the descriptors are cleared, since
-		// the developer directory comes from a spawned xcode-select.
+		// #722, #934: once per run and after the descriptors are cleared, since
+		// the developer directory comes from a spawned xcode-select. Sandbox
+		// flag/setup refusals classify as caller usage errors (exit 2) under -p
+		// like every other pre-run flag check.
 		if sandbox, err = declareToolchain(context.Background(), sandbox, f); err != nil {
-			return err
+			return maybeUsageError(err, headlessExitApplies(f))
 		}
 		if err := validateSandbox(sandbox, root); err != nil {
-			return sandboxRefusal(sandbox, false, err)
+			return maybeUsageError(sandboxRefusal(sandbox, false, err), headlessExitApplies(f))
 		}
 		// #584: -strict-approval runs an exposed conversation's commands on
 		// the network-denied copy; a copy this host cannot run refuses here.
@@ -1400,7 +1403,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			denied := sandbox
 			denied.AllowNetwork = false
 			if err := validateSandbox(denied, root); err != nil {
-				return sandboxRefusal(denied, true, err)
+				return maybeUsageError(sandboxRefusal(denied, true, err), headlessExitApplies(f))
 			}
 		}
 	}
@@ -1439,6 +1442,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
 	}
+	view.skillCollisions = projectState.skillCollisions
+	view.skills = projectState.skillIssues
+	if skillErr := checkStartupHeadlessSkill(root, f, &projectState, pendingTrust); skillErr != nil {
+		_, _ = fmt.Fprintln(stderr, describeFailure(skillErr).line("workspace skill refused"))
+		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", skillErr)
+		return skillErr
+	}
 	view.deferredProject = deferredProject
 	defer func() {
 		if runErr != nil && !view.printed {
@@ -1473,6 +1483,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// mode routes as "planning", everything else as "agent". One value feeds
 	// admission, discovery targeting, preflight, the input ceiling, and the
 	// caller, so no seam can quietly disagree about which route is live.
+	// Defensive guard (I2 §C): validated models.json already guarantees route
+	// planning succeeds; kept checked rather than discarded (#934).
 	activeRoute, err := planActiveRoute(cfg, f.goalSet)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1485,6 +1497,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	routes := []providerbootstrap.PlannedRoute{activeRoute}
 	var summarizeRoute providerbootstrap.PlannedRoute
 	if shouldPlanSummarize(f, autoErr, embChainErr) {
+		// Defensive guard (I2 §C): validated config already checks defaults.summarize.
 		summarizeRoute, err = providerbootstrap.PlanOptionalUseCaseRoute(cfg, config.UseCaseSummarize)
 		if err != nil {
 			return maybeUsageError(err, headlessExitApplies(f))
@@ -1544,7 +1557,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	warnCredentialLookupErrors(stderr, spacer, eff, eff.ResolveCredentials(origin.Source, hooks.credentialStore))
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
-	// about which metadata edges exist.
+	// about which metadata edges exist. Defensive guard (I2 §C): Materialize
+	// and route planning already validated inputs; kept checked rather than discarded.
 	planOpts := providerbootstrap.PlanOptions{CapabilityProbes: !f.noCapProbe}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, planOpts)
 	if err != nil {
@@ -1667,13 +1681,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	mcpBlocked := mcpBlockedAliases(mcpWarns)
 	if mcpErr != nil || (f.promptSet && len(mcpBlocked) > 0) {
 		err := golemText("golem: MCP catalog admission failed")
-		// An AdmissionError is worded from its approved fields; any other
-		// fatal error may carry paths, so it stays generic.
+		// An AdmissionError returned directly by connectMCP has no warning
+		// line above, so print its approved facts once before main's fatal
+		// line. Per-server warnings under -p were already printed above, and
+		// main's fatal line names catalog admission failure once (#934).
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
 			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFacts(refusal, "startup"), "; "))
-		} else {
-			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
 		}
 		reportPreRunFailure(stdout, outFormat, "mcp_untrusted", err)
 		return err
@@ -2107,6 +2121,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
+	// Defensive guard (I2 §C): root was EvalSymlinks-verified above; only a
+	// TOCTOU disappearance can fail here, and the error is checked rather than discarded.
 	workspace, tools, err := buildWorkspaceTools(root)
 	if err != nil {
 		return err
@@ -2139,6 +2155,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// interactive branch rebinds it to replControl.notice before any turn can
 	// invoke dispatch, mirroring feedbackSvc.warn.
 	var dispatchNotice *feedbackNotifier
+	// Defensive guards (I2 §C): canary entropy and configured-secret matcher
+	// construction are kept checked rather than discarded; #917 bounds any failure.
 	canary, err := newCanaryBinding(f.interceptors, hooks.canaryEntropy)
 	if err != nil {
 		return err
@@ -2207,6 +2225,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
 		caller := newRouterChainCallerWithObserver(bundle.Router, dchain, dispatchUseCase, startupObs)
+		// Defensive guard (I2 §C): caller and limits are built validly above.
 		dpt, derr := newDispatchTool(caller, f, agent.Budget{InputCeiling: childCeiling, OutputReserve: f.outputReserve}, fan, dispatchNotice.notify, tools, canary)
 		if derr != nil {
 			return derr
@@ -2461,6 +2480,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	delegateLine := ""
 	if f.delegate {
+		// Defensive guard (I2 §C): resolveDelegateChain already rejected empty chains.
 		dt, dchain, derr := buildDelegateToolWithObserver(bundle.Router, f.delegateRole, delegateChain, nil, usage, startupObs)
 		if derr != nil {
 			return derr
@@ -2628,9 +2648,20 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// .golem.json): a cancellation landing during a write batch then surfaces
 	// from verifyBatch instead of from the next model call. Both end the run
 	// as canceled.
+	var decisionStore *decisionLedgerStore
+	if f.decisionLedger {
+		ds, derr := openDecisionLedgerStore(ctx, os.Getenv, root, receipt)
+		if derr != nil {
+			return fmt.Errorf("golem: decision ledger: %w", derr)
+		}
+		decisionStore = ds
+		defer func() { runErr = errors.Join(runErr, decisionStore.Close()) }()
+	}
+
 	var orchVerifier agent.Verifier
 	var verifySlot *agenttools.VerifierSlot
 	if isREPLMode(f) || effectiveAllowWrite {
+		// Defensive guards (I2 §C): root, sandbox, and verifyCmd were validated above.
 		slot, serr := agenttools.NewVerifierSlot(root, sandbox)
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
@@ -2646,9 +2677,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	newOrchestrator := newOrchestratorFactory(prep.caller, f, orchVerifier, canary)
 	orch := newOrchestrator()
 
-	obsv, err := newObserv(os.Getenv, root, f.trace, f.telemetry, time.Now)
+	obsv, failedPath, err := newObservChecked(os.Getenv, root, f.trace, f.telemetry, time.Now)
 	if err != nil {
-		return observSetupError(err, os.Getenv, root, f.trace)
+		return observSetupError(err, failedPath)
 	}
 
 	budget := prep.budget
@@ -2762,7 +2793,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		retrieveOmitted:         retrieveOmitted,
 		session:                 sessn,
 		strictApproval:          f.strictApproval,
+		decisionLedger:          f.decisionLedger,
+		decisions:               decisionStore,
 		journal:                 journal,
+		changes:                 newSessionChangeTracker(),
 		bgManager:               bgManager,
 		grants:                  grants,
 		destAdmission:           adm,
@@ -2823,15 +2857,21 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// What /status reads beside the live state (#857).
 	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.bindJournalCallbacks(journal)
+	if verifySlot != nil {
+		verifySlot.SetOnOutcome(sess.changeTracker().recordVerify)
+	}
 	sess.retrievalOpts = retrievalOpts
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
+	sess.syncAuthorsFromSession()
+	sess.bindDecisionGrants(stderr)
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
 		if compactStartup {
 			view.deferredPublished = true
-		} else {
+		} else if lineSourceModeFor(f) != sourceREPL {
 			showPublishedProjectContext(stderr, sess, nil, spacer)
 		}
 	}
@@ -2991,6 +3031,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if err := refreshProjectContext(runCtx, stderr, sess); err != nil {
 			return err
 		}
+		if f.goalSet {
+			resolvedGoal, _, _, skillErr := resolveHeadlessTurnPrompt(runCtx, stderr, sess, f.goal)
+			if skillErr != nil {
+				return skillErr
+			}
+			f.goal = resolvedGoal
+		}
 		stop, err := beginWork(mode)
 		defer stop()
 		if err != nil {
@@ -3045,6 +3092,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	loadRecipes(sess)
 	view.collisions, view.recipes = sess.collisions, sess.recipeIssues
+	view.skillCollisions, view.skills = sess.effectiveSkillProblems()
+	// An approved REPL receipt needs the live recipe catalog to distinguish
+	// runnable skills from names shadowed by a recipe.
+	if pendingTrust && !compactStartup {
+		showPublishedProjectContext(stderr, sess, nil, spacer)
+	}
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on
@@ -3104,10 +3157,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// while a source exists.
 		if sess.control != nil {
 			sess.control.setIdleDisplay(src.IdleDisplay)
-			// Unbound after the notice producer is joined and before the
-			// source closes, so the Ctrl-C window between runREPL returning
-			// and signal.Stop cannot render through a closed source.
-			defer sess.control.setIdleDisplay(nil)
+			// Leave prompt mode and unbind after the notice producer is joined
+			// and before the source closes, so shutdown notices and late Ctrl-C
+			// events never render through a closed source or print a trailing
+			// prompt after exit.
+			defer func() {
+				sess.control.leavePrompt()
+				sess.control.setIdleDisplay(nil)
+			}()
 		}
 		// After the recipe, editor and source setup, so their output lands
 		// above the view. stop cancels and joins the auto-index writer before

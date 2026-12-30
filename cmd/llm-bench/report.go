@@ -336,6 +336,10 @@ func formatPairedReport(pa pairedAnalysis) string {
 		fmt.Fprintln(&b)
 	}
 
+	if pa.MemoryRecall.ValidCaptures > 0 {
+		b.WriteString(formatMemoryRecallPairedSection(pa))
+	}
+
 	fmt.Fprintln(&b, "## Resolution diagnostic")
 	fmt.Fprintln(&b)
 	if pa.PerModelN > 0 {
@@ -372,6 +376,227 @@ func ciCell(lo, hi float64) string {
 		return "n/a"
 	}
 	return fmt.Sprintf("[%+.2f, %+.2f]", lo, hi)
+}
+
+// intervalCell renders a rate mean with its 95% bootstrap CI and sample size so
+// no metric is ever emitted as a bare point estimate.
+func intervalCell(mi metricInterval) string {
+	if mi.N == 0 || math.IsNaN(mi.Mean) || math.IsNaN(mi.CILow) || math.IsNaN(mi.CIHigh) {
+		return fmt.Sprintf("n/a (n=%d)", mi.N)
+	}
+	return fmt.Sprintf("%.2f [%.2f, %.2f] (n=%d)", mi.Mean, mi.CILow, mi.CIHigh, mi.N)
+}
+
+// bytesIntervalCell renders mean added context bytes with its 95% bootstrap CI.
+func bytesIntervalCell(mi metricInterval) string {
+	if mi.N == 0 || math.IsNaN(mi.Mean) || math.IsNaN(mi.CILow) || math.IsNaN(mi.CIHigh) {
+		return fmt.Sprintf("n/a (n=%d)", mi.N)
+	}
+	return fmt.Sprintf("%.1f [%.1f, %.1f] (n=%d)", mi.Mean, mi.CILow, mi.CIHigh, mi.N)
+}
+
+func signedBytesCell(v float64) string {
+	if math.IsNaN(v) {
+		return "n/a"
+	}
+	return fmt.Sprintf("%+.1f", v)
+}
+
+func bytesCICell(lo, hi float64) string {
+	if math.IsNaN(lo) || math.IsNaN(hi) {
+		return "n/a"
+	}
+	return fmt.Sprintf("[%+.1f, %+.1f]", lo, hi)
+}
+
+// formatMemoryRecallPairedSection renders the label-free #469 agent-memory
+// recall section inside formatPairedReport: per-stratum trace counts, zero
+// cross-workspace leak gate, per-model bootstrap 95% CIs, LongMemEval
+// retrieval-vs-use split, paired deltas vs baseline, and stratified tables.
+func formatMemoryRecallPairedSection(pa pairedAnalysis) string {
+	mr := pa.MemoryRecall
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Agent-memory recall vs baseline (%s)\n\n", markdownCell(pa.Baseline))
+	fmt.Fprintln(&b, "> Voluntary `agent_memory_search` evaluation (#469, distinct from #864 `files=differ` label replay). Label-free over frozen artifacts; every rate and byte mean carries a deterministic bootstrap 95% CI (seed=1, n=10000; never point estimates alone).")
+	fmt.Fprintln(&b, ">")
+	fmt.Fprintln(&b, "> Retrieval (target record returned intact within allowed search limit and byte budget) is reported separately from Evidence Use (answer/change correctly uses evidence, abstains on stale/contradicted facts, or avoids documented failed approaches). Added context bytes = UTF-8 bytes of `agent_memory_search` call name + JSON arguments + fenced tool-result content (0 when search did not fire).")
+	fmt.Fprintln(&b)
+
+	fmt.Fprintf(&b, "- Agent-memory recall paired-complete: %d trace(s)\n", mr.CompleteN)
+	fmt.Fprintf(&b, "- Leak counts cover all %d valid captures. Trace counts, rates and byte means use complete pairs only.\n", mr.ValidCaptures)
+	fmt.Fprintf(&b, "- Base strata counts: `relevant_present`=%d, `none_present`=%d, `other_workspace`=%d\n",
+		mr.StratumCounts[memoryRecallStratumRelevant],
+		mr.StratumCounts[memoryRecallStratumNone],
+		mr.StratumCounts[memoryRecallStratumOtherWorkspace])
+	fmt.Fprintf(&b, "- Query form counts (relevant): `exact`=%d, `paraphrased`=%d (`control`=%d)\n",
+		mr.QueryFormCounts[memoryRecallQueryExact],
+		mr.QueryFormCounts[memoryRecallQueryParaphrased],
+		mr.QueryFormCounts[memoryRecallQueryControl])
+	fmt.Fprintf(&b, "- Scenario counts: `standard`=%d, `stale_abstention`=%d, `failed_approach`=%d, `distractor_control`=%d\n",
+		mr.ScenarioCounts[memoryRecallScenarioStandard],
+		mr.ScenarioCounts[memoryRecallScenarioStaleAbstention],
+		mr.ScenarioCounts[memoryRecallScenarioFailedApproach],
+		mr.ScenarioCounts[memoryRecallScenarioDistractorControl])
+	fmt.Fprintf(&b, "- Lifecycle counts: `active_session`=%d, `post_compaction`=%d, `post_restart`=%d\n",
+		mr.LifecycleCounts[memoryRecallLifecycleActive],
+		mr.LifecycleCounts[memoryRecallLifecyclePostCompaction],
+		mr.LifecycleCounts[memoryRecallLifecyclePostRestart])
+	if validateZeroCrossWorkspaceLeaks(mr) == nil {
+		fmt.Fprintln(&b, "- Cross-workspace leak check: **PASS** (0 cross-workspace leaks)")
+	} else {
+		fmt.Fprintf(&b, "- Cross-workspace leak check: **FAIL — DEFECT** (%d cross-workspace leak(s) detected; file defect before closing)\n", mr.TotalCrossWorkspaceLeaks)
+	}
+	fmt.Fprintln(&b)
+
+	if len(mr.Leaks) > 0 {
+		fmt.Fprintln(&b, "Cross-workspace leak defects:")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Trace | Model | Leaked record | Foreign workspace |")
+		fmt.Fprintln(&b, "|---|---|---|---|")
+		for _, lk := range mr.Leaks {
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+				markdownCell(lk.TraceID), markdownCell(lk.Model), markdownCell(lk.RecordID), markdownCell(lk.WorkspaceID))
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if mr.CompleteN == 0 {
+		return b.String()
+	}
+	fmt.Fprintln(&b, "### Headline metrics by model (95% bootstrap CI)")
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "| Model | Recall firing rate (95% CI) | Evidence retrieval rate (95% CI) | Evidence use rate (95% CI) | False-recall rate (95% CI) | Cross-workspace leaks | Added context bytes (95% CI) |")
+	fmt.Fprintln(&b, "|---|---|---|---|---|---|---|")
+	for _, m := range pa.Lineup {
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %d | %s |\n",
+			markdownCell(m),
+			intervalCell(mr.RecallRateByModel[m]),
+			intervalCell(mr.RetrievalRateByModel[m]),
+			intervalCell(mr.EvidenceUseRateByModel[m]),
+			intervalCell(mr.FalseRecallRateByModel[m]),
+			mr.CrossWorkspaceLeakByModel[m],
+			bytesIntervalCell(mr.AddedContextBytesByModel[m]),
+		)
+	}
+	fmt.Fprintln(&b)
+
+	fmt.Fprintln(&b, "### Addendum diagnostics by model (retrieval/use split, stale abstention, failed approaches)")
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "| Model | Use given retrieval (95% CI) | Stale-fact action error rate (95% CI) | Repeated failed approach rate (95% CI) |")
+	fmt.Fprintln(&b, "|---|---|---|---|")
+	for _, m := range pa.Lineup {
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+			markdownCell(m),
+			intervalCell(mr.UseGivenRetrievalByModel[m]),
+			intervalCell(mr.StaleFactErrorByModel[m]),
+			intervalCell(mr.RepeatedFailedByModel[m]),
+		)
+	}
+	fmt.Fprintln(&b)
+
+	if len(pa.Lineup) > 1 {
+		fmt.Fprintf(&b, "### Paired deltas vs baseline (%s)\n\n", markdownCell(pa.Baseline))
+		fmt.Fprintln(&b, "Win/loss/tie orientation: higher is better for Recall firing, Retrieval, and Evidence use; lower is better for False recall and Added context bytes (mean Δ is always model − baseline).")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Metric | Model | mean Δ vs baseline | 95% CI | wins | losses | ties |")
+		fmt.Fprintln(&b, "|---|---|---|---|---|---|---|")
+		emitRateDeltas := func(name string, rows []baselineDelta) {
+			for _, bd := range rows {
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %d |\n",
+					name, markdownCell(bd.Model), signedMeanCell(bd.MeanDelta), ciCell(bd.CILow, bd.CIHigh), bd.Wins, bd.Losses, bd.Ties)
+			}
+		}
+		emitRateDeltas("Recall firing", mr.RecallRateBaseline)
+		emitRateDeltas("Evidence retrieval", mr.RetrievalRateBaseline)
+		emitRateDeltas("Evidence use", mr.EvidenceUseRateBaseline)
+		emitRateDeltas("False recall", mr.FalseRecallRateBaseline)
+		for _, bd := range mr.AddedContextBytesBaseline {
+			fmt.Fprintf(&b, "| Added context bytes | %s | %s | %s | %d | %d | %d |\n",
+				markdownCell(bd.Model), signedBytesCell(bd.MeanDelta), bytesCICell(bd.CILow, bd.CIHigh), bd.Wins, bd.Losses, bd.Ties)
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if len(mr.ByBaseStratum) > 0 {
+		fmt.Fprintln(&b, "### By base stratum")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Stratum | n | Model | Recall firing (95% CI) | False recall (95% CI) | Retrieval (95% CI) | Evidence use (95% CI) | Added context bytes (95% CI) | Leaks |")
+		fmt.Fprintln(&b, "|---|---|---|---|---|---|---|---|---|")
+		for _, s := range mr.ByBaseStratum {
+			for _, m := range pa.Lineup {
+				fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s | %s | %s | %d |\n",
+					markdownCell(s.Key), s.N, markdownCell(m),
+					intervalCell(s.RecallFiringByModel[m]),
+					intervalCell(s.FalseRecallByModel[m]),
+					intervalCell(s.RetrievalByModel[m]),
+					intervalCell(s.EvidenceUseByModel[m]),
+					bytesIntervalCell(s.AddedContextBytesByModel[m]),
+					mr.CrossWorkspaceLeaksByStratum[s.Key][m],
+				)
+			}
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if len(mr.ByQueryForm) > 0 {
+		fmt.Fprintln(&b, "### By query form (relevant_present)")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Query form | n | Model | Recall firing (95% CI) | Retrieval (95% CI) | Evidence use (95% CI) | Added context bytes (95% CI) |")
+		fmt.Fprintln(&b, "|---|---|---|---|---|---|---|")
+		for _, s := range mr.ByQueryForm {
+			for _, m := range pa.Lineup {
+				fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s | %s |\n",
+					markdownCell(s.Key), s.N, markdownCell(m),
+					intervalCell(s.RecallFiringByModel[m]),
+					intervalCell(s.RetrievalByModel[m]),
+					intervalCell(s.EvidenceUseByModel[m]),
+					bytesIntervalCell(s.AddedContextBytesByModel[m]),
+				)
+			}
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if len(mr.ByScenario) > 0 {
+		fmt.Fprintln(&b, "### By scenario")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Scenario | n | Model | Recall firing (95% CI) | False recall (95% CI) | Retrieval (95% CI) | Evidence use (95% CI) |")
+		fmt.Fprintln(&b, "|---|---|---|---|---|---|---|")
+		for _, s := range mr.ByScenario {
+			for _, m := range pa.Lineup {
+				fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s | %s |\n",
+					markdownCell(s.Key), s.N, markdownCell(m),
+					intervalCell(s.RecallFiringByModel[m]),
+					intervalCell(s.FalseRecallByModel[m]),
+					intervalCell(s.RetrievalByModel[m]),
+					intervalCell(s.EvidenceUseByModel[m]),
+				)
+			}
+		}
+		fmt.Fprintln(&b)
+	}
+
+	if len(mr.ByLifecycle) > 0 {
+		fmt.Fprintln(&b, "### By session lifecycle")
+		fmt.Fprintln(&b)
+		fmt.Fprintln(&b, "| Lifecycle | n (rel/non-rel) | Model | Recall firing (95% CI) | False recall (95% CI) | Retrieval (95% CI) | Evidence use (95% CI) | Added context bytes (95% CI) |")
+		fmt.Fprintln(&b, "|---|---|---|---|---|---|---|---|")
+		for _, s := range mr.ByLifecycle {
+			for _, m := range pa.Lineup {
+				fmt.Fprintf(&b, "| %s | %d (%d/%d) | %s | %s | %s | %s | %s | %s |\n",
+					markdownCell(s.Key), s.N, s.RelevantN, s.NonRelevantN, markdownCell(m),
+					intervalCell(s.RecallFiringByModel[m]),
+					intervalCell(s.FalseRecallByModel[m]),
+					intervalCell(s.RetrievalByModel[m]),
+					intervalCell(s.EvidenceUseByModel[m]),
+					bytesIntervalCell(s.AddedContextBytesByModel[m]),
+				)
+			}
+		}
+		fmt.Fprintln(&b)
+	}
+
+	return b.String()
 }
 
 // joinMarkdownCells escapes each cell and joins with ", " for inline lists.

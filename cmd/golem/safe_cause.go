@@ -12,14 +12,26 @@ import (
 )
 
 // safeCause turns an error into words that are safe to print: the bounded
-// words of a remote failure, an OS file error's op, path and errno, otherwise
-// nothing. A chain exhaustion with exactly one cause speaks for that cause; with
-// several it says nothing, and the caller uses its fixed generic sentence.
+// words of a remote failure, a provider protocol sentinel, an OS file error's
+// op, screened path and errno, otherwise nothing. A chain exhaustion with
+// exactly one cause speaks for that cause; with several it says nothing, and
+// the caller uses its fixed generic sentence.
 func safeCause(err error) string {
+	return safeCauseWith(err, dataPathField)
+}
+
+// dataPathCause is safeCause with any *fs.PathError path screened and bounded
+// as a failure fact (dataPathFact), for notices that always print on the
+// console rather than under -v (#925).
+func dataPathCause(err error) string {
+	return safeCauseWith(err, dataPathFact)
+}
+
+func safeCauseWith(err error, formatPath func(string) string) string {
 	var ce *provider.ChainExhaustedError
 	if errors.As(err, &ce) {
 		if causes := ce.Causes(); len(causes) == 1 {
-			return safeCause(causes[0])
+			return safeCauseWith(causes[0], formatPath)
 		}
 		return ""
 	}
@@ -27,14 +39,22 @@ func safeCause(err error) string {
 		// No operation or endpoint is known here, so only the words after ": " remain.
 		return strings.TrimPrefix(lookupDetailText(lookupDetail{kind: kind, status: status}), ": ")
 	}
-	return localDetail(err)
+	if text, ok := protocolSentinelText(err); ok {
+		return text
+	}
+	return localDetailWith(err, formatPath)
 }
 
 // localDetail is "<op> <path>: <errno words>" for a *fs.PathError whose Err is
-// a syscall.Errno, and "" for anything else. A path that is a SQLite file:
-// URI (an -rag-db value stat'ed as given) is not a file path: its user or
-// query can carry credentials, so it gets no text either.
+// a syscall.Errno, with the path credential-screened via dataPathField, and ""
+// for anything else. A path that is a SQLite file: URI (an -rag-db value
+// stat'ed as given) is not a file path: its user or query can carry
+// credentials, so it gets no text either.
 func localDetail(err error) string {
+	return localDetailWith(err, dataPathField)
+}
+
+func localDetailWith(err error, formatPath func(string) string) string {
 	var pe *fs.PathError
 	if !errors.As(err, &pe) || sqlitedsn.IsFileURI(pe.Path) {
 		return ""
@@ -45,7 +65,7 @@ func localDetail(err error) string {
 	if !ok {
 		return ""
 	}
-	return displayField(pe.Op) + " " + displayField(pe.Path) + ": " + errno.Error()
+	return displayField(pe.Op) + " " + formatPath(pe.Path) + ": " + errno.Error()
 }
 
 // errnoCause is the words of the OS error number in err, and nothing else:

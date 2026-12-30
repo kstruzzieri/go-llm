@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,9 +28,10 @@ import (
 // under test. The rows carry the inventory ids (I1 flags, I2 setup, I3 modes,
 // I4 subcommands and MCP) so a failure names the row.
 //
-// Today's oddities are kept on purpose: -plan or -goal with -p exits 2 (only
-// -agentflow-status and -agentflow-resume veto the headless exit), sandbox
-// flag errors exit 1 under -p, and "write Agentflow status" exits 1.
+// #934 resolved the pre-existing exit-code inconsistencies that #917 froze:
+// -plan or -goal with -p exits 1 (every Agentflow mode vetoes headless exit 2),
+// sandbox flag/setup errors exit 2 under -p, and a failed "write Agentflow
+// status" exits 3 under -agentflow-status's contract.
 
 // exit917c runs runCLI then finishCLI as main does, in a temporary home with
 // no real config or data directory, and returns the process exit code.
@@ -147,8 +150,8 @@ func TestMachineBytes917CExitCodes1Flags(t *testing.T) {
 		{id: "I1-23 allow-tool needs p", want: 1, args: lit917c("-allow-tool", "run_command")},
 		{id: "I1-24 output-format bad", want: 2, args: lit917c("-p", "hi", "-output-format", "yaml")},
 		{id: "I1-25 p with session", want: 2, args: lit917c("-p", "hi", "-session", "s")},
-		{id: "I1-25 plan with p", want: 2, args: lit917c("-plan", "x", "-p", "hi")},
-		{id: "I1-25 goal with p", want: 2, args: lit917c("-goal", "g", "-p", "hi")},
+		{id: "I1-25 plan with p", want: 1, args: lit917c("-plan", "x", "-p", "hi")},
+		{id: "I1-25 goal with p", want: 1, args: lit917c("-goal", "g", "-p", "hi")},
 		{id: "I1-26 fresh and session", want: 1, args: lit917c("-fresh", "-session", "s")},
 		{id: "I1-26 no-rag and rag-db", want: 1, args: lit917c("-no-rag", "-rag-db", "x")},
 		{id: "I1-27 pressure-warn", want: 1, args: lit917c("-pressure-warn", "101")},
@@ -253,9 +256,9 @@ func TestMachineBytes917CExitCodes2Setup(t *testing.T) {
 			return append(append([]string{}, quiet917c...), "-root", missing(tmp), "-p", "hi")
 		}},
 		setup917c("I2-02 sandbox-read-root", 1, "-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-917c"),
-		setup917c("I2-02 sandbox-read-root -p", 1, "-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-917c", "-p", "hi"),
+		setup917c("I2-02 sandbox-read-root -p", 2, "-sandbox", "seatbelt", "-sandbox-read-root", "/nonexistent-917c", "-p", "hi"),
 		setup917c("I2-04 sandbox unavailable", 1, "-sandbox", foreignSandbox917c()),
-		setup917c("I2-04 sandbox unavailable -p", 1, "-sandbox", foreignSandbox917c(), "-p", "hi"),
+		setup917c("I2-04 sandbox unavailable -p", 2, "-sandbox", foreignSandbox917c(), "-p", "hi"),
 		setup917c("I2-06 mcp-env form", 1, "-mcp-stdio", "fs=x", "-mcp-env", "bad"),
 		setup917c("I2-06 mcp-env form -p", 2, "-mcp-stdio", "fs=x", "-mcp-env", "bad", "-p", "hi"),
 		setup917c("I2-06 mcp-env alias", 1, "-mcp-stdio", "fs=x", "-mcp-env", "nope=A"),
@@ -281,6 +284,7 @@ func TestMachineBytes917CExitCodes2Setup(t *testing.T) {
 			pre:  func(t *testing.T, tmp string) map[string]string { return map[string]string{"GO_LLM_BASE_URL": " "} },
 			args: func(t *testing.T, tmp string) []string { return append(append([]string{}, quiet917c...), "-root", tmp) }},
 		setup917c("I2-11 ollama-url scheme", 1, "-ollama-url", "ftp://x"),
+		setup917c("I2-11 ollama-url scheme -p", 2, "-ollama-url", "ftp://x", "-p", "hi"),
 		setup917c("I2-12 allow-destination form", 1, "-allow-destination", "bogus"),
 		setup917c("I2-12 allow-destination form -p", 2, "-allow-destination", "bogus", "-p", "hi"),
 		live917c("I2-15 consultants relative", 1, nil, "-consultants-config", "rel.json"),
@@ -425,6 +429,15 @@ func authorErr917c(t *testing.T, caller agent.ModelCaller, client afLocker, appr
 //	I4-W4  workbench models.json: the terminal check fires first
 //	I4-W5  workbench listen failure: needs file-descriptor exhaustion
 //	I4-D5  agent chain: config validation rejects an unknown role first
+//
+// Defensive I2 §C guard rows kept in main.go (not deleted, #934):
+//
+//	parseOutputFormat, newAllowToolSet, planActiveRoute, PlanOptionalUseCaseRoute,
+//	BuildNetworkPlan, buildWorkspaceTools, newCanaryBinding, NewConfiguredSecrets,
+//	newDispatchTool, buildDelegateToolWithObserver, NewVerifierSlot, slot.Set.
+//	Earlier validation prevents normal arrival, but Go error returns are never
+//	silently discarded, and #917's "golem stopped" fallback bounds any unexpected
+//	or TOCTOU failure safely.
 func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 	ctx := context.Background()
 	cause := errors.New("cause")
@@ -459,14 +472,15 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 	}
 
 	rows := []struct {
-		id  string
-		err func(t *testing.T) error
+		id   string
+		want int
+		err  func(t *testing.T) error
 	}{
-		{"I2-13 startup question EOF", func(t *testing.T) error {
+		{"I2-13 startup question EOF", 1, func(t *testing.T) error {
 			_, err := startupPromptYN(strings.NewReader(""), io.Discard)(ctx, "q ")
 			return maybeUsageError(err, false)
 		}},
-		{"I2-16 checkpoint store", func(t *testing.T) error {
+		{"I2-16 checkpoint store", 1, func(t *testing.T) error {
 			file := filepath.Join(t.TempDir(), "file")
 			if err := os.WriteFile(file, nil, 0o600); err != nil {
 				t.Fatal(err)
@@ -477,7 +491,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			}
 			return fmt.Errorf("golem: checkpoint store: %w", err)
 		}},
-		{"I2-17 signing key permissions", func(t *testing.T) error {
+		{"I2-17 signing key permissions", 1, func(t *testing.T) error {
 			root, data, s := signingFixture(t)
 			key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
 			if _, _, err := signing.LoadOrCreateEd25519(key); err != nil {
@@ -489,7 +503,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 			return err
 		}},
-		{"I2-17 signing key not regular", func(t *testing.T) error {
+		{"I2-17 signing key not regular", 1, func(t *testing.T) error {
 			root, data, s := signingFixture(t)
 			key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
 			if err := os.MkdirAll(key, 0o700); err != nil {
@@ -498,13 +512,13 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 			return err
 		}},
-		{"I2-18 mutation history", func(t *testing.T) error {
+		{"I2-18 mutation history", 1, func(t *testing.T) error {
 			root, data, s := signingFixture(t)
 			checkpointSQL(t, s.db, `INSERT INTO mutation_receipts (mutation_id,intent_json) VALUES (?, '{}')`, "unchecked")
 			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 			return err
 		}},
-		{"I2-19 checkpoint recovery", func(t *testing.T) error {
+		{"I2-19 checkpoint recovery", 1, func(t *testing.T) error {
 			root, data, s := signingFixture(t)
 			_, j, err := buildWriteTools(root, s, func(k string) string {
 				if k == "XDG_DATA_HOME" {
@@ -522,7 +536,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			}
 			return fmt.Errorf("golem: checkpoint recovery: %w", err)
 		}},
-		{"I2-20 checkpoint state", func(t *testing.T) error {
+		{"I2-20 checkpoint state", 1, func(t *testing.T) error {
 			_, _, s := signingFixture(t)
 			_ = s.Close()
 			_, err := s.countState(ctx, checkpointUndoing)
@@ -532,15 +546,15 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			return fmt.Errorf("golem: checkpoint state: %w", err)
 		}},
 
-		{"I3-A1 line source close", func(t *testing.T) error {
+		{"I3-A1 line source close", 1, func(t *testing.T) error {
 			return withLineSource(&countingSource{closeIn: cause}, func(lineSource) error { return nil })
 		}},
-		{"I3-A2 line too long", func(t *testing.T) error {
+		{"I3-A2 line too long", 1, func(t *testing.T) error {
 			sess := newTestSession(t, &scriptCaller{}, t.TempDir())
 			src := newScannerSource(strings.NewReader(strings.Repeat("a", maxGoalBytes+1)), io.Discard)
 			return runREPL(ctx, src, io.Discard, nil, sess)
 		}},
-		{"I3-A3 stdin read", func(t *testing.T) error {
+		{"I3-A3 stdin read", 1, func(t *testing.T) error {
 			sess := newTestSession(t, &scriptCaller{}, t.TempDir())
 			in, err := os.Open(os.DevNull)
 			if err != nil {
@@ -549,7 +563,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_ = in.Close()
 			return runREPL(ctx, newScannerSource(in, io.Discard), io.Discard, nil, sess)
 		}},
-		{"I3-A4 terminator swallowed", func(t *testing.T) error {
+		{"I3-A4 terminator swallowed", 1, func(t *testing.T) error {
 			f := newKeyFilter(strings.NewReader("a\nb\n"), maxGoalBytes)
 			tm := term.NewTerminal(termHarness{f}, "> ")
 			tm.SetBracketedPasteMode(true)
@@ -559,91 +573,91 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, err := tm.ReadLine()
 			return err
 		}},
-		{"I3-A5 paste too large", func(t *testing.T) error {
+		{"I3-A5 paste too large", 1, func(t *testing.T) error {
 			f := newKeyFilter(strings.NewReader(pasteOn+"abcdefghijkl"+pasteOff+"tail\r"), 8)
 			_, err := drain(t, f)
 			return err
 		}},
-		{"I3-A6 terminal restore", func(t *testing.T) error {
+		{"I3-A6 terminal restore", 1, func(t *testing.T) error {
 			ops := &fakeTermOps{restoreErr: cause}
 			f := newEditorFixture(t, editorOpts{in: strings.NewReader("hello\r"), ops: ops})
 			_, _, err := f.readGoal(t)
 			return err
 		}},
-		{"I3-A7 model restore", func(t *testing.T) error {
+		{"I3-A7 model restore", 1, func(t *testing.T) error {
 			fx := newModelSwitchFixture(t, "")
 			var err error
 			fx.withSession(t, []string{"-interceptors"}, func(t *testing.T, sess *replSession) {
 				installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
 				out := &recipeAfterRunWriter{match: "done", after: func() { _ = sess.runtime.Close() }}
-				err = runREPL(t.Context(), newCountingSource(sess, "/review project\nnext goal\n"), out, nil, sess)
+				err = runREPL(t.Context(), newCountingSource(sess, "/review-change project\nnext goal\n"), out, nil, sess)
 			})
 			return err
 		}},
 
-		{"I3-A8 no final answer", func(t *testing.T) error {
+		{"I3-A8 no final answer", 1, func(t *testing.T) error {
 			caller := &scriptCaller{responses: []agent.ModelResult{{Response: provider.ChatResponse{Content: ""}}}}
 			return runOneShot(ctx, io.Discard, io.Discard, nil, newTestSession(t, caller, t.TempDir()), "anything")
 		}},
-		{"I3-B1 planner interrupted", func(t *testing.T) error {
+		{"I3-B1 planner interrupted", 1, func(t *testing.T) error {
 			root := t.TempDir()
 			interrupts := make(chan struct{}, 1)
 			runner := goalProbeRunner{interrupt: "--version", interrupts: interrupts}
 			return runAgentflowAuthorWithClient(ctx, io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
 				flags{goal: "x", goalSet: true}, root, agentflow.NewClient(runner, root), nil)
 		}},
-		{"I3-B3 planner lock", func(t *testing.T) error {
+		{"I3-B3 planner lock", 1, func(t *testing.T) error {
 			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 			return authorErr917c(t, &scriptCaller{}, &stubLocker{}, nil, nil)
 		}},
-		{"I3-B4 existing plan unreadable", func(t *testing.T) error {
+		{"I3-B4 existing plan unreadable", 1, func(t *testing.T) error {
 			root := t.TempDir()
 			if err := os.MkdirAll(filepath.Join(root, ".agent", "plan.lock.json"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			return guardExistingPlan(root)
 		}},
-		{"I3-B5 plan not JSON", guard("{")},
-		{"I3-B6 plan not scaffold", guard("{}")},
-		{"I3-B7 plan locked", guard(`{"schema_version":"1","objective":"","steps":[],"locked":true}`)},
-		{"I3-B8 plan draft", guard(`{"schema_version":"1","objective":"o","steps":[],"locked":false}`)},
-		{"I3-B9 planner workspace", func(t *testing.T) error {
+		{"I3-B5 plan not JSON", 1, guard("{")},
+		{"I3-B6 plan not scaffold", 1, guard("{}")},
+		{"I3-B7 plan locked", 1, guard(`{"schema_version":"1","objective":"","steps":[],"locked":true}`)},
+		{"I3-B8 plan draft", 1, guard(`{"schema_version":"1","objective":"o","steps":[],"locked":false}`)},
+		{"I3-B9 planner workspace", 1, func(t *testing.T) error {
 			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(true), func(root string) (string, flags) {
 				return filepath.Join(root, "missing"), flags{goal: "x", goalSet: true}
 			})
 		}},
-		{"I3-B10 approval denied", func(t *testing.T) error {
+		{"I3-B10 approval denied", 1, func(t *testing.T) error {
 			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(false), nil)
 		}},
-		{"I3-B11 agentflow init", func(t *testing.T) error {
+		{"I3-B11 agentflow init", 1, func(t *testing.T) error {
 			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{initErr: &agentflow.CommandError{Cmd: "init", Exit: 1}}, fixedApprover(true), nil)
 		}},
-		{"I3-B12 lock-plan", func(t *testing.T) error {
+		{"I3-B12 lock-plan", 1, func(t *testing.T) error {
 			term := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "invalid_arguments", Message: "boom"}}}
 			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{lockErrs: []error{term}}, fixedApprover(true), nil)
 		}},
-		{"I3-B13 after plan lock", func(t *testing.T) error {
+		{"I3-B13 after plan lock", 1, func(t *testing.T) error {
 			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{materializeErr: &agentflow.CommandError{Cmd: "workflow-contract", Exit: 1}}, fixedApprover(true), nil)
 		}},
-		{"I3-B14 planner rejected", func(t *testing.T) error {
+		{"I3-B14 planner rejected", 1, func(t *testing.T) error {
 			verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: "m"}}}
 			return authorErr917c(t, &scriptCaller{responses: append(submit(t), submit(t)...)}, &stubLocker{lockErrs: []error{verr, verr}}, fixedApprover(true), nil)
 		}},
-		{"I3-B15 planner run", func(t *testing.T) error {
+		{"I3-B15 planner run", 1, func(t *testing.T) error {
 			return authorErr917c(t, &repairFailureCaller{first: submitPlanCall(validIRJSON(t)), err: cause}, &stubLocker{lockErrs: []error{&agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: "m"}}}}}, fixedApprover(true), nil)
 		}},
-		{"I3-B16 no submission", func(t *testing.T) error {
+		{"I3-B16 no submission", 1, func(t *testing.T) error {
 			return authorErr917c(t, &captureCaller{answer: "no submission"}, &stubLocker{}, nil, nil)
 		}},
-		{"I3-C4 evidence sidecar not JSON", func(t *testing.T) error {
+		{"I3-C4 evidence sidecar not JSON", 1, func(t *testing.T) error {
 			_, err := readEvidenceSidecar(badJSON(t))
 			return err
 		}},
-		{"I3-C4 task brief not JSON", func(t *testing.T) error {
+		{"I3-C4 task brief not JSON", 1, func(t *testing.T) error {
 			_, err := readExternalTaskBrief(badJSON(t), agentflow.Plan{})
 			return err
 		}},
-		{"I3-C5 evidence entry", func(t *testing.T) error {
+		{"I3-C5 evidence entry", 1, func(t *testing.T) error {
 			p := filepath.Join(t.TempDir(), "e.json")
 			if err := os.WriteFile(p, []byte(`{"id":"x"}`), 0o600); err != nil {
 				t.Fatal(err)
@@ -651,7 +665,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, err := readEvidenceSidecar(p)
 			return err
 		}},
-		{"I3-C6 task brief trailing JSON", func(t *testing.T) error {
+		{"I3-C6 task brief trailing JSON", 1, func(t *testing.T) error {
 			p := filepath.Join(t.TempDir(), "b.json")
 			if err := os.WriteFile(p, []byte("{} {}"), 0o600); err != nil {
 				t.Fatal(err)
@@ -659,7 +673,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, err := readExternalTaskBrief(p, agentflow.Plan{})
 			return err
 		}},
-		{"I3-D1 write Agentflow status", func(t *testing.T) error {
+		{"I3-D1 write Agentflow status", 3, func(t *testing.T) error {
 			closed, err := os.Create(filepath.Join(t.TempDir(), "closed"))
 			if err != nil {
 				t.Fatal(err)
@@ -668,7 +682,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			return runAgentflowStatusWithRunner(ctx, closed, t.TempDir(), true, &recoveryRunner{payload: []byte(`{"state":"complete"}`)})
 		}},
 
-		{"I4-M14 pin unavailable", func(t *testing.T) error {
+		{"I4-M14 pin unavailable", 1, func(t *testing.T) error {
 			t.Setenv("XDG_DATA_HOME", t.TempDir())
 			f := newTrustHTTPFixture(t)
 			root := t.TempDir()
@@ -695,7 +709,7 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 			_, _, err = trustCommand(t, "approve", "-root", root, "-mcp-http", "a="+f.url, "-digest", digest, "-connection", conn)
 			return err
 		}},
-		{"I4-M19 write inspection", func(t *testing.T) error {
+		{"I4-M19 write inspection", 1, func(t *testing.T) error {
 			t.Setenv("XDG_DATA_HOME", t.TempDir())
 			f := newTrustHTTPFixture(t)
 			closed, err := os.Create(filepath.Join(t.TempDir(), "closed"))
@@ -713,9 +727,169 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 				t.Fatal("the producer returned no error")
 			}
 			t.Logf("producer error: %.200v", err)
-			if got := finishCLI(err, fatalContext{}, io.Discard); got != 1 {
-				t.Errorf("exit = %d, want 1 (%v)", got, err)
+			if got := finishCLI(err, fatalContext{}, io.Discard); got != r.want {
+				t.Errorf("exit = %d, want %d (%v)", got, r.want, err)
 			}
 		})
 	}
+}
+
+// TestMachineBytes917CExitCodesProducersHeadless runs the C0 producer rows
+// reachable under -p through runCLI + finishCLI (not just finishCLI alone) to
+// prove they stay at exit 1 and are never misclassified as exit-2 usage errors (#934).
+func TestMachineBytes917CExitCodesProducersHeadless(t *testing.T) {
+	ctx := context.Background()
+	writeHeadless := func(t *testing.T, tmp string) []string {
+		return append(liveArgs917c(t, tmp), "-p", "hi", "-allow-tool", "write_file")
+	}
+	t.Run("I2-20 checkpoint state -p", func(t *testing.T) {
+		root, data := t.TempDir(), t.TempDir()
+		s, err := openCheckpointStore(ctx, testGetenv(data), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Recovery visits only open rows. An unknown state reaches the
+		// countSummary check after recovery on the next startup.
+		checkpointSQL(t, s.db, `PRAGMA ignore_check_constraints=ON`)
+		checkpointSQL(t, s.db, `INSERT INTO checkpoints (created_at, goal, state) VALUES ('2026-01-01T00:00:00Z', 'test', 'invalid')`)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, writeHeadless(t, root)...)
+		wantC2(t, got, "golem: the checkpoint store could not be read", 1)
+	})
+	run917cRows(t, []row917c{
+		{
+			id: "I2-16 checkpoint store -p", want: 1, raw: true,
+			pre: func(t *testing.T, _ string) map[string]string {
+				data := t.TempDir()
+				if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"XDG_DATA_HOME": data}
+			},
+			args: writeHeadless,
+		},
+		{
+			id: "I2-17 signing key permissions -p", want: 1, raw: true,
+			pre: func(t *testing.T, _ string) map[string]string {
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX modes")
+				}
+				data := t.TempDir()
+				key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+				if err := os.MkdirAll(filepath.Dir(filepath.Dir(key)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := signing.LoadOrCreateEd25519(key); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(key, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"XDG_DATA_HOME": data}
+			},
+			args: writeHeadless,
+		},
+		{
+			id: "I2-17 signing key not regular -p", want: 1, raw: true,
+			pre: func(t *testing.T, _ string) map[string]string {
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX modes")
+				}
+				data := t.TempDir()
+				key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+				if err := os.MkdirAll(key, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"XDG_DATA_HOME": data}
+			},
+			args: writeHeadless,
+		},
+		{
+			id: "I2-18 mutation history -p", want: 1, raw: true,
+			pre: func(t *testing.T, tmp string) map[string]string {
+				data := t.TempDir()
+				s, err := openCheckpointStore(ctx, testGetenv(data), tmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkpointSQL(t, s.db, `INSERT INTO mutation_receipts (mutation_id,intent_json) VALUES (?, '{}')`, "unchecked")
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"XDG_DATA_HOME": data}
+			},
+			args: writeHeadless,
+		},
+		{
+			id: "I2-19 checkpoint recovery -p", want: 1, raw: true,
+			pre: func(t *testing.T, tmp string) map[string]string {
+				data := t.TempDir()
+				s, err := openCheckpointStore(ctx, testGetenv(data), tmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tools, j, err := buildWriteTools(tmp, s, testGetenv(data), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				beginTestTurn(t, j, "crash")
+				if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "abc"}); res.IsError {
+					t.Fatal(res.Content)
+				}
+				checkpointSQL(t, s.db, `UPDATE checkpoint_files SET forward_mutation_id = NULL`)
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"XDG_DATA_HOME": data}
+			},
+			args: writeHeadless,
+		},
+		{
+			id: "I2-22 trace dir inside workspace -p", want: 1, raw: true,
+			pre: func(_ *testing.T, tmp string) map[string]string {
+				return map[string]string{"XDG_DATA_HOME": filepath.Join(tmp, "data")}
+			},
+			args: func(t *testing.T, tmp string) []string {
+				return append(liveArgs917c(t, tmp), "-trace", "-p", "hi")
+			},
+		},
+		{
+			id: "I2-23 root is a file -p", want: 1, raw: true,
+			args: func(t *testing.T, tmp string) []string {
+				f := filepath.Join(tmp, "file")
+				if err := os.WriteFile(f, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				args := append(liveArgs917c(t, tmp), "-p", "hi")
+				for i, a := range args {
+					if a == tmp {
+						args[i] = f
+					}
+				}
+				return args
+			},
+		},
+		{
+			id: "I3-A8 no final answer -p", want: 1, raw: true,
+			args: func(t *testing.T, tmp string) []string {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/models":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"data":[{"id":"agent-model"}]}`)
+					case "/v1/chat/completions":
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}\n\ndata: [DONE]\n\n")
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(srv.Close)
+				cfg := cfg857(t, prov857("local", srv.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+				return append(append([]string{}, quiet917c...), "-config", cfg, "-root", tmp, "-p", "hi")
+			},
+		},
+	})
 }

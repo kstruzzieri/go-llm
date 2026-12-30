@@ -1,6 +1,12 @@
 package hostgit
 
 import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -193,5 +199,77 @@ func TestFilterCredentialStatLinesHandlesPipeInDirName(t *testing.T) {
 	got, withheld := FilterCredentialStatLines(raw)
 	if withheld != 1 || strings.Contains(got, ".env") || !strings.Contains(got, "ok.go") {
 		t.Fatalf("FilterCredentialStatLines = (%q, %d), want withheld=1 without .env", got, withheld)
+	}
+}
+
+func TestStreamWithInputStreamsAndCancelsOnConsumerError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LC_ALL=C")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("init")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.invalid")
+	runGit("add", "hello.txt")
+	runGit("commit", "-m", "init")
+	blobOID := runGit("rev-parse", "HEAD:hello.txt")
+
+	opts, _, err := PrepareReadOnly(context.Background(), "git", repo)
+	if err != nil {
+		t.Fatalf("PrepareReadOnly: %v", err)
+	}
+
+	// Nil consumer must fail closed.
+	if err := StreamWithInput(context.Background(), opts, nil, nil, "rev-parse", "HEAD"); err == nil {
+		t.Fatal("expected error for nil consumer")
+	}
+
+	// Stream cat-file --batch with stdin.
+	var got string
+	err = StreamWithInput(context.Background(), opts, strings.NewReader(blobOID+"\n"), func(r io.Reader) error {
+		b, rerr := io.ReadAll(r)
+		got = string(b)
+		return rerr
+	}, "cat-file", "--batch")
+	if err != nil {
+		t.Fatalf("StreamWithInput(cat-file --batch): %v", err)
+	}
+	if !strings.Contains(got, blobOID+" blob 12\nhello world\n") {
+		t.Fatalf("unexpected cat-file output: %q", got)
+	}
+
+	// Early consumer error propagates and exits cleanly.
+	sentinel := errors.New("stop early")
+	err = StreamWithInput(context.Background(), opts, strings.NewReader(blobOID+"\n"), func(io.Reader) error {
+		return sentinel
+	}, "cat-file", "--batch")
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("early consumer err = %v, want %v", err, sentinel)
+	}
+
+	// Nonzero git exit wraps as *ExitError.
+	err = StreamWithInput(context.Background(), opts, nil, func(r io.Reader) error {
+		_, rerr := io.Copy(io.Discard, r)
+		return rerr
+	}, "rev-parse", "--verify", "refs/heads/does-not-exist-xyz")
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code == 0 {
+		t.Fatalf("nonzero git err = %v, want *ExitError", err)
 	}
 }

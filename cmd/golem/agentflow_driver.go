@@ -676,7 +676,8 @@ func newTaskStepRunner(root string, plan *agentflow.Plan, af afClient, orch *age
 			// writes the shared session.
 			SystemKeys: sess.sysInputs.systemKeys(),
 		}
-		res, runErr := orch.Run(stepCtx, req, agent.Observer(newRenderer(out, false, sess.maxSteps, sess.clock, sess.mixed)))
+		observer := sess.observeHeadlessDenials(out, newRenderer(out, false, sess.maxSteps, sess.clock, sess.mixed))
+		res, runErr := orch.Run(stepCtx, req, observer)
 		if fatal := afJournal.fatalErr(); fatal != nil {
 			return &unreceiptedEditError{err: fatal}
 		}

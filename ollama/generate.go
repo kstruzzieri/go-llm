@@ -39,7 +39,7 @@ func (c *Client) GenerateStream(ctx context.Context, req GenerateRequest, fn fun
 	return c.doStream(ctx, "/api/generate", req, func(raw json.RawMessage) error {
 		var resp GenerateResponse
 		if err := json.Unmarshal(raw, &resp); err != nil {
-			return fmt.Errorf("ollama: decode generate chunk: %w", err)
+			return wrapProtocolCause(ErrStreamChunkDecode, "ollama: decode generate chunk", err)
 		}
 		return fn(resp)
 	})

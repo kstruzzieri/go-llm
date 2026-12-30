@@ -353,10 +353,11 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 	if err != nil {
 		return fail(err)
 	}
-	goal, expandedContext, err := recipe.Expand(r, values, maxGoalBytes)
+	expanded, err := recipe.ExpandAll(r, values, maxGoalBytes)
 	if err != nil {
 		return fail(err)
 	}
+	goal, expandedContext := expanded.Goal, expanded.Context
 	separatorBytes := 0
 	if expandedContext != "" {
 		separatorBytes = len(recipeContextSeparator)
@@ -373,6 +374,14 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 	if strings.TrimSpace(goal) == "" {
 		return fail(&recipeUsageError{"expanded message is blank"})
 	}
+	for _, c := range expanded.Criteria {
+		if !utf8.ValidString(c.Text) {
+			return fail(&recipeUsageError{"expanded criterion contains invalid UTF-8"})
+		}
+		if strings.TrimSpace(c.Text) == "" {
+			return fail(&recipeUsageError{"expanded criterion text is blank"})
+		}
+	}
 	if r.ModelHint != nil {
 		sess.recipeHint = &recipeInvocationHint{command: command, hint: *r.ModelHint}
 	}
@@ -382,6 +391,9 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 			maxSteps: r.MaxSteps,
 		}
 	}
+	if len(expanded.Criteria) > 0 {
+		sess.recipeCriteria = expanded.Criteria
+	}
 	return goal
 }
 
@@ -390,6 +402,11 @@ func printUnknownCommand(out io.Writer, sess *replSession, command string) {
 	names := append([]string(nil), recipeReservedCommands...)
 	for name := range sess.recipes {
 		names = append(names, "/"+name)
+	}
+	if sess != nil && sess.projectContext != nil && sess.projectContext.trusted(sess.grants) {
+		for _, sk := range sess.unshadowedWorkspaceSkills() {
+			names = append(names, "/"+sk.Name)
+		}
 	}
 	sort.Strings(names)
 	var matches []string

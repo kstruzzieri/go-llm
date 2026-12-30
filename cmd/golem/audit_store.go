@@ -21,6 +21,7 @@ type auditResult struct {
 	checked                   int64
 	total                     *int64
 	paths, sources            int64
+	approvalModes             map[string]int64
 	diagnostics               []auditDiagnostic
 	earlyStop                 bool
 }

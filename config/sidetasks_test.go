@@ -18,6 +18,7 @@ func TestUseCaseConstants(t *testing.T) {
 		{UseCaseApproval, "approval"},
 		{UseCaseVision, "vision"},
 		{UseCasePlanning, "planning"},
+		{UseCaseCodeReview, "code-review"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -28,7 +29,7 @@ func TestUseCaseConstants(t *testing.T) {
 
 func TestSideTaskUseCases_SortedAndMatchesFallbackKeys(t *testing.T) {
 	got := SideTaskUseCases()
-	want := []string{"approval", "extract", "planning", "rerank", "route", "summarize", "verify", "vision"}
+	want := []string{"approval", "code-review", "extract", "planning", "rerank", "route", "summarize", "verify", "vision"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SideTaskUseCases() = %v, want %v (sorted)", got, want)
 	}
@@ -44,14 +45,15 @@ func TestSideTaskUseCases_SortedAndMatchesFallbackKeys(t *testing.T) {
 
 func TestSideTaskUseCaseFallbacks_ValuesAndOrder(t *testing.T) {
 	want := map[string][]string{
-		"summarize": {"analysis", "chat"},
-		"route":     {"analysis", "chat"},
-		"rerank":    {"analysis", "chat"},
-		"verify":    {"analysis", "chat"},
-		"extract":   {"analysis", "chat"},
-		"approval":  {"agent", "chat"},
-		"vision":    {"chat"},
-		"planning":  {"reasoning", "analysis", "agent"},
+		"summarize":   {"analysis", "chat"},
+		"route":       {"analysis", "chat"},
+		"rerank":      {"analysis", "chat"},
+		"verify":      {"analysis", "chat"},
+		"extract":     {"analysis", "chat"},
+		"approval":    {"agent", "chat"},
+		"vision":      {"chat"},
+		"planning":    {"reasoning", "analysis", "agent"},
+		"code-review": {"analysis", "chat"},
 	}
 	if !reflect.DeepEqual(sideTaskUseCaseFallbacks, want) {
 		t.Fatalf("sideTaskUseCaseFallbacks = %v, want %v", sideTaskUseCaseFallbacks, want)
@@ -130,6 +132,39 @@ func TestRoleForUseCase_PlanningHops(t *testing.T) {
 			role, from, ok := cfg.RoleForUseCaseWithSource(UseCasePlanning)
 			if role != tt.wantRole || from != tt.wantFrom || ok != tt.wantOK {
 				t.Errorf("RoleForUseCaseWithSource(planning) = (%q,%q,%v), want (%q,%q,%v)",
+					role, from, ok, tt.wantRole, tt.wantFrom, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestRoleForUseCase_CodeReviewHops(t *testing.T) {
+	tests := []struct {
+		name     string
+		defaults map[string]string
+		wantRole string
+		wantFrom string
+		wantOK   bool
+	}{
+		{"explicit code-review beats fallbacks",
+			map[string]string{"code-review": "reviewer", "analysis": "general", "chat": "chatRole", "agent": "agentRole"}, "reviewer", "code-review", true},
+		{"analysis is preferred over chat",
+			map[string]string{"analysis": "general", "chat": "chatRole", "agent": "agentRole"}, "general", "analysis", true},
+		{"chat is second fallback",
+			map[string]string{"chat": "chatRole", "agent": "agentRole"}, "chatRole", "chat", true},
+		{"agent alone does not route code-review",
+			map[string]string{"agent": "agentRole", "summarize": "agentRole"}, "", "", false},
+		{"default models.json shape resolves via analysis",
+			map[string]string{"chat": "general", "completion": "coding", "embedding": "embedding", "agent": "agent", "analysis": "general"}, "general", "analysis", true},
+		{"no defaults at all",
+			map[string]string{}, "", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Defaults: tt.defaults}
+			role, from, ok := cfg.RoleForUseCaseWithSource(UseCaseCodeReview)
+			if role != tt.wantRole || from != tt.wantFrom || ok != tt.wantOK {
+				t.Errorf("RoleForUseCaseWithSource(code-review) = (%q,%q,%v), want (%q,%q,%v)",
 					role, from, ok, tt.wantRole, tt.wantFrom, tt.wantOK)
 			}
 		})

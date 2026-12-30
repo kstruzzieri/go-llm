@@ -109,7 +109,7 @@ func TestReplControlInterruptMidTurnCancels(t *testing.T) {
 
 // First idle Ctrl-C arms + hints; the second quits.
 func TestReplControlDoubleInterruptIdleQuits(t *testing.T) {
-	c, out, _, interrupts, quit := newTestControl()
+	c, out, errOut, interrupts, quit := newTestControl()
 	c.enterPrompt()
 	out.Reset()
 
@@ -126,9 +126,21 @@ func TestReplControlDoubleInterruptIdleQuits(t *testing.T) {
 	default:
 	}
 
+	beforeQuit := out.String()
 	c.interrupt() // second: quit
 	if !*quit {
 		t.Error("second idle Ctrl-C should quit")
+	}
+
+	// A shutdown callback can run before runREPL's deferred leavePrompt.
+	// Exercise that window here so the defer cannot mask a prompt reprint.
+	const note = "note: held during cancel"
+	c.notice(note)
+	if got := out.String(); got != beforeQuit {
+		t.Errorf("unexpected stdout after quit: %q", strings.TrimPrefix(got, beforeQuit))
+	}
+	if got := errOut.String(); got != note+"\n" {
+		t.Errorf("shutdown notice on stderr = %q, want %q", got, note+"\n")
 	}
 }
 
@@ -212,5 +224,83 @@ func TestRunREPLExitsWhenControlQuits(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runREPL did not return after the control quit (context cancel)")
+	}
+}
+
+// Shutdown notices emitted after runREPL exits (via EOF, /exit, or double
+// Ctrl-C) and after the closing line source unbinds via setIdleDisplay(nil)
+// must print cleanly to errOut without a spurious "golem> " prompt.
+func TestReplControlShutdownNoticesPrintWithoutSpuriousPrompt(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, sess *replSession, out, errOut *lockedBuffer, interrupts chan struct{})
+	}{
+		{
+			name: "eof exit",
+			run: func(t *testing.T, sess *replSession, out, _ *lockedBuffer, interrupts chan struct{}) {
+				src := newScannerSource(strings.NewReader(""), out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				if err := runREPL(context.Background(), src, out, interrupts, sess); err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+		{
+			name: "slash exit",
+			run: func(t *testing.T, sess *replSession, out, _ *lockedBuffer, interrupts chan struct{}) {
+				src := newScannerSource(strings.NewReader("/exit\n"), out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				if err := runREPL(context.Background(), src, out, interrupts, sess); err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+		{
+			name: "double ctrl-c quit",
+			run: func(t *testing.T, sess *replSession, out, errOut *lockedBuffer, interrupts chan struct{}) {
+				ctx, cancel := context.WithCancel(context.Background())
+				sess.control = newReplControl(out, errOut, interrupts, cancel)
+				pr, pw := io.Pipe()
+				defer func() { _ = pw.Close() }()
+				src := newScannerSource(pr, out)
+				sess.control.setIdleDisplay(src.IdleDisplay)
+				done := make(chan error, 1)
+				go func() { done <- runREPL(ctx, src, out, interrupts, sess) }()
+				waitFor(t, func() bool { return strings.Contains(out.String(), promptText) })
+				sess.control.interrupt() // arm
+				sess.control.interrupt() // quit
+				if err := <-done; err != nil {
+					t.Fatalf("runREPL: %v", err)
+				}
+				sess.control.setIdleDisplay(nil)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			out, errOut := &lockedBuffer{}, &lockedBuffer{}
+			interrupts := make(chan struct{}, 1)
+			sess := newTestSession(t, &scriptCaller{}, root)
+			sess.control = newReplControl(out, errOut, interrupts, func() {})
+
+			tc.run(t, sess, out, errOut, interrupts)
+			beforeOut := out.String()
+			sess.control.notice("note: held back new git metadata: sub/.git → sub/.git.golem-held-12345678")
+
+			if out.String() != beforeOut {
+				t.Fatalf("shutdown notice wrote to stdout (spurious prompt?): %q", strings.TrimPrefix(out.String(), beforeOut))
+			}
+			gotErr := errOut.String()
+			if !strings.Contains(gotErr, "note: held back new git metadata: sub/.git → sub/.git.golem-held-12345678\n") {
+				t.Fatalf("errOut missing shutdown notice: %q", gotErr)
+			}
+			if strings.Contains(gotErr, promptText) {
+				t.Fatalf("errOut printed spurious prompt: %q", gotErr)
+			}
+		})
 	}
 }

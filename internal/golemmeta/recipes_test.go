@@ -8,7 +8,7 @@ import (
 
 func TestReservedSlashCommandsContainsCoreBuiltins(t *testing.T) {
 	cmds := ReservedSlashCommands()
-	for _, want := range []string{"/exit", "/quit", "/help", "/recipes", "/consult", "/status", "/rewind", "/use", "/profile", "/destinations", "/escalate", "/mode"} {
+	for _, want := range []string{"/exit", "/quit", "/help", "/recipes", "/consult", "/status", "/structure", "/rewind", "/use", "/profile", "/destinations", "/escalate", "/mode", "/review"} {
 		if !slices.Contains(cmds, want) {
 			t.Errorf("ReservedSlashCommands() missing %q", want)
 		}
@@ -23,6 +23,9 @@ func TestReservedSlashCommandsContainsCoreBuiltins(t *testing.T) {
 func TestIsReservedSlashCommand(t *testing.T) {
 	if !IsReservedSlashCommand("status") || !IsReservedSlashCommand("/status") {
 		t.Fatal("expected status and /status to be reserved")
+	}
+	if !IsReservedSlashCommand("review") || !IsReservedSlashCommand("/review") {
+		t.Fatal("expected review and /review to be reserved")
 	}
 	if IsReservedSlashCommand("custom-recipe") {
 		t.Fatal("unexpectedly marked custom-recipe as reserved")

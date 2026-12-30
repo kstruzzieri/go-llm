@@ -1608,7 +1608,7 @@
     {
       "id": "GITMETA-BWRAP-PREPARE",
       "source": "issue-721:56",
-      "requirement": "The bwrap backend's prepare step hands every discovered git layout class to the argv (.git dirs and git dirs as writable self-binds; containers, intermediates, metadata, read-only modules-tree directories and gitfiles read-only) and refuses to spawn, naming the entry, when a discovered git dir's metadata entry is a symbolic link.",
+      "requirement": "The bwrap backend's prepare step hands every discovered git layout class to the argv (.git dirs and git dirs — including existing bare repositories, HEAD+commondir layouts, separate-git-dir and .git-symlink targets, and casefold/lookup git directories — as writable self-binds except the workspace root itself, which is already bound; containers, intermediates, metadata, in-progress rebase/sequencer state, read-only modules-tree directories and gitfiles read-only) and refuses to spawn, naming the entry, when a discovered git dir's metadata or in-progress state entry is a symbolic link.",
       "status": "verified",
       "owner": "",
       "layer": "focused",
@@ -1626,6 +1626,18 @@
           "test": "TestBwrapPrepareRefusesSymlinkedGitMetadata",
           "file": "agent/tools/exec_linux_test.go",
           "func": "TestBwrapPrepareRefusesSymlinkedGitMetadata"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapPrepareProtectsUnrecognizedGitDirsAndState",
+          "file": "agent/tools/exec_linux_test.go",
+          "func": "TestBwrapPrepareProtectsUnrecognizedGitDirsAndState"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapPrepareProtectsLookupGitDirs",
+          "file": "agent/tools/exec_linux_test.go",
+          "func": "TestBwrapPrepareProtectsLookupGitDirs"
         }
       ],
       "profiles": [
@@ -1728,7 +1740,7 @@
     {
       "id": "GITMETA-BWRAP",
       "source": "issue-721:56",
-      "requirement": "Under the bwrap backend a command or a verifier cannot change, rename, replace or delete the git metadata that exists when the command starts (hooks, info, the config-class files and gitfiles), cannot create a child in an existing module or worktree container, and cannot rename or replace the .git entry or a submodule, nested-repository or linked-worktree git dir, whose other contents stay writable as commits need. git add, commit, checkout, stash, gc and rebase keep working at the top level, as do commits in a submodule, a nested repository and a linked worktree, and gc, commit-graph and a branch named info in a submodule; git config, core.hooksPath, sparse-checkout, worktree add and submodule update --init are refused. A new file inside a writable git dir and a new repository are not refused (#721 R1), nor is renaming a submodule, linked-worktree or nested-repository checkout directory aside and putting a new directory with its own .git in its place (#721 R1 with R2). #721 R7 applies as on Seatbelt, a .git that is itself a symbolic link is not protected (#721 R9), and, like core.hooksPath hooks, a file inside hooks or info that is a symbolic link into the workspace, any metadata file that is a hard link to a workspace file, and a file the config includes from the workspace or from an unprotected name inside .git hold bytes a command can change and git later runs or reads; the refusal to spawn with a symbolic link as a git dir's hooks, info or config-class entry is GITMETA-BWRAP-PREPARE's. A command can create a directory git treats as a bare repository (HEAD, objects and refs; git init --bare succeeds), or change the config or hooks of one already in the workspace, and host Git run from inside it or below it, including when the bare repository is the workspace root, can discover it and read its config, which can run commands. After the command Golem tries to rename a new bare repository's HEAD (GITMETA-POSTRUN-DIFF, GITMETA-POSTRUN-HOLD); host Git can discover it until that rename succeeds, a failed check or rename leaves it live with a WARNING, and a changed config or hooks of an existing one is not set aside (#869). With Git 2.38 or later, git config --global safe.bareRepository explicit or a per-command -c safe.bareRepository=explicit rejects ordinary bare repositories discovered implicitly. Golem passes the per-command setting. See docs/golem.md for the exceptions (#721 R10, #803).",
+      "requirement": "Under the bwrap backend a command or a verifier cannot change, rename, replace or delete the git metadata or in-progress rebase/sequencer state (hooks, info, config-class files, rebase-merge, rebase-apply, sequencer, and gitfiles) that exists when the command starts across recognized .git dirs, submodule/worktree git dirs, existing bare repositories (including the workspace root), HEAD+commondir layouts, separate-git-dir and .git-symlink targets, and lookup-resolved git dirs on case-insensitive directories; cannot create a child in an existing module or worktree container; and cannot rename or replace an existing git dir, whose other contents stay writable as commits need. git add, commit, checkout, stash, gc, rebase, in-progress merge commits, and commits in a submodule, nested repository, linked worktree, or separate-git-dir repository keep working; git config, core.hooksPath, sparse-checkout, worktree add, submodule update --init, and continuing a pre-existing protected rebase fail with clear read-only/busy errors. A new file inside a writable git dir and a new repository (including git init --bare) are not refused during execution (#721 R1), nor is replacing an existing .git symlink node or renaming a checkout directory aside and putting a new .git in its place (#721 R1, R2, R9); after the command Golem tries to set aside new git machinery and rename a new bare repository's HEAD (GITMETA-POSTRUN-DIFF, GITMETA-POSTRUN-HOLD), while a file inside hooks or info that is a symlink into the workspace, a metadata hard link, or an included workspace config file remains writable. The refusal to spawn with a symbolic link as a git dir's metadata or in-progress state entry is GITMETA-BWRAP-PREPARE's. With Git 2.38 or later, git config --global safe.bareRepository explicit or -c safe.bareRepository=explicit rejects ordinary bare repositories discovered implicitly. Golem passes the per-command setting. See docs/golem.md for the exceptions (#721 R10, #803, #869).",
       "status": "verified",
       "owner": "",
       "layer": "focused",
@@ -1998,6 +2010,18 @@
           "test": "TestBwrapVerifierCannotPlantHook",
           "file": "agent/tools/exec_linux_behavioral_test.go",
           "func": "TestBwrapVerifierCannotPlantHook"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapProtectsExistingUnrecognizedGitDirs",
+          "file": "agent/tools/exec_linux_behavioral_test.go",
+          "func": "TestBwrapProtectsExistingUnrecognizedGitDirs"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapProtectsInProgressGitState",
+          "file": "agent/tools/exec_linux_behavioral_test.go",
+          "func": "TestBwrapProtectsInProgressGitState"
         }
       ],
       "profiles": [
@@ -2104,12 +2128,6 @@
           "test": "TestHoldGitMachineryMergesTwins",
           "file": "agent/tools/sandbox_heldgit_linux_test.go",
           "func": "TestHoldGitMachineryMergesTwins"
-        },
-        {
-          "package": "./agent/tools",
-          "test": "TestBwrapPrepareUnchangedByLookups",
-          "file": "agent/tools/exec_linux_test.go",
-          "func": "TestBwrapPrepareUnchangedByLookups"
         },
         {
           "package": "./agent/tools",

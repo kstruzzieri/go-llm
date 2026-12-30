@@ -477,8 +477,11 @@ func TestMCPTrustDerivedAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := "env GOLEM_MCP_TRUST_DESCRIPTION=first " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
-	second := "env GOLEM_MCP_TRUST_DESCRIPTION=second " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
+	// The stdio allowlist strips TestMain's GORACE setting. Restore it
+	// in these fixtures so each server shutdown avoids the exit sleep.
+	const server = "env GORACE=atexit_sleep_ms=0 GOLEM_MCP_TRUST_DESCRIPTION="
+	first := server + "first " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
+	second := server + "second " + strconv.Quote(executable) + " -test.run=^TestMCPTrustStdioProcess$"
 	servers, err := parseMCPServers([]string{first, second}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1150,6 +1153,9 @@ func TestMCPRefusalLines(t *testing.T) {
 		if n != 1 {
 			t.Errorf("stderr lacks %q once:\n%s", line, stderr)
 		}
+		if strings.Contains(stderr, "mcp: catalog admission failed") {
+			t.Errorf("stderr contains duplicate catalog admission line:\n%s", stderr)
+		}
 		if !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 || err.Error() != "golem: MCP catalog admission failed" {
 			t.Errorf("exit %d, err %v, stderr:\n%s", exit, err, stderr)
 		}
@@ -1243,14 +1249,35 @@ func TestMCPRefusalLines(t *testing.T) {
 		wantOneShot(t, "warning: mcp: MCP server fs was not attached: its pin could not be read; "+mcpPinStoreHint+", then run golem again", "-mcp-http", "fs="+f.url)
 	})
 	t.Run("fatal configuration refusal", func(t *testing.T) {
-		stderr, exit, err := mcpFatalRun(t, oneShot("-mcp-http", "fs=https://user:"+hostileMarker+"@example.com/mcp")...)
-		const line = "\nmcp: MCP server fs was not attached: its server specification is not valid: endpoint must not carry userinfo; check fs's -mcp-stdio or -mcp-http value\n"
-		if strings.Count(stderr, line) != 1 || strings.Count(stderr, "MCP server") != 1 || !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 {
-			t.Errorf("exit %d, stderr\n%s\nwant the line once:%s", exit, stderr, line)
-		}
-		assertNoMarker(t, stderr)
-		if err.Error() != "golem: MCP catalog admission failed" || !describeFailure(err).recognized() {
-			t.Errorf("main's error = %v", err)
+		for _, tc := range []struct {
+			name string
+			args []string
+			rule string
+		}{
+			{
+				name: "endpoint userinfo",
+				args: []string{"-mcp-http", "fs=https://user:" + hostileMarker + "@example.com/mcp"},
+				rule: "endpoint must not carry userinfo",
+			},
+			{
+				name: "endpoint fragment",
+				args: []string{"-mcp-http", "fs=https://example.com/mcp#" + hostileMarker},
+				rule: "endpoint must not carry a fragment",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stderr, exit, err := mcpFatalRun(t, oneShot(tc.args...)...)
+				line := "mcp: MCP server fs was not attached: its server specification is not valid: " + tc.rule + "; check fs's -mcp-stdio or -mcp-http value\n"
+				if strings.Count(stderr, line) != 1 || strings.Count(stderr, "MCP server") != 1 ||
+					strings.Contains(stderr, "mcp: catalog admission failed") ||
+					!strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 {
+					t.Errorf("exit %d, stderr\n%s\nwant the line once:%s", exit, stderr, line)
+				}
+				assertNoMarker(t, stderr)
+				if err.Error() != "golem: MCP catalog admission failed" || !describeFailure(err).recognized() {
+					t.Errorf("main's error = %v", err)
+				}
+			})
 		}
 	})
 
@@ -1402,6 +1429,9 @@ func TestMCPRefusalProducers(t *testing.T) {
 				n++
 			}
 		}
+		if strings.Contains(stderr, "mcp: catalog admission failed") {
+			t.Errorf("stderr contains duplicate catalog admission line:\n%s", stderr)
+		}
 		if n != 1 || exit != 1 || err == nil || err.Error() != "golem: MCP catalog admission failed" {
 			t.Errorf("exit %d, err %v, want %q once in stderr:\n%s", exit, err, line, stderr)
 		}
@@ -1447,7 +1477,14 @@ func TestMCPRefusalProducers(t *testing.T) {
 				}
 				if json.Unmarshal(body, &call) == nil && call.Method == "tools/list" {
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%q}}`, call.ID, hostileText)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      call.ID,
+						"error": map[string]any{
+							"code":    -32603,
+							"message": hostileText,
+						},
+					})
 					return
 				}
 				r.Body = io.NopCloser(bytes.NewReader(body))

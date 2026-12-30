@@ -121,7 +121,7 @@ func TestDefaultGuardsPath_RecipePublicationAndRestoration(t *testing.T) {
 			t.Fatalf("startup answer = %q, want the primary backend's", startup.Answer)
 		}
 		res, err := runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, "read the env", nil,
-			&recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}})
+			&recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}})
 		assertCredentialBlocked(t, res, err)
 		if fx.alt.chats.Load() == 0 || res.Answer != "alt answer" {
 			t.Fatalf("recipe turn answer = %q; it did not route to the published model", res.Answer)

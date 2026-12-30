@@ -1,6 +1,19 @@
 package promptfence
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// ValidCriterionID reports whether a nonblank ID can be used as a prompt
+// label without changing its identity. Check before trimming so leading
+// controls and Unicode line and paragraph separators cannot disappear.
+func ValidCriterionID(id string) bool {
+	return utf8.ValidString(id) && strings.TrimSpace(id) != "" && !strings.ContainsFunc(id, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	})
+}
 
 var lineReplacer = strings.NewReplacer(
 	"\r", " ", "\n", " ", "\v", " ", "\f", " ",

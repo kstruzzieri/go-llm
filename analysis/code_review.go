@@ -14,8 +14,10 @@ import (
 
 // reviewConfig holds optional configuration for a code review request.
 type reviewConfig struct {
-	language string
-	focus    string
+	language     string
+	focus        string
+	observedRuns []ObservedRun
+	criteria     []ReviewCriterion
 }
 
 // ReviewOption configures a code review request.
@@ -33,6 +35,26 @@ func WithLanguage(lang string) ReviewOption {
 func WithFocus(focus string) ReviewOption {
 	return func(cfg *reviewConfig) {
 		cfg.focus = focus
+	}
+}
+
+// WithObservedRuns supplies host-witnessed command or test executions (O1..On)
+// that findings in ReviewStructured may cite with EvidenceObserved. The slice
+// is copied; when omitted or empty, any model claim of EvidenceObserved is
+// deterministically downgraded.
+func WithObservedRuns(runs []ObservedRun) ReviewOption {
+	copied := append([]ObservedRun(nil), runs...)
+	return func(cfg *reviewConfig) {
+		cfg.observedRuns = copied
+	}
+}
+
+// WithReviewCriteria supplies an ordered copy of acceptance criteria for
+// ReviewStructured and BuildStructuredReviewPrompt. Review ignores this option.
+func WithReviewCriteria(criteria []ReviewCriterion) ReviewOption {
+	copied := append([]ReviewCriterion(nil), criteria...)
+	return func(cfg *reviewConfig) {
+		cfg.criteria = copied
 	}
 }
 

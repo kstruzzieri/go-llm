@@ -308,6 +308,11 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 	var hidden []bool // aligned to state.Messages
 	// #767: set when a thinking-only final step earned one tool-free retry.
 	recovering := false
+	// #832: the reasoning step's routed model and response, captured when
+	// entering recovering so the follow-up pins to the same model and can
+	// finish via step k's empty-answer path if that model is unavailable.
+	var recoveryPin provider.ModelKey
+	var recoveryPriorResp provider.ChatResponse
 	// #947: set when MaxSteps was reached and one tool-free wrap-up call runs.
 	softLanding := false
 	for step := 0; step < maxSteps || softLanding; step++ {
@@ -477,6 +482,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		}
 
 		tokenLogged := false
+		thinkingLogged := false
 		modelStart := o.now()
 		chatReq := buildChatRequest(assembled, stepSpecs, req.Budget.OutputReserve, req.Options, advisory, advisoryFence)
 		if toolFree {
@@ -486,6 +492,10 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		}
 		// Session identity belongs to the run, independent of transcript rebuilding.
 		chatReq.SessionID = req.SessionID
+		if recovering && recoveryPin.Provider != "" && recoveryPin.Model != "" {
+			chatReq.Provider = recoveryPin.Provider
+			chatReq.Model = recoveryPin.Model
+		}
 		// Both assembly modes report the checked, complete prompt cost. Spend
 		// admission happens afterward, without changing static context capacity.
 		reservation, err := budgetRun.reserve(ctx, pressure.InputTokens)
@@ -513,6 +523,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		var cbErr error
 		modelResult, err := o.model.Chat(ctx, chatReq, func(c provider.ChatResponse) error {
 			if c.Thinking != "" {
+				thinkingLogged = true
 				if to, ok := obs.(ThinkingObserver); ok {
 					if terr := to.OnThinking(ctx, ThinkingEvent{Step: step, Content: c.Thinking}); terr != nil {
 						cbErr = terr
@@ -536,6 +547,24 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		reservation.settle(modelResult, err)
 		modelLatency := o.now().Sub(modelStart)
 		if err != nil {
+			if recovering && recoveryPin.Provider != "" && recoveryPin.Model != "" &&
+				cbErr == nil &&
+				!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+				!tokenLogged && !thinkingLogged &&
+				strings.TrimSpace(modelResult.Response.Content) == "" &&
+				strings.TrimSpace(modelResult.Response.Thinking) == "" &&
+				isRecoveryUnavailableError(err) {
+				if cerr := ctx.Err(); cerr != nil {
+					res.Messages = resultMessages(state, historyLen)
+					return res, cerr
+				}
+				state.Messages = append(state.Messages, assistantMessage(recoveryPriorResp))
+				res.Answer = ""
+				res.Messages = resultMessages(state, historyLen)
+				res.StopReason = finalStopReason(recoveryPriorResp)
+				res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
+				return res, nil
+			}
 			// A failed stream may still return collected text. Preserve only that
 			// text; any tool-call fragments may be incomplete. #436: the partial
 			// content and thinking are inspected before they are appended or
@@ -604,12 +633,21 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			Index: step, Response: resp, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency,
 		})
 		res.Events = append(res.Events, EventRecord{Step: step, Kind: "step"})
-		// #436 spec D6: the observer gets its own copy of the tool calls, so a
-		// scribble there cannot change what the tool-call gate and Invoke see.
+		// Keep the recovery target by value before publishing the step. The
+		// observer owns its tool calls and both views of the route (#436, #832).
+		var actualModel provider.ModelKey
+		if modelResult.RouteOutcome != nil {
+			actualModel = modelResult.RouteOutcome.ActualModel
+		}
+		publishedRoute := cloneRouteOutcome(modelResult.RouteOutcome)
 		published := resp
 		published.ToolCalls = cloneToolCalls(resp.ToolCalls)
+		published.RouteOutcome = publishedRoute
+		if resp.RouteOutcome != modelResult.RouteOutcome {
+			published.RouteOutcome = cloneRouteOutcome(resp.RouteOutcome)
+		}
 		if err := obs.OnStep(ctx, StepEvent{
-			Index: step, Response: published, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency, StartedAt: modelStart,
+			Index: step, Response: published, RouteOutcome: publishedRoute, Pressure: pressure, Latency: modelLatency, StartedAt: modelStart,
 		}); err != nil {
 			return res, err
 		}
@@ -677,7 +715,10 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				strings.TrimSpace(resp.Content) == "" && strings.TrimSpace(resp.Thinking) != "" {
 				// #767: the answer is only in the reasoning. Keep nothing of
 				// this reply and spend one tool-free step asking for it.
+				// #832: pin that follow-up to the model that produced the reasoning.
 				recovering = true
+				recoveryPriorResp = resp
+				recoveryPin = actualModel
 				continue
 			}
 			state.Messages = append(state.Messages, assistantMessage(resp))
@@ -893,6 +934,44 @@ func assistantMessage(resp provider.ChatResponse) Message {
 	return Message{ChatMessage: provider.ChatMessage{
 		Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls,
 	}, Segment: Elastic}
+}
+
+// isRecoveryUnavailableError reports whether a pinned answer-recovery call
+// failed because the reasoning model could not be routed or reached (#832).
+// Context cancellation, observer callbacks, policy/redirect/auth refusals
+// (including when wrapped inside provider.ChainExhaustedError), and generic
+// errors are excluded so they propagate unchanged.
+func isRecoveryUnavailableError(err error) bool {
+	var ce *provider.ChainExhaustedError
+	if errors.As(err, &ce) {
+		causes := ce.Causes()
+		if len(causes) == 0 {
+			return true
+		}
+		for _, c := range causes {
+			if !isRecoveryLookupUnavailableCause(c) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, provider.ErrNoViableCandidate) ||
+		errors.Is(err, provider.ErrAllBreakersOpen) ||
+		errors.Is(err, provider.ErrRouterClosed) ||
+		errors.Is(err, provider.ErrBudgetExceeded) ||
+		errors.Is(err, provider.ErrBudgetAdaptationRequired) ||
+		provider.IsInfrastructureError(err)
+}
+
+func isRecoveryLookupUnavailableCause(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, provider.ErrModelNotFound) || provider.IsInfrastructureError(err) {
+		return true
+	}
+	var status interface{ HTTPStatusCode() int }
+	return errors.As(err, &status) && status.HTTPStatusCode() == 404
 }
 
 // addUsage sums a and b's token counts. The cache counters are summed too and

@@ -14,8 +14,8 @@ import (
 )
 
 func TestConstants(t *testing.T) {
-	if CurrentVersion != 1 {
-		t.Errorf("CurrentVersion = %d, want 1", CurrentVersion)
+	if CurrentVersion != 2 {
+		t.Errorf("CurrentVersion = %d, want 2", CurrentVersion)
 	}
 	if MaxBytes != 65536 {
 		t.Errorf("MaxBytes = %d, want 65536", MaxBytes)
@@ -458,7 +458,7 @@ func TestParseRequiredMetadata(t *testing.T) {
 		{name: "missing version", document: `{"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
 		{name: "null version", document: `{"version":null,"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
 		{name: "zero version", document: `{"version":0,"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
-		{name: "unsupported version", document: `{"version":2,"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
+		{name: "unsupported version", document: `{"version":3,"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
 		{name: "string version", document: `{"version":"1","name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
 		{name: "fractional version", document: `{"version":1.5,"name":"review","description":"Review code.","goal":"Review it."}`, diagnostic: "version"},
 		{name: "missing name", document: `{"version":1,"description":"Review code.","goal":"Review it."}`, diagnostic: "name"},
@@ -748,7 +748,7 @@ func TestParseSizeAndEncoding(t *testing.T) {
 }
 
 func TestParseErrors(t *testing.T) {
-	document := []byte(`{"version":2,"name":"review","description":"Review code.","goal":"SECRET_GOAL_7Q","context":"SECRET_CONTEXT_8R","inputs":[{"name":"target","default":"SECRET_DEFAULT_9Z"}]}`)
+	document := []byte(`{"version":3,"name":"review","description":"Review code.","goal":"SECRET_GOAL_7Q","context":"SECRET_CONTEXT_8R","inputs":[{"name":"target","default":"SECRET_DEFAULT_9Z"}],"criteria":[{"id":"ac-1","text":"SECRET_CRITERION_1A"}]}`)
 	got, err := Parse(document)
 	if err == nil {
 		t.Fatal("Parse(secret-bearing invalid document) error = nil, want version error")
@@ -756,7 +756,7 @@ func TestParseErrors(t *testing.T) {
 	if !reflect.DeepEqual(got, Recipe{}) {
 		t.Errorf("Parse(secret-bearing invalid document) result = %#v, want zero Recipe", got)
 	}
-	for _, secret := range []string{"SECRET_GOAL_7Q", "SECRET_CONTEXT_8R", "SECRET_DEFAULT_9Z"} {
+	for _, secret := range []string{"SECRET_GOAL_7Q", "SECRET_CONTEXT_8R", "SECRET_DEFAULT_9Z", "SECRET_CRITERION_1A"} {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("Parse(secret-bearing invalid document) error = %q, want no recipe text", err)
 		}
@@ -1030,6 +1030,289 @@ func TestParseExecutionHints(t *testing.T) {
 	}
 	if _, _, err := Expand(bad, nil, 1024); err == nil || !strings.Contains(err.Error(), "max_steps") {
 		t.Errorf("Expand(over-limit max_steps) = %v, want max_steps error", err)
+	}
+}
+
+func TestParseVersion2Criteria(t *testing.T) {
+	accepted := []struct {
+		name         string
+		document     string
+		wantCriteria []Criterion
+	}{
+		{
+			name:     "v2 omitted criteria",
+			document: `{"version":2,"name":"review","description":"Review code.","goal":"Review it."}`,
+		},
+		{
+			name:     "v2 null criteria",
+			document: `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":null}`,
+		},
+		{
+			name:         "v2 empty criteria",
+			document:     `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[]}`,
+			wantCriteria: []Criterion{},
+		},
+		{
+			name:     "v2 populated criteria with template and multiline prose",
+			document: `{"version":2,"name":"implement","description":"Implement feature.","goal":"Implement {{inputs.target}}.","inputs":[{"name":"target"}],"criteria":[{"id":"ac-1","text":"Covers {{inputs.target}}\nwith unit tests."},{"id":"AC_2","text":"Preserves error wrapping."}]}`,
+			wantCriteria: []Criterion{
+				{ID: "ac-1", Text: "Covers {{inputs.target}}\nwith unit tests."},
+				{ID: "AC_2", Text: "Preserves error wrapping."},
+			},
+		},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Parse([]byte(tt.document))
+			if err != nil {
+				t.Fatalf("Parse(%s) error = %v, want nil", tt.name, err)
+			}
+			if got.Version != 2 {
+				t.Errorf("Parse(%s).Version = %d, want 2", tt.name, got.Version)
+			}
+			if !reflect.DeepEqual(got.Criteria, tt.wantCriteria) {
+				t.Errorf("Parse(%s).Criteria = %#v, want %#v", tt.name, got.Criteria, tt.wantCriteria)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name       string
+		document   string
+		diagnostic string
+	}{
+		// Strict version 1 rejection of criteria (including [] and null).
+		{
+			name:       "v1 criteria non-empty",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","text":"Passes tests"}]}`,
+			diagnostic: "criteria",
+		},
+		{
+			name:       "v1 criteria empty array",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","criteria":[]}`,
+			diagnostic: "criteria",
+		},
+		{
+			name:       "v1 criteria null",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","criteria":null}`,
+			diagnostic: "criteria",
+		},
+		{
+			name:       "v1 criteria scalar string",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","criteria":"nope"}`,
+			diagnostic: "criteria",
+		},
+		// Misplaced id/text keys outside criteria[*].
+		{
+			name:       "v1 misplaced id on root",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","id":"c1"}`,
+			diagnostic: `unknown field "id"`,
+		},
+		{
+			name:       "v1 misplaced text on root",
+			document:   `{"version":1,"name":"review","description":"Review code.","goal":"Review it.","text":"ok"}`,
+			diagnostic: `unknown field "text"`,
+		},
+		{
+			name:       "v2 misplaced id on root",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","id":"c1"}`,
+			diagnostic: `unknown field "id"`,
+		},
+		{
+			name:       "v2 misplaced text on root",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","text":"ok"}`,
+			diagnostic: `unknown field "text"`,
+		},
+		{
+			name:       "v2 misplaced id in input",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","inputs":[{"name":"x","id":"c1"}]}`,
+			diagnostic: `unknown field "id"`,
+		},
+		{
+			name:       "v2 misplaced text in input",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","inputs":[{"name":"x","text":"ok"}]}`,
+			diagnostic: `unknown field "text"`,
+		},
+		{
+			name:       "v2 misplaced id in model_hint",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","model_hint":{"role":"reviewer","id":"c1"}}`,
+			diagnostic: `unknown field "id"`,
+		},
+		{
+			name:       "v2 misplaced text in model_hint",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","model_hint":{"role":"reviewer","text":"ok"}}`,
+			diagnostic: `unknown field "text"`,
+		},
+		// Misplaced non-criterion keys inside criteria[*].
+		{
+			name:       "v2 misplaced name in criterion",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","text":"ok","name":"bad"}]}`,
+			diagnostic: `unknown field "name"`,
+		},
+		{
+			name:       "v2 misplaced role in criterion",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","text":"ok","role":"reviewer"}]}`,
+			diagnostic: `unknown field "role"`,
+		},
+		// Duplicate & case-variant keys.
+		{
+			name:       "v2 duplicate criteria key",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[],"criteria":[]}`,
+			diagnostic: "duplicate key",
+		},
+		{
+			name:       "v2 duplicate id key in criterion",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","id":"c2","text":"ok"}]}`,
+			diagnostic: "duplicate key",
+		},
+		{
+			name:       "v2 duplicate text key in criterion",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","text":"a","text":"b"}]}`,
+			diagnostic: "duplicate key",
+		},
+		{
+			name:       "v2 case variant Criteria",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","Criteria":[]}`,
+			diagnostic: "Criteria",
+		},
+		{
+			name:       "v2 case variant ID",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"ID":"c1","text":"ok"}]}`,
+			diagnostic: "ID",
+		},
+		{
+			name:       "v2 case variant Text",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"c1","Text":"ok"}]}`,
+			diagnostic: "Text",
+		},
+		// Container & element type validation.
+		{
+			name:       "v2 criteria object",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":{"id":"c1"}}`,
+			diagnostic: "criteria: must be an array",
+		},
+		{
+			name:       "v2 criteria string",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":"c1"}`,
+			diagnostic: "criteria: must be an array",
+		},
+		{
+			name:       "v2 criteria nested array",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[[]]}`,
+			diagnostic: "criteria: entries must be objects",
+		},
+		{
+			name:       "v2 criteria null element",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[null]}`,
+			diagnostic: "criteria: entries must be objects",
+		},
+		{
+			name:       "v2 criteria string element",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":["text"]}`,
+			diagnostic: "criteria: entries must be objects",
+		},
+		// Criterion field validation.
+		{
+			name:       "v2 missing id",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 blank id",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"   ","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 duplicate criterion id",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac-1","text":"one"},{"id":"ac-1","text":"two"}]}`,
+			diagnostic: "criteria[1].id",
+		},
+		{
+			name:       "v2 duplicate criterion id modulo whitespace",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac-1","text":"one"},{"id":" ac-1 ","text":"two"}]}`,
+			diagnostic: "criteria[1].id",
+		},
+		{
+			name:       "v2 missing text",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac-1"}]}`,
+			diagnostic: "criteria[0].text",
+		},
+		{
+			name:       "v2 blank text",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac-1","text":" \t\r\n"}]}`,
+			diagnostic: "criteria[0].text",
+		},
+		{
+			name:       "v2 line separator in id aliases a space in the prompt",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"a b","text":"first"},{"id":"a\u2028b","text":"second"}]}`,
+			diagnostic: "criteria[1].id",
+		},
+		{
+			name:       "v2 id with paragraph separator",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"\u2029ac","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 id with C0 control",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac\u00001","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 id with DEL",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac\u007f1","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 id with bidi override",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac\u202e1","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
+			name:       "v2 id with zero width space",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac\u200b1","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			requireParseError(t, []byte(tt.document), tt.diagnostic)
+		})
+	}
+
+	// Ensure malformed criteria shapes never echo nested secret markers.
+	for _, doc := range []string{
+		`{"version":2,"name":"review","description":"Review.","goal":"Review.","criteria":{"SYNTHETIC_SECRET_MARKER":"x"}}`,
+		`{"version":2,"name":"review","description":"Review.","goal":"Review.","criteria":[[{"SYNTHETIC_SECRET_MARKER":"x"}]]}`,
+		`{"version":2,"name":"review","description":"Review.","goal":"Review.","criteria":["SYNTHETIC_SECRET_MARKER"]}`,
+		`{"version":2,"name":"review","description":"Review.","goal":"Review.","criteria":[{"id":"c1","text":{"SYNTHETIC_SECRET_MARKER":"x"}}]}`,
+		`{"version":2,"name":"review","description":"Review.","goal":"Review.","criteria":[{"id":{"SYNTHETIC_SECRET_MARKER":"x"},"text":"ok"}]}`,
+		`{"version":1,"name":"review","description":"Review.","goal":"Review.","criteria":[{"id":"c1","text":"SYNTHETIC_SECRET_MARKER"}]}`,
+	} {
+		_, err := Parse([]byte(doc))
+		if err == nil {
+			t.Fatalf("Parse(%s) succeeded, want error", doc)
+		}
+		if strings.Contains(err.Error(), "SYNTHETIC_SECRET_MARKER") {
+			t.Errorf("Parse(%s) error leaked nested content: %v", doc, err)
+		}
+	}
+
+	// Programmatic v1 recipe with criteria must also be rejected by ValidateTemplates / Expand / ExpandAll.
+	v1WithCriteria := Recipe{
+		Version:     1,
+		Name:        "review",
+		Description: "Review.",
+		Goal:        "Review.",
+		Criteria:    []Criterion{{ID: "c1", Text: "ok"}},
+	}
+	if err := ValidateTemplates(v1WithCriteria); err == nil || !strings.Contains(err.Error(), "criteria") {
+		t.Errorf("ValidateTemplates(v1 with criteria) = %v, want criteria error", err)
+	}
+	if _, _, err := Expand(v1WithCriteria, nil, 1024); err == nil || !strings.Contains(err.Error(), "criteria") {
+		t.Errorf("Expand(v1 with criteria) = %v, want criteria error", err)
+	}
+	if _, err := ExpandAll(v1WithCriteria, nil, 1024); err == nil || !strings.Contains(err.Error(), "criteria") {
+		t.Errorf("ExpandAll(v1 with criteria) = %v, want criteria error", err)
 	}
 }
 

@@ -111,7 +111,7 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"writer argument is not text", `fmt.Fprintln(stderr, "x")`, nil},
 		{"view", `fmt.Fprintln(w, describeFailure(err).line("x"))`, nil},
 		{"run failure text", `writeRunLine("error: %s", runFailureText(err))`, nil},
-		{"cause helpers", `job.notice(causeOr(err, "x") + withCause("y", err) + errnoCause(err))`, nil},
+		{"cause helpers", `job.notice(causeOr(err, "x") + withCause("y", err) + errnoCause(err) + dataPathCause(err))`, nil},
 		{"golem facts", `fmt.Fprintln(w, strings.Join(ue.humanFacts(), "; "))`, nil},
 		{"errors.Is is a bool", `fmt.Fprintln(w, pick(errors.Is(err, io.EOF)))`, nil},
 		{"Sprintf alone is not a sink", `s := fmt.Sprintf("%v", err)`, nil},
@@ -180,26 +180,29 @@ var safePresenters = map[string][]int{
 	"causeOr":         {0}, // #857: bounded remote words, a golem path's errno, or the fallback
 	"withCause":       {1}, // golem's line and causeOr's clause
 	"safeCause":       {0}, // causeOr without the fallback
+	"dataPathCause":   {0}, // safeCause with dataPathFact path screening and cap (#925)
 	// golem's presenters built on those, each reviewed for #917:
-	"failureText":               {0}, // turnLine.failureText: the line's lead and the view
-	"consultFailureLine":        {0}, // fixed codes and an interceptor rule id
-	"editFailureText":           {0}, // the selected editor name or its exit code, else the view
-	"gitRefreshFailure":         {0}, // #857's git problem headline, never git's text
-	"indexFailureText":          {2}, // the policy sentence, else the view
-	"indexSummaryWarning":       {1}, // the policy sentence, else the view
-	"retrievalCloseLine":        {0}, // causeOr
-	"refusalText":               {5}, // chain outcome entries, the view, or fixed text
-	"refusalTextFor":            {6}, // refusalText with another profile's repairs
-	"lookupOutcome":             {2}, // #857: classifyLookup's bounded kind and status
-	"consentLead":               {0}, // the typed command name
-	"fatalText":                 {0}, // main's final line: its own lines are checked here
-	"withErrno":                 {1}, // golem's words and the errno words only
-	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
-	"phaseFailureText":          {0}, // an /undo or /resume phase sentence, then the view
-	"sourceFailureText":         {0}, // the view, else the fallback and a typed managed-source requirement
-	"agentflowFailureText":      {0}, // the view, else an AgentFlow-typed cause, then lifecycle facts
-	"agentflowTaskFailureText":  {0}, // protected text alone, else golem's run and block outcomes, then the above
-	"proofSummaryText":          {0}, // golem's failed-check count, else the proof-summary phase and the view
+	"failureText":                 {0}, // turnLine.failureText: the line's lead and the view
+	"consultFailureLine":          {0}, // fixed codes and an interceptor rule id
+	"reviewAdvisoryFailureLine":   {0}, // fixed codes and a displayField-cleaned interceptor rule id
+	"reviewSelfReviewRefusedLine": {0}, // fixed self-review wording and config-derived use-case hint
+	"editFailureText":             {0}, // the selected editor name or its exit code, else the view
+	"gitRefreshFailure":           {0}, // #857's git problem headline, never git's text
+	"indexFailureText":            {2}, // the policy sentence, else the view
+	"indexSummaryWarning":         {1}, // the policy sentence, else the view
+	"retrievalCloseLine":          {0}, // causeOr
+	"refusalText":                 {5}, // chain outcome entries, the view, or fixed text
+	"refusalTextFor":              {6}, // refusalText with another profile's repairs
+	"lookupOutcome":               {2}, // #857: classifyLookup's bounded kind and status
+	"consentLead":                 {0}, // the typed command name
+	"fatalText":                   {0}, // main's final line: its own lines are checked here
+	"withErrno":                   {1}, // golem's words and the errno words only
+	"projectContextRefreshLine":   {0}, // the trust error's human facts, the view on a cancel, or fixed text
+	"phaseFailureText":            {0}, // an /undo or /resume phase sentence, then the view
+	"sourceFailureText":           {0}, // the view, else the fallback and a typed managed-source requirement
+	"agentflowFailureText":        {0}, // the view, else an AgentFlow-typed cause, then lifecycle facts
+	"agentflowTaskFailureText":    {0}, // protected text alone, else golem's run and block outcomes, then the above
+	"proofSummaryText":            {0}, // golem's failed-check count, else the proof-summary phase and the view
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only

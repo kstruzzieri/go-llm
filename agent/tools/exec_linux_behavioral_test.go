@@ -1371,3 +1371,199 @@ func TestBwrapVerifierHoldsRepository(t *testing.T) {
 		t.Fatalf("original disposition: %v", err)
 	}
 }
+
+// TestBwrapProtectsExistingUnrecognizedGitDirs verifies #869 under real
+// bubblewrap: existing bare repositories, workspace-root bare repositories,
+// separate-git-dir targets, and .git-symlink targets have their metadata
+// protected read-only while ordinary git commits keep working.
+func TestBwrapProtectsExistingUnrecognizedGitDirs(t *testing.T) {
+	requireBwrapCapability(t)
+	requireBwrapTool(t, "/usr/bin/git")
+	cfg := SandboxConfig{Runtime: SandboxRuntimeBwrap}
+	gitHost := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("/usr/bin/git", args...)
+		cmd.Dir = dir
+		cmd.Env = bwrapHostGitEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q in %q: %v\n%s", args, dir, err, out)
+		}
+	}
+
+	// Check the errno separately from the bytes: the output screen can
+	// withhold the line containing a .git/config path.
+	checkReadOnly := func(t *testing.T, root string, paths ...string) {
+		t.Helper()
+		helper := bwrapHelperBinary(t, root)
+		for _, rel := range paths {
+			path := filepath.Join(root, rel)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := realBwrapRun(t, cfg, root, bwrapHelperArgv(helper, "trywrite", rel))
+			if res.ExitCode == 0 || !strings.Contains(helperOutput(t, res), "HELPER-ERRNO: read-only file system") {
+				t.Errorf("%s: want read-only refusal, got %s", rel, resDetail(res))
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+				t.Fatalf("%s changed after refused write (read error: %v)", rel, err)
+			}
+		}
+	}
+
+	// containment: GITMETA-BWRAP
+	t.Run("bare repository", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		gitHost(t, root, "init", "--bare", "-q", "bare.git")
+		hook := filepath.Join(root, "bare.git", "hooks", "pre-receive")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		checkReadOnly(t, root, "bare.git/hooks/pre-receive", "bare.git/config")
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", "mv bare.git bare2"})
+		if res.ExitCode == 0 || !strings.Contains(strings.ToLower(string(res.Stderr)), "resource busy") {
+			t.Fatalf("bare repository rename: want busy mount, got %s", resDetail(res))
+		}
+		if _, err := os.Stat(hook); err != nil {
+			t.Fatalf("original hook missing after rename attempt: %v", err)
+		}
+	})
+
+	t.Run("workspace root bare repository", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		gitHost(t, root, "init", "--bare", "-q", ".")
+		hook := filepath.Join(root, "hooks", "pre-receive")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		checkReadOnly(t, root, "hooks/pre-receive", "config")
+	})
+
+	t.Run("separate git dir and symlinked dotgit", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		gitHost(t, root, "init", "-q", "-b", "main", "--separate-git-dir", filepath.Join(root, "sep"), "work")
+		gitHost(t, filepath.Join(root, "work"), "config", "user.name", "fixture")
+		gitHost(t, filepath.Join(root, "work"), "config", "user.email", "fixture@example.invalid")
+		if err := os.WriteFile(filepath.Join(root, "work", "a.txt"), []byte("one\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitHost(t, filepath.Join(root, "work"), "add", "a.txt")
+		gitHost(t, filepath.Join(root, "work"), "commit", "-qm", "init")
+		hook := filepath.Join(root, "sep", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "link"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../sep", filepath.Join(root, "link", ".git")); err != nil {
+			t.Fatal(err)
+		}
+
+		checkReadOnly(t, root, "sep/hooks/pre-commit", "sep/config", "link/.git/hooks/pre-commit", "link/.git/config")
+		// Legitimate commit inside work/ keeps working.
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `cd work && echo two >> a.txt && git add a.txt && git commit -qm c2`})
+		if res.ExitCode != 0 {
+			t.Fatalf("ordinary commit in separate-git-dir repo failed: %s", resDetail(res))
+		}
+	})
+}
+
+// TestBwrapProtectsInProgressGitState verifies #869 under real bubblewrap:
+// pre-existing rebase-merge and sequencer state are protected read-only, read-
+// only git inspection and in-progress merge commits keep working, and
+// continuing a protected rebase fails with a clear Read-only file system error.
+func TestBwrapProtectsInProgressGitState(t *testing.T) {
+	requireBwrapCapability(t)
+	requireBwrapTool(t, "/usr/bin/git")
+	cfg := SandboxConfig{Runtime: SandboxRuntimeBwrap}
+	gitHost := func(t *testing.T, dir string, allowFail bool, args ...string) {
+		t.Helper()
+		cmd := exec.Command("/usr/bin/git", args...)
+		cmd.Dir = dir
+		cmd.Env = bwrapHostGitEnv
+		if out, err := cmd.CombinedOutput(); err != nil && !allowFail {
+			t.Fatalf("git %q in %q: %v\n%s", args, dir, err, out)
+		}
+	}
+	initConflictRepo := func(t *testing.T) string {
+		t.Helper()
+		root := canonGitTempDir(t)
+		gitHost(t, root, false, "init", "-q", "-b", "main")
+		gitHost(t, root, false, "config", "user.name", "fixture")
+		gitHost(t, root, false, "config", "user.email", "fixture@example.invalid")
+		if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitHost(t, root, false, "add", "f.txt")
+		gitHost(t, root, false, "commit", "-qm", "base")
+		gitHost(t, root, false, "checkout", "-q", "-b", "feat")
+		if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("feat1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitHost(t, root, false, "commit", "-qam", "feat1")
+		if err := os.WriteFile(filepath.Join(root, "g.txt"), []byte("feat2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitHost(t, root, false, "add", "g.txt")
+		gitHost(t, root, false, "commit", "-qm", "feat2")
+		gitHost(t, root, false, "checkout", "-q", "main")
+		if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitHost(t, root, false, "commit", "-qam", "main")
+		return root
+	}
+
+	// containment: GITMETA-BWRAP
+	t.Run("in-progress rebase-merge protected and rebase continue fails clearly", func(t *testing.T) {
+		root := initConflictRepo(t)
+		gitHost(t, root, false, "checkout", "-q", "feat")
+		gitHost(t, root, true, "rebase", "main") // stops on f.txt conflict with .git/rebase-merge
+		todoPath := filepath.Join(root, ".git", "rebase-merge", "git-rebase-todo")
+		beforeTodo, err := os.ReadFile(todoPath)
+		if err != nil {
+			t.Fatalf("expected .git/rebase-merge/git-rebase-todo: %v", err)
+		}
+
+		// Tampering with git-rebase-todo is refused.
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo 'exec touch pwned' >> .git/rebase-merge/git-rebase-todo`})
+		if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), "Read-only file system") {
+			t.Fatalf("rebase-merge tamper not refused read-only: %s", resDetail(res))
+		}
+		if afterTodo, err := os.ReadFile(todoPath); err != nil || string(afterTodo) != string(beforeTodo) {
+			t.Fatalf("git-rebase-todo changed: %q vs %q (%v)", afterTodo, beforeTodo, err)
+		}
+		// Read-only git status keeps working.
+		if res := realBwrapRun(t, cfg, root, []string{"/usr/bin/git", "status"}); res.ExitCode != 0 {
+			t.Fatalf("git status during rebase failed: %s", resDetail(res))
+		}
+		// Attempting to continue the protected rebase fails with a clear message.
+		res = realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo resolved > f.txt && git add f.txt && GIT_EDITOR=true git rebase --continue`})
+		if res.ExitCode == 0 || (!strings.Contains(string(res.Stderr), "Read-only file system") && !strings.Contains(string(res.Stderr), "Device or resource busy")) {
+			t.Fatalf("rebase --continue did not fail with clear read-only message: %s", resDetail(res))
+		}
+	})
+
+	t.Run("in-progress cherry-pick sequencer protected", func(t *testing.T) {
+		root := initConflictRepo(t)
+		gitHost(t, root, true, "cherry-pick", "feat~1", "feat") // stops on conflict with .git/sequencer
+		todoPath := filepath.Join(root, ".git", "sequencer", "todo")
+		if _, err := os.Stat(todoPath); err != nil {
+			t.Fatalf("expected .git/sequencer/todo: %v", err)
+		}
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo 'exec touch pwned' >> .git/sequencer/todo`})
+		if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), "Read-only file system") {
+			t.Fatalf("sequencer tamper not refused read-only: %s", resDetail(res))
+		}
+	})
+
+	t.Run("in-progress merge commit keeps working", func(t *testing.T) {
+		root := initConflictRepo(t)
+		gitHost(t, root, true, "merge", "feat") // stops on f.txt conflict with .git/MERGE_HEAD
+		res := realBwrapRun(t, cfg, root, []string{"/bin/sh", "-c", `echo resolved > f.txt && git add f.txt && git commit --no-edit`})
+		if res.ExitCode != 0 {
+			t.Fatalf("continuing in-progress merge failed: %s", resDetail(res))
+		}
+	})
+}

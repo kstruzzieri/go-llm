@@ -247,7 +247,7 @@ func TestAuditWorkspaceSchema(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, sql, want string }{
 		{"legacy", "PRAGMA user_version=2", "incomplete"},
-		{"future", "PRAGMA user_version=4", "incomplete"},
+		{"future", fmt.Sprintf("PRAGMA user_version=%d", checkpointSchemaVersion+1), "incomplete"},
 		{"missing checkpoints", "DROP TABLE checkpoints", "violation"},
 		{"missing file column", "ALTER TABLE checkpoint_files DROP COLUMN summary", "violation"},
 		{"missing ledger", "DROP TABLE mutation_receipts", "violation"},

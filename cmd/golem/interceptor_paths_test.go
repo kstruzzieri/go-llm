@@ -338,7 +338,7 @@ func TestInterceptorChainConstructionPaths(t *testing.T) {
 		}},
 		{"recipe hint", exposesResult, configuredBlockedText, func(t *testing.T, fx modelSwitchFixture, flag []string) (obs []pathObservation) {
 			fx.withSession(t, flag, func(t *testing.T, sess *replSession) {
-				hint := &recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "swap"}}
+				hint := &recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "swap"}}
 				obs = []pathObservation{observeProbeRun(t, "recipe turn", fx.alt, func() (agent.Result, error) {
 					return runOnceWithRecipeHint(t.Context(), io.Discard, nil, sess, probeGoal, nil, hint)
 				})}

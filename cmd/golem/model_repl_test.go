@@ -1950,7 +1950,7 @@ func TestRecipeRoleHintKind(t *testing.T) {
 		if sess.selection.requestedKind != selectorModel {
 			t.Fatalf("kind after set = %v, want selectorModel", sess.selection.requestedKind)
 		}
-		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "agentb"}})
+		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review-change", hint: recipe.ModelHint{Role: "agentb"}})
 		if err != nil || restore == nil {
 			t.Fatalf("apply = %v restore nil=%v", err, restore == nil)
 		}
@@ -2306,7 +2306,7 @@ func TestDenialLinesEscaped(t *testing.T) {
 	t.Run("recipes", func(t *testing.T) {
 		hostileRemoteFixture(t).withSession(t, nil, func(t *testing.T, sess *replSession) {
 			installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
-			src := newCountingSource(sess, "/review project\n")
+			src := newCountingSource(sess, "/review-change project\n")
 			sess.destAdmission.setPrompt(nil)
 			var out strings.Builder
 			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {

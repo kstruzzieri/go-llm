@@ -1881,6 +1881,44 @@ func TestRenderJobNotes(t *testing.T) {
 	}
 }
 
+func TestRenderJobMultiLineNotesAndEscaping(t *testing.T) {
+	secret := secretTestValue()
+	multi := []string{
+		"held back new git metadata: a/.git → a/.git.golem-held-11111111\n" +
+			"held back new git metadata: b/.git → b/.git.golem-held-11111111\n" +
+			"ctrl\t\r\x1b[31m\u202e\n" +
+			"leaked " + secret + "\n" +
+			tools.SeatbeltLoadBlockedNote,
+	}
+	wantSuffix := "\n  note: held back new git metadata: a/.git → a/.git.golem-held-11111111" +
+		"\n  note: held back new git metadata: b/.git → b/.git.golem-held-11111111" +
+		"\n  note: " + `ctrl\t\r\x1b[31m\u202e` +
+		"\n  note: leaked [REDACTED_SECRET]" +
+		"\n  " + sandboxNoticeLine(tools.SeatbeltLoadBlockedNote)
+
+	st := tools.JobStatus{
+		Handle: "bg-7", State: "exited", PID: 12, ExitCode: 0, ExitKnown: true,
+		Argv: []string{"sh", "-c", "true"}, Notes: multi,
+	}
+	gotLine := renderJobLine(st)
+	wantLine := "bg-7  exited exit=0  pid=12  sh -c true" + wantSuffix
+	if gotLine != wantLine {
+		t.Fatalf("renderJobLine =\n%q\nwant:\n%q", gotLine, wantLine)
+	}
+	if strings.Contains(gotLine, secret) || strings.Contains(gotLine, "\x1b") || strings.Contains(gotLine, "\u202e") {
+		t.Fatalf("renderJobLine leaked secret or raw control:\n%q", gotLine)
+	}
+
+	var stopOut strings.Builder
+	renderJobStopResult(&stopOut, st.Handle, tools.JobStatus{
+		Handle: "bg-7", State: "killed", ExitCode: -1, ExitKnown: true, Notes: multi,
+	}, nil)
+	wantStop := "stopped bg-7 (killed)" + wantSuffix + "\n"
+	if stopOut.String() != wantStop {
+		t.Fatalf("renderJobStopResult =\n%q\nwant:\n%q", stopOut.String(), wantStop)
+	}
+}
+
 func TestRenderJobArgvTruncatesRuneSafely(t *testing.T) {
 	// Multibyte runes at the cut boundary must never be split.
 	for _, r := range []string{"界", "\U0001F680"} { // CJK, emoji
@@ -2602,6 +2640,7 @@ func TestTurnLinesCorpus(t *testing.T) {
 		{turnTraceLine, "warning: trace not written: ", "the trace file could not be written"},
 		{turnErrorLine, "error: ", "the run failed"},
 		{turnSessionNotSavedLine, "warning: ", "the session could not be saved"},
+		{turnAuthorSaveLine, "warning: ", "session authors could not be saved"},
 		{turnSessionRefreshLine, "warning: session state not refreshed: ", "the saved session could not be reloaded"},
 	} {
 		for _, c := range hostileCorpus() {

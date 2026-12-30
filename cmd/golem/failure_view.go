@@ -17,7 +17,9 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 	"github.com/kstruzzieri/go-llm/rag"
 )
 
@@ -280,11 +282,14 @@ func lifecycleFacts(err error) []string {
 
 // causeFact is the one safe cause golem can name for err, or "" when it has
 // none: cancellation, chain exhaustion, a refused redirect, sentinels and
-// config diagnostics, remote outcomes, then errno words, the first that
-// matches. Cancellation comes first: net/http wraps a cancelled request in
-// *url.Error, which classifyLookup would call "no response". Sentinels and
-// config diagnostics come before remote classification, so a refusal carried
-// inside *url.Error keeps its sentence.
+// config diagnostics, remote outcomes, provider protocol sentinels, then errno
+// words, the first that matches. Cancellation comes first: net/http wraps a
+// cancelled request in *url.Error, which classifyLookup would call "no
+// response". Sentinels and config diagnostics come before remote
+// classification, so a refusal carried inside *url.Error keeps its sentence.
+// Provider protocol sentinels come after remote classification so a timeout or
+// transport reset while reading a 2xx response body still reports "timed out"
+// or "no response" rather than a decode failure.
 func causeFact(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "interrupted"
@@ -312,6 +317,9 @@ func causeFact(err error) string {
 	if kind, status := classifyLookup(err); kind != lookupOther {
 		// No operation or endpoint is known here, so only the words after ": " remain.
 		return strings.TrimPrefix(lookupDetailText(lookupDetail{kind: kind, status: status}), ": ")
+	}
+	if text, ok := protocolSentinelText(err); ok {
+		return text
 	}
 	return errnoCause(err)
 }
@@ -341,9 +349,10 @@ var sentinelSentences = []struct {
 	{provider.ErrProviderMismatch, "a model's provider does not match its qualified name"},
 	{provider.ErrContentDenied, secretsBlockedMessage},
 	{provider.ErrDestinationInvalid, "a provider's name or base_url is not a valid destination"},
+	{provider.ErrSelfReviewRefused, "self-review refused: the selected reviewer authored changes in this session"},
 	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
 	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
-	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
+	{errCheckpointLeaseHeld, checkpointLeaseHeldText},
 	{memory.ErrNotFound, "no memory matches that id"},
 	{memory.ErrAmbiguous, "the id prefix matches more than one memory"},
 	{memory.ErrBadScope, "the memory scope is not valid"},
@@ -353,6 +362,7 @@ var sentinelSentences = []struct {
 	{conversation.ErrNotFound, "no saved session matches"},
 	{rag.ErrDocumentChanged, "the managed source changed; retry"},
 	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
+	{analysis.ErrReviewMalformed, "the reviewer's reply was malformed"},
 	// The line editor's framing defects end a goal read and an answer read
 	// alike, so every ReadAnswer caller reads them too (#917 I3-A4).
 	{errSegmentFlagMissing, lineFramingText},
@@ -361,6 +371,36 @@ var sentinelSentences = []struct {
 
 // lineFramingText is the line editor's framing defects' sentence.
 const lineFramingText = "the line editor lost track of where a line ended, so golem stopped reading"
+
+// protocolSentinelSentences maps go-llm's own provider protocol and
+// response-decode sentinels to fixed, safe human causes, matched strictly by
+// identity via errors.Is, never by text (#925).
+var protocolSentinelSentences = []struct {
+	err  error
+	text string
+}{
+	{openaicompat.ErrNoChoices, "the server's reply carried no choices"},
+	{openaicompat.ErrStreamMissingUsage, "the server's reply stream ended before its usage report"},
+	{openaicompat.ErrStreamIncomplete, "the server's reply stream ended early"},
+	{openaicompat.ErrStreamLimitExceeded, "the server's reply stream exceeded the stream limit"},
+	{provider.ErrCollectLimitExceeded, "the server's reply exceeded the response size limit"},
+	{openaicompat.ErrInvalidEmbedResponse, "the server returned an invalid embedding response"},
+	{ollama.ErrNoEmbeddings, "the server's reply carried no embeddings"},
+	{ollama.ErrStreamChunkDecode, "the server sent a malformed stream chunk"},
+	{openaicompat.ErrDecodeResponse, "the server sent a malformed response"},
+	{ollama.ErrDecodeResponse, "the server sent a malformed response"},
+}
+
+// protocolSentinelText returns golem's fixed sentence for a provider protocol
+// sentinel in err, matched with errors.Is.
+func protocolSentinelText(err error) (string, bool) {
+	for _, s := range protocolSentinelSentences {
+		if errors.Is(err, s.err) {
+			return s.text, true
+		}
+	}
+	return "", false
+}
 
 // sentinelText is golem's fixed sentence for a sentinel or typed refusal in
 // err, matched with errors.Is and errors.As, never by text. An interceptor

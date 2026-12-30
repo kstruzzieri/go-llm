@@ -165,6 +165,10 @@ type MutationRecord struct {
 	// Zero-value records keep the legacy byte-hash-only semantics.
 	AfterMode   fs.FileMode
 	TrackedMode bool
+	// CallScope is the opaque per-call dispatch scope token populated by
+	// runJournaledWrite from agent.ToolCallScope(ctx) so a PreparingJournal can
+	// correlate a write with its host-side approval provenance (ADR 0005).
+	CallScope string
 }
 
 // validateTrackedMode is the common pre-write validation for the optional
@@ -268,6 +272,9 @@ func runJournaledWrite(ctx context.Context, j Journal, rec MutationRecord, write
 	}
 	if err := validateTrackedMode(rec); err != nil {
 		return err, nil
+	}
+	if rec.CallScope == "" {
+		rec.CallScope = agent.ToolCallScope(ctx)
 	}
 	var prepared PreparedMutation
 	abort := func(cause error) error {

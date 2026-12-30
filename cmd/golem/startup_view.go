@@ -208,9 +208,12 @@ type startupView struct {
 	// chain's and the -dispatch-role chain's. A failed check is main's.
 	chain, dispatch []chainOutcome
 	// collisions are the startup recipes named like built-in commands, and
-	// recipes the startup recipe problems after them.
-	collisions []recipeCollision
-	recipes    []recipeIssue
+	// recipes the startup recipe problems after them. skillCollisions and
+	// skills mirror them for workspace Agent Skills.
+	collisions      []recipeCollision
+	recipes         []recipeIssue
+	skillCollisions []skillCollision
+	skills          []skillIssue
 	// stores are the store failures addStore recorded, by entry.
 	stores []storeGroup
 	// backend are the backend resolution problems no chain check changes
@@ -311,6 +314,10 @@ func (v *startupView) attention(rf repairFacts) []attentionEntry {
 // no chain to fall short of (spec section 5);
 // -v still lists them.
 func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision, recipes []recipeIssue) []attentionEntry {
+	return v.attentionOrderWithSkills(rf, ceiling, chain, collisions, recipes, v.skillCollisions, v.skills)
+}
+
+func (v *startupView) attentionOrderWithSkills(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision, recipes []recipeIssue, skillCollisions []skillCollision, skills []skillIssue) []attentionEntry {
 	out := slices.Clone(v.problems)
 	switch {
 	case v.ceilingEntry > 0 && ceiling != nil:
@@ -330,6 +337,12 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	}
 	for _, r := range recipes {
 		out = append(out, r.problem())
+	}
+	for _, sc := range skillCollisions {
+		out = append(out, sc.problem())
+	}
+	for _, si := range skills {
+		out = append(out, si.problem())
 	}
 	return out
 }
@@ -711,7 +724,7 @@ func liveDetails(sess *replSession, includeEmptyProjectContext bool) []string {
 		out = append(out, recommendNotice(sel.useCase))
 	}
 	// Project context first, then Git, as the prompt composes them.
-	if s := sess.projectContext; includeEmptyProjectContext && s != nil && !s.disabled && !s.unavailable && len(s.docs) == 0 {
+	if s := sess.projectContext; includeEmptyProjectContext && s != nil && !s.disabled && !s.unavailable && !s.hasContent() {
 		out = append(out, "project context: no documents")
 	}
 	if g := sess.gitSnapshot; g.Absence == gitContextPresent && g.Block != "" {

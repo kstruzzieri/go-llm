@@ -167,7 +167,7 @@ func (p *Provider) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	}
 	var entries []modelEntry
 	if err := json.Unmarshal(resp.Data, &entries); err != nil {
-		return nil, fmt.Errorf("provider: openaicompat: list models: decode response: %w", err)
+		return nil, wrapProtocolCause(ErrDecodeResponse, "provider: openaicompat: list models: decode response", err)
 	}
 	out := make([]provider.ModelInfo, len(entries))
 	for i, m := range entries {
@@ -193,7 +193,7 @@ func (p *Provider) Chat(ctx context.Context, req provider.ChatRequest) (*provide
 	}
 
 	if len(resp.Choices) == 0 {
-		return nil, fmt.Errorf("provider: openaicompat: chat: response had no choices")
+		return nil, fmt.Errorf("provider: openaicompat: chat: %w", wrapProtocol(ErrNoChoices, "response had no choices"))
 	}
 	msg := resp.Choices[0].Message
 
@@ -469,7 +469,7 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 		return fmt.Errorf("provider: openaicompat: chat stream: %w", streamErr)
 	}
 	if finished && !seenUsage {
-		return fmt.Errorf("provider: openaicompat: chat stream: ended before usage chunk")
+		return fmt.Errorf("provider: openaicompat: chat stream: %w", wrapProtocol(ErrStreamMissingUsage, "ended before usage chunk"))
 	}
 	if finished {
 		model := lastModel
@@ -490,7 +490,7 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 		return nil
 	}
 	if !finished {
-		return fmt.Errorf("provider: openaicompat: chat stream: ended before final chunk")
+		return fmt.Errorf("provider: openaicompat: chat stream: %w", wrapProtocol(ErrStreamIncomplete, "ended before final chunk"))
 	}
 
 	return nil
@@ -518,7 +518,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	}
 
 	if len(resp.Choices) == 0 {
-		return nil, fmt.Errorf("provider: openaicompat: generate: response had no choices")
+		return nil, fmt.Errorf("provider: openaicompat: generate: %w", wrapProtocol(ErrNoChoices, "response had no choices"))
 	}
 	text := resp.Choices[0].Text
 
@@ -661,7 +661,7 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 		return fmt.Errorf("provider: openaicompat: generate stream: %w", streamErr)
 	}
 	if !finished {
-		return fmt.Errorf("provider: openaicompat: generate stream: ended before final chunk")
+		return fmt.Errorf("provider: openaicompat: generate stream: %w", wrapProtocol(ErrStreamIncomplete, "ended before final chunk"))
 	}
 
 	return nil
@@ -734,18 +734,18 @@ func (p *Provider) embed(ctx context.Context, req provider.EmbedRequest, admit p
 			return nil, fmt.Errorf("provider: openaicompat: embed: %w", err)
 		}
 		if len(resp.Data) != len(input) {
-			return nil, fmt.Errorf("provider: openaicompat: embed: server returned %d embeddings for %d inputs", len(resp.Data), len(input))
+			return nil, fmt.Errorf("provider: openaicompat: embed: %w", wrapProtocolf(ErrInvalidEmbedResponse, "server returned %d embeddings for %d inputs", len(resp.Data), len(input)))
 		}
 		ordered := make([][]float64, len(input))
 		for _, doc := range resp.Data {
 			if doc.Index < 0 || doc.Index >= len(ordered) {
-				return nil, fmt.Errorf("provider: openaicompat: embed: server returned out-of-range index %d", doc.Index)
+				return nil, fmt.Errorf("provider: openaicompat: embed: %w", wrapProtocolf(ErrInvalidEmbedResponse, "server returned out-of-range index %d", doc.Index))
 			}
 			ordered[doc.Index] = doc.Embedding
 		}
 		for i, emb := range ordered {
 			if emb == nil {
-				return nil, fmt.Errorf("provider: openaicompat: embed: server skipped index %d", i)
+				return nil, fmt.Errorf("provider: openaicompat: embed: %w", wrapProtocolf(ErrInvalidEmbedResponse, "server skipped index %d", i))
 			}
 		}
 		return &provider.EmbedResponse{

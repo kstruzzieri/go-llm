@@ -665,12 +665,12 @@ func TestAuditExitContract(t *testing.T) {
 		{
 			name: "help", scenario: "help", wantExit: 0,
 			wantStdout: func(_, _ string) string { return "" },
-			wantStderr: "Usage of golem audit:\n  -agentflow-env value\n    \tforward one named parent environment variable to AgentFlow (repeatable; names only)\n  -agentflow-src string\n    \tAgentFlow source checkout\n  -root string\n    \tworkspace root (default \".\")\n  -scope string\n    \taudit scope: all, workspace, memory, or proofs (default \"all\")\n",
+			wantStderr: "Usage of golem audit:\n  -agentflow-env value\n    \tforward one named parent environment variable to AgentFlow (repeatable; names only)\n  -agentflow-src string\n    \tAgentFlow source checkout\n  -root string\n    \tworkspace root (default \".\")\n  -scope string\n    \taudit scope: all, workspace, memory, proofs, or decisions (default \"all\")\n",
 		},
 		{
 			name: "short help", scenario: "help-short", wantExit: 0,
 			wantStdout: func(_, _ string) string { return "" },
-			wantStderr: "Usage of golem audit:\n  -agentflow-env value\n    \tforward one named parent environment variable to AgentFlow (repeatable; names only)\n  -agentflow-src string\n    \tAgentFlow source checkout\n  -root string\n    \tworkspace root (default \".\")\n  -scope string\n    \taudit scope: all, workspace, memory, or proofs (default \"all\")\n",
+			wantStderr: "Usage of golem audit:\n  -agentflow-env value\n    \tforward one named parent environment variable to AgentFlow (repeatable; names only)\n  -agentflow-src string\n    \tAgentFlow source checkout\n  -root string\n    \tworkspace root (default \".\")\n  -scope string\n    \taudit scope: all, workspace, memory, proofs, or decisions (default \"all\")\n",
 		},
 		{
 			name: "unsupported machine output", scenario: "invalid", wantExit: 2,
@@ -839,7 +839,7 @@ func TestAuditFlagFailureFixed(t *testing.T) {
 		want string
 	}{
 		{"unknown scope", []string{"-scope", marks},
-			`golem audit: invalid -scope "a` + "\u0301\u0302" + `\u0303\x1b[31m" (want all, workspace, memory, or proofs)`},
+			`golem audit: invalid -scope "a` + "\u0301\u0302" + `\u0303\x1b[31m" (want all, workspace, memory, proofs, or decisions)`},
 		{"agentflow env value", []string{"-agentflow-env", "NAME=" + hostileText},
 			"golem audit: -agentflow-env entry 1 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
 		{"agentflow env runner-owned", []string{"-agentflow-env", "PWD"},

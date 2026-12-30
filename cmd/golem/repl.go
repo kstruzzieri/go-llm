@@ -55,6 +55,8 @@ type replSession struct {
 	recipes             map[string]recipe.Recipe
 	recipeHint          *recipeInvocationHint
 	recipeExec          *recipeExecutionHint
+	recipeCriteria      []recipe.Criterion
+	skillInvoke         *skillInvocation
 	secretMatcher       func(string) bool
 	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
 	canary              *canaryBinding
@@ -185,6 +187,13 @@ type replSession struct {
 	records *memory.MemoryRecordStore // nil => agent memory disabled (-agent-memory absent or open failed)
 
 	lastModel string // last routed ActualModel for /model
+	// Multi-author tracking and git dirty attribution for self-review
+	// visibility and refusal (#847). Retained across /model set and /use;
+	// reset on /new and /clear; reloaded on /resume.
+	authorModels          []provider.ModelIdentity
+	dirtyBaselineCaptured bool
+	attributedDirty       map[string]string
+	unattributedDirty     map[string]bool
 	// consultants is the loaded consultants.json, nil when /consult is
 	// disabled; advisory is the single staged consult receipt for the next
 	// goal only (#382).
@@ -203,6 +212,10 @@ type replSession struct {
 	advisory          *agent.Advisory
 	journal           *checkpointJournal // nil unless writes or /rewind opened the store
 	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
+	changes           *sessionChangeTracker
+	decisionLedger    bool                 // opt-in -decision-ledger / /decisions on (ADR 0005)
+	decisions         *decisionLedgerStore // nil unless -decision-ledger or /decisions on opened it
+	lateDecisions     *decisionLedgerStore // closed by closeLateMounts when opened via /decisions on
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -284,6 +297,12 @@ type replSession struct {
 	// whole and in memory only, and the handoff screens it before bounding it.
 	// Cleared with recentFailures.
 	lastGoal string
+	// reviewIntent holds only the pre-mention goal of the most recent turn
+	// with checkpointed edits. lastGoal can contain unrelated chat or file data.
+	reviewIntent string
+	// reviewCriteria holds the screened acceptance criteria from the most recent
+	// recipe turn with checkpointed edits, sharing reviewIntent's lifecycle.
+	reviewCriteria reviewCriteriaState
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -300,6 +319,10 @@ type replSession struct {
 	// getenv resolves environment variables for session-scoped paths; nil
 	// selects os.Getenv via env().
 	getenv func(string) string
+
+	// structureGitPath overrides the host git executable used by /structure in
+	// tests; empty selects "git".
+	structureGitPath string
 }
 
 // env returns the session's environment lookup, defaulting to os.Getenv.
@@ -308,6 +331,24 @@ func (s *replSession) env() func(string) string {
 		return s.getenv
 	}
 	return os.Getenv
+}
+
+func (s *replSession) changeTracker() *sessionChangeTracker {
+	if s == nil {
+		return nil
+	}
+	if s.changes == nil {
+		s.changes = newSessionChangeTracker()
+	}
+	return s.changes
+}
+
+func (s *replSession) bindJournalCallbacks(j *checkpointJournal) {
+	if s == nil || j == nil {
+		return
+	}
+	j.setOnCommitted(s.changeTracker().recordMutation)
+	j.setOnUndoApplied(s.recordDecisionUndoApplied)
 }
 
 // repairFacts is what a command response's repair lines may name: the
@@ -359,6 +400,9 @@ func replReadFailure(err error) error {
 func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-chan struct{}, sess *replSession) error {
 	sess.interrupts = interrupts
 	sess.input = src
+	if sess.control != nil {
+		defer sess.control.leavePrompt()
+	}
 	for {
 		if sess.control != nil {
 			sess.control.enterPrompt()
@@ -383,12 +427,17 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		if line == "" {
 			continue
 		}
+		rawLine := line
 		var hint *recipeInvocationHint
 		var execHint *recipeExecutionHint
+		var criteria []recipe.Criterion
+		var skillInv *skillInvocation
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
 			execHint, sess.recipeExec = sess.recipeExec, nil
+			criteria, sess.recipeCriteria = sess.recipeCriteria, nil
+			skillInv, sess.skillInvoke = sess.skillInvoke, nil
 			if err := sess.consentNotShown; err != nil {
 				return err
 			}
@@ -399,13 +448,15 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			if exit {
 				return nil
 			}
-			if forced == "" {
+			if forced == "" && skillInv == nil {
 				continue
 			}
-			// /edit's result is a forced model goal: it falls through to the
-			// recording and run below, bypassing slash dispatch exactly once
-			// even when it begins with "/".
-			line = forced
+			if forced != "" {
+				// /edit's result is a forced model goal: it falls through to the
+				// recording and run below, bypassing slash dispatch exactly once
+				// even when it begins with "/".
+				line = forced
+			}
 		}
 		// One UTF-8 boundary for every source. The editor rejects malformed
 		// bytes at the terminal, but the scanner and /edit never pass through
@@ -434,10 +485,16 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 		}
 		// Expand inline REPL context mentions (@file:<path>, @diff, @staged,
-		// @pr:<num>) before sending the turn (#945). Recall stores the user's
-		// unexpanded line so arrow-up history stays concise.
+		// @pr:<num>) before sending the turn (#945). For workspace skills,
+		// expand mentions ONLY on operator-typed <args> — never on SKILL.md
+		// bytes (#840). Recall stores the user's unexpanded line so arrow-up
+		// history stays concise.
+		mentionInput := line
+		if skillInv != nil {
+			mentionInput = skillInv.rawArgs
+		}
 		mentionCtx, cancelMentions := interruptContext(ctx, interrupts)
-		expanded, mentionErr := expandMentions(mentionCtx, out, sess, line)
+		expanded, mentionErr := expandMentions(mentionCtx, out, sess, mentionInput)
 		cancelMentions()
 		if mentionErr != nil {
 			if errors.Is(mentionErr, context.Canceled) {
@@ -447,16 +504,32 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			}
 			continue
 		}
+		turnPrompt := expanded.Prompt
+		runOpts := turnRunOptions{
+			recipeHint:      hint,
+			recipeExec:      execHint,
+			reviewIntent:    mentionInput,
+			reviewCriteria:  criteria,
+			foreignExposure: expanded.ForeignExposure,
+		}
+		recordLine := line
+		if skillInv != nil {
+			rendered, skillErr := renderWorkspaceSkillTurn(skillInv.skill, expanded.Prompt)
+			if skillErr != nil {
+				_, _ = fmt.Fprintln(out, describeFailure(skillErr).line("workspace skill could not be prepared"))
+				continue
+			}
+			turnPrompt = rendered
+			runOpts.skillName = skillInv.skill.Name
+			runOpts.skillGrantKey = skillInv.grantKey
+			recordLine = rawLine
+		}
 		// Record accepted goals after inspection has had a chance to block
 		// sensitive content or abort on a canary. Unrelated failures retain
 		// existing history.
-		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, expanded.Prompt, src, turnRunOptions{
-			recipeHint:      hint,
-			recipeExec:      execHint,
-			foreignExposure: expanded.ForeignExposure,
-		})
+		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, turnPrompt, src, runOpts)
 		if !interceptor.SensitiveBlocked(runErr) && !canaryAborted(runErr) && !errors.Is(runErr, errRecipeHintRefused) {
-			src.RecordGoal(line)
+			src.RecordGoal(recordLine)
 			if sessionSaveRefused(runErr) {
 				_, _ = fmt.Fprintln(out, "The next turn uses the latest saved history, without this unsaved turn. Use /new for a separate session.")
 			}
@@ -490,7 +563,31 @@ var errOneShotFailed = errors.New("one-shot run failed")
 // a consumer always ends on a result line. The record, not the protocol
 // terminal event, completes the stream.
 func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan struct{}, sess *replSession, prompt string) error {
-	res, runErr := runOnce(ctx, stderr, interrupts, sess, prompt, nil)
+	resolveCtx, cancelResolve := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
+	resolvedPrompt, skillName, skillGrantKey, resolveErr := resolveHeadlessTurnPrompt(resolveCtx, stderr, sess, prompt)
+	cancelResolve()
+	var (
+		res    agent.Result
+		runErr error
+	)
+	if resolveErr != nil {
+		var skillUntrusted *skillUntrustedError
+		var skillRefused *skillRefusalError
+		switch {
+		case errors.As(resolveErr, &skillUntrusted):
+			_, _ = fmt.Fprintln(stderr, skillUntrusted.human())
+		case errors.As(resolveErr, &skillRefused):
+			_, _ = fmt.Fprintln(stderr, skillRefused.human())
+		default:
+			_, _ = fmt.Fprintln(stderr, projectContextRefreshLine(resolveErr))
+		}
+		runErr = resolveErr
+	} else {
+		res, runErr = runOnceWithOptions(ctx, stderr, interrupts, sess, resolvedPrompt, nil, turnRunOptions{
+			skillName:     skillName,
+			skillGrantKey: skillGrantKey,
+		})
+	}
 	if sess.machine != nil {
 		// Ordinary post-run local errors preserve the captured terminal result
 		// while failing the invocation. A detected canary is the exception:
@@ -711,6 +808,7 @@ var (
 	turnTraceLine           = turnLine{"warning: trace not written: ", "the trace file could not be written"}
 	turnErrorLine           = turnLine{"error: ", runFailedText}
 	turnSessionNotSavedLine = turnLine{"warning: ", "the session could not be saved"}
+	turnAuthorSaveLine      = turnLine{"warning: ", "session authors could not be saved"}
 	turnSessionRefreshLine  = turnLine{"warning: session state not refreshed: ", "the saved session could not be reloaded"}
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
@@ -720,11 +818,16 @@ var (
 type turnRunOptions struct {
 	recipeHint            *recipeInvocationHint
 	recipeExec            *recipeExecutionHint
+	skillName             string
+	skillGrantKey         string
 	foreignExposure       string
 	retainForeignExposure bool
 	historyProjection     *golemruntime.HistoryProjection
 	turnContext           []golemruntime.ContextItem
 	escalation            *escalationTurnOptions
+	reviewRun             bool
+	reviewIntent          string
+	reviewCriteria        []recipe.Criterion
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -754,6 +857,32 @@ func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (di
 	return capped, capped
 }
 
+// All unattended denials reach the host's Denied bit, even when dispatch has
+// no approver or strict suspension bypasses the allowlist. Neither the public
+// tool.finished event nor the model-visible result is used as evidence.
+type headlessDenialObserver struct {
+	sess *replSession
+	out  io.Writer
+}
+
+func (headlessDenialObserver) OnStep(context.Context, agent.StepEvent) error         { return nil }
+func (headlessDenialObserver) OnToolCall(context.Context, agent.ToolCallEvent) error { return nil }
+func (headlessDenialObserver) OnToken(context.Context, agent.TokenEvent) error       { return nil }
+
+func (o headlessDenialObserver) OnToolResult(_ context.Context, e agent.ToolResultEvent) error {
+	if e.Denied {
+		o.sess.recordToolDecision(o.out, approvalEvent{Call: e.Call})
+	}
+	return nil
+}
+
+func (s *replSession) observeHeadlessDenials(out io.Writer, obs agent.Observer) agent.Observer {
+	if !s.decisionLedgerActive() {
+		return obs
+	}
+	return composeObserver(headlessDenialObserver{sess: s, out: out}, nil, obs)
+}
+
 func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
 	hint := opts.recipeHint
 	execHint := opts.recipeExec
@@ -768,11 +897,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if esc == nil {
-		sess.lastGoal = line
 		if err := refreshProjectContext(runCtx, out, sess); err != nil {
 			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 			return agent.Result{}, err
 		}
+		if opts.skillGrantKey != "" {
+			if sess.projectContext == nil || !sess.projectContext.trusted(sess.grants) || sess.projectContext.grantKey != opts.skillGrantKey {
+				refusal := newSkillUntrustedRefusal(opts.skillName)
+				_, _ = fmt.Fprintln(out, refusal.human())
+				return agent.Result{}, refusal
+			}
+		}
+		sess.lastGoal = line
 	}
 
 	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
@@ -791,11 +927,22 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// checked FIRST because a headless run has no line source by construction,
 	// so the interactive branch could never be reached for it.
 	var approver agent.Approver
+	onApprovalDecision := func(actx context.Context, ev approvalEvent) {
+		if ev.Approved && ev.ApprovalMode != "" {
+			if tj := sess.turnJournal(); tj != nil {
+				tj.recordCallApproval(agent.ToolCallScope(actx), ev.ApprovalMode)
+			}
+		}
+		sess.recordToolDecision(renderOut, ev)
+	}
 	switch {
 	case turnReadOnly:
 		// Read-only recipe turns cannot approve writes or commands.
 	case sess.headlessApprover != nil:
-		approver = sess.headlessApprover
+		approver = &trackedHeadlessApprover{
+			inner:      sess.headlessApprover,
+			onDecision: onApprovalDecision,
+		}
 	case src != nil && needsApprover(sess.allowWrite, sess.allowExec, sess.mcpAttached):
 		ap := newReplApprover(src, renderOut, sess.color)
 		ap.beforeWrite = rend.breakLine
@@ -803,6 +950,8 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
 		ap.mode = turnMode
 		ap.allowPrefixGrants = sess.stdinTerminal
+		ap.onDecision = onApprovalDecision
+		ap.promptDenialReason = sess.decisionLedgerActive()
 		approver = ap
 	}
 
@@ -859,6 +1008,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// slash commands remain usable. Read-only recipe turns cannot mutate files,
 	// so they skip arming the write journal.
 	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
+		sess.bindJournalCallbacks(tj)
 		if jerr := tj.beginTurn(runCtx, line, cancel); jerr != nil {
 			if canaryAborted(jerr) {
 				sess.canary.burn()
@@ -868,6 +1018,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 			}
 			return agent.Result{}, jerr
+		}
+		if approver != nil {
+			tj.setRequireApproval(true)
 		}
 	}
 
@@ -905,6 +1058,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		groundObserver = groundCollector
 	}
 	observer := composeObserver(rend, sink, feedbackObserver, groundObserver)
+	if approver == nil || sess.headlessApprover != nil {
+		observer = sess.observeHeadlessDenials(renderOut, observer)
+	}
 
 	// Trace metadata only: the runtime builds the real agent.Request. Tools,
 	// Approver, and Options are deliberately absent — the runtime supplies its
@@ -1027,6 +1183,14 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if tj := sess.turnJournal(); tj != nil {
 		wasAcquired = tj.acquired()
 	}
+	var preDirty map[string]string
+	var preDirtyOK bool
+	if !opts.reviewRun {
+		preDirty, preDirtyOK = sess.capturePreTurnGitBaseline(runCtx)
+	}
+	if sess.decisionLedgerActive() {
+		sess.recordDecisionGoalSubmitted(renderOut, line)
+	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
@@ -1065,6 +1229,16 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	canaryBlock := canaryAborted(runErr) || canaryAborted(sealErr)
 	if canaryBlock {
 		sess.canary.burn()
+	}
+	// A sealed checkpoint proves that edits landed even if the turn later
+	// failed. Never retain a blocked goal or replace intent on a chat turn.
+	if savedCP.Files > 0 {
+		sess.reviewIntent = ""
+		sess.reviewCriteria = reviewCriteriaState{}
+		if !sensitiveBlock && !canaryBlock {
+			sess.reviewIntent = screenReviewIntent(sess, opts.reviewIntent)
+			sess.reviewCriteria = screenReviewCriteria(sess, opts.reviewCriteria)
+		}
 	}
 	var sessionSaveErr error
 	if res.Answer != "" &&
@@ -1226,8 +1400,23 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors := func() {
+		if opts.reviewRun || sensitiveBlock || canaryBlock {
+			return
+		}
+		var turnModels modelIdentityResolver
+		if esc != nil && esc.models != nil {
+			turnModels = esc.models
+		} else if resolver, ok := sess.selection.models.(modelIdentityResolver); ok {
+			turnModels = resolver
+		}
+		if err := sess.recordTurnAuthors(context.WithoutCancel(ctx), res, turnModels, preDirty, preDirtyOK); err != nil {
+			writeRunLine("%s", turnAuthorSaveLine.failureText(err))
+		}
+	}
 	if runErr != nil {
 		reloadRetained()
+		recordTurnAuthors()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
 			rend.checkpointHint(savedCP)
@@ -1252,6 +1441,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
+	recordTurnAuthors()
 	rend.finalFooter(res, runDuration, turnPrices, savedCP)
 	return res, nil
 }
@@ -1336,6 +1526,8 @@ func lastRoutedModel(res agent.Result) string {
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
 	sess.recipeExec = nil
+	sess.recipeCriteria = nil
+	sess.skillInvoke = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
 	switch cmd {
@@ -1345,11 +1537,21 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleTrust(ctx, out, sess, fields)
 	case "/destinations":
 		handleDestinations(ctx, out, sess, fields)
+	case "/decisions":
+		handleDecisions(ctx, out, sess, fields)
 	case "/help":
 		_, _ = fmt.Fprint(out, golemHelp)
 		if len(sess.recipes) != 0 {
 			_, _ = fmt.Fprintln(out, "recipe commands:")
 			printRecipeEntries(out, sess.recipes)
+		}
+		if skills := sess.unshadowedWorkspaceSkills(); len(skills) != 0 {
+			if sess.projectContext.trusted(sess.grants) {
+				_, _ = fmt.Fprintln(out, "workspace skill commands:")
+			} else {
+				_, _ = fmt.Fprintln(out, "workspace skill commands (approve with /trust to enable):")
+			}
+			printSkillEntries(out, skills)
 		}
 	case "/recipes":
 		handleRecipes(out, sess, fields)
@@ -1365,12 +1567,16 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
 		if sess.session == nil {
+			sess.changes.reset()
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
 			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
+			sess.changes.reset()
+			sess.resetAuthorState()
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
 			// Conversation deletion deliberately does not cascade into agent
@@ -1387,8 +1593,10 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal = nil, ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
 		if sess.session == nil {
+			sess.changes.reset()
+			sess.resetAuthorState()
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
 			candidate := *sess.session
@@ -1397,6 +1605,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
+				sess.changes.reset()
+				sess.resetAuthorState()
 				sess.pressure = nil
 				_, _ = fmt.Fprintf(out, "session: %s (new)\n", sess.session.id)
 			}
@@ -1436,15 +1646,15 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
-			// Success only (#341 D8, ADR 0003): a failed /resume leaves the
-			// active session — and therefore its grants and mode — untouched.
-			sess.grants.clear()
+			// resumeSession has already cleared the outgoing grants.
 			if sess.resetMutatingMode() {
 				_, _ = fmt.Fprintln(out, "mode reset to ask")
 			}
 			sess.pressure = nil
 			sess.advisory = nil
-			sess.recentFailures, sess.lastGoal = nil, ""
+			sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
+			sess.changes.reset()
+			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":
@@ -1457,6 +1667,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleUse(ctx, out, sess, fields)
 	case "/escalate":
 		handleEscalate(ctx, out, sess, line)
+	case "/review":
+		handleReview(ctx, out, sess, line)
 	case "/profile":
 		handleProfileDisambiguation(out)
 	case "/status":
@@ -1504,6 +1716,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 		}
+	case "/changes":
+		handleChanges(ctx, out, sess, fields)
 	case "/jobs":
 		handleJobs(ctx, out, sess, fields)
 	case "/remember":
@@ -1530,9 +1744,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 			return "", false
 		}
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: the toggle must never lie
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			_, suspended := strictExposure(ctx, sess)
@@ -1549,14 +1761,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
 	case "/grants":
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: state shown must be state stored
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			entries := sess.grants.list()
 			_, _ = fmt.Fprintf(out, "session grants: %d\n", len(entries))
-			exposure, suspended := strictExposure(ctx, sess)
+			exposure, suspended, reason := strictExposureView(ctx, sess)
 			if exposure != "" {
 				_, _ = fmt.Fprintln(out, exposure)
 			}
@@ -1564,6 +1774,10 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 			}
 			for _, e := range entries {
+				if sess.strictApproval {
+					_, _ = fmt.Fprintf(out, "  %s  %-11s  %s  %s\n", e.id, grantDisplayScope(e.scope), grantStrictState(e.scope, suspended, reason), e.label)
+					continue
+				}
 				_, _ = fmt.Fprintf(out, "  %s  %-11s  %s\n", e.id, grantDisplayScope(e.scope), e.label)
 			}
 			if sess.destAdmission != nil {
@@ -1631,6 +1845,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleAllowExec(ctx, out, sess, fields)
 	case "/git-context":
 		handleGitContext(ctx, out, sess, fields)
+	case "/structure":
+		handleStructure(ctx, out, sess, fields)
 	case "/compact":
 		handleCompact(ctx, out, sess, fields)
 	case "/think":
@@ -1638,6 +1854,9 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	default:
 		if r, ok := sess.recipes[strings.TrimPrefix(cmd, "/")]; ok {
 			return invokeRecipe(out, sess, r, line, cmd), false
+		}
+		if invokeWorkspaceSkillSlash(ctx, out, sess, line, cmd) {
+			return "", false
 		}
 		printUnknownCommand(out, sess, cmd)
 	}
@@ -1706,6 +1925,7 @@ func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer
 		return fail(err)
 	}
 	s.journal = journal
+	s.bindJournalCallbacks(journal)
 	s.lateStore = store
 	s.rewindOnlyJournal = !s.allowWrite && s.writeToolCount == 0
 	s.refreshCheckpoints(ctx)
@@ -1968,25 +2188,42 @@ func renderJobStopResult(out io.Writer, handle string, st tools.JobStatus, err e
 	default:
 		_, _ = fmt.Fprintf(out, "already finished: %s (%s)\n", st.Handle, st.State)
 	}
-	for _, n := range st.Notes {
-		_, _ = fmt.Fprintf(out, "  note: %s\n", n)
+	for _, line := range jobNoteLines(st.Notes) {
+		_, _ = fmt.Fprintf(out, "  %s\n", line)
 	}
 }
 
 // renderJobLine renders one /jobs listing entry: a line with the handle, state
 // (with exit code when known), pid, then argv through the dedicated
-// control-safe renderer, followed by one indented line per backend note
-// (#576). Notes arrive one-line and control-safe from agent/tools.
+// control-safe renderer, followed by one indented, labeled, and screened line
+// per backend note line (#576, #871).
 func renderJobLine(st tools.JobStatus) string {
 	state := st.State
 	if st.ExitKnown {
 		state = fmt.Sprintf("%s exit=%d", st.State, st.ExitCode)
 	}
 	line := fmt.Sprintf("%s  %s  pid=%d  %s", st.Handle, state, st.PID, renderJobArgv(st.Argv))
-	for _, n := range st.Notes {
-		line += "\n  note: " + n
+	for _, n := range jobNoteLines(st.Notes) {
+		line += "\n  " + n
 	}
 	return line
+}
+
+// jobNoteLines splits multi-line backend cleanup notes (such as heldGitProcess
+// and seatbeltProcess post-run git-check notes joined with "\n") and formats
+// each non-empty line through sandboxNoticeLine so every line carries its own
+// "note: " prefix, control-character escaping, and credential screening.
+func jobNoteLines(notes []string) []string {
+	var out []string
+	for _, entry := range notes {
+		for _, line := range strings.Split(entry, "\n") {
+			if line == "" {
+				continue
+			}
+			out = append(out, sandboxNoticeLine(line))
+		}
+	}
+	return out
 }
 
 // jobArgvDisplayCap bounds the rendered argv to one terminal-friendly line.
@@ -2077,33 +2314,44 @@ func modeApprovalNote(sess *replSession) string {
 
 // strictExposure is the -strict-approval view of the active conversation
 // (#584): the /grants exposure line and whether reusable approvals are
-// suspended in it. Strict off returns "" and false; without a session each
-// turn starts clean. Neither reads the record. An unreadable record shows as
+// suspended in it.
+func strictExposure(ctx context.Context, sess *replSession) (line string, suspended bool) {
+	line, suspended, _ = strictExposureView(ctx, sess)
+	return line, suspended
+}
+
+// strictExposureView is the single-read -strict-approval view for /grants
+// (#584, #412): the top-level exposure line, whether tool/verifier grants are
+// suspended, and the bounded control-safe suspension reason for each suspended
+// grant row. Strict off returns "", false, ""; without a session each turn
+// starts clean. Neither reads the record. An unreadable record shows as
 // unknown, never as its error, and counts as suspended; a turn whose thread
 // fails to load aborts anyway.
-func strictExposure(ctx context.Context, sess *replSession) (line string, suspended bool) {
+func strictExposureView(ctx context.Context, sess *replSession) (line string, suspended bool, reason string) {
 	switch {
 	case !sess.strictApproval:
-		return "", false
+		return "", false, ""
 	case sess.session == nil:
-		return "exposure: clean (--no-session: each turn starts fresh)", false
+		return "exposure: clean (--no-session: each turn starts fresh)", false, ""
 	}
 	exp, err := sess.runtime.ThreadExposure(ctx, sess.session.id)
 	switch {
 	case err != nil:
-		return "exposure: unknown (could not read the record)", true
+		return "exposure: unknown (could not read the record)", true, "unknown: could not read the record"
 	case !exp.Exposed():
 		if sess.interceptorsOn {
-			return "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)", false
+			return "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)", false, ""
 		}
-		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false
+		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false, ""
 	}
 	kind, label := exposureSource(exp)
 	line = "exposure: " + kind
+	reason = kind
 	if label != "" {
 		line += " (" + label + ")"
+		reason = kind + ": " + label
 	}
-	return line, true
+	return line, true, reason
 }
 
 const golemHelp = `commands:
@@ -2120,6 +2368,8 @@ const golemHelp = `commands:
                  list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /escalate [profile-id] [prompt...]
                  run one tool-capable turn against an escalation Model Profile (or golem.escalation_profile) with a bounded handoff and return to the primary profile
+  /review [--with <consultant>] [--no-self-review] [target]
+                 run an isolated read-only structured code review (zero prior history; optional --with consultant comparison by location) and stage the result for the next goal
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants
@@ -2137,6 +2387,7 @@ const golemHelp = `commands:
   /checkpoints   list turn checkpoints, newest first (read-only)
                  receipts verified: authentic receipts, not live files; unconfirmed: missing applied evidence;
                  unsigned: undo unavailable; invalid receipts: invalid evidence or metadata
+  /changes       list session-changed files grouped by approval mode and unverified blanket-approved changes
   /jobs [stop <handle>]
                  list background jobs, or stop one (when exec is enabled)
   /auto-edits [on|off]
@@ -2145,12 +2396,16 @@ const golemHelp = `commands:
                  inspect project documents or approve their exact snapshot
   /destinations [revoke <id> | clear]
                  list, revoke, or clear remembered remote model destinations
+  /decisions [on|off|export]
+                 show, toggle, or export the opt-in signed decision ledger as PR-ready Markdown
   /grants [revoke <id> | clear]
                  list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
                  re-capture the repository snapshot (branch, status, recent commits) in the system prompt
+  /structure [base]
+                 show touched Go packages and import changes against base (default HEAD) and check optional .golem-structure.json rules
   /think [off|on|low|medium|high|default]
                  show or set reasoning control for the rest of this process
   /remember [--global] <text>

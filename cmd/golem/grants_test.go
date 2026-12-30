@@ -184,3 +184,39 @@ func TestPrefixGrantScopeAndSanitizedListing(t *testing.T) {
 		t.Fatalf("remaining grant ID shifted after revoke: %+v", after)
 	}
 }
+
+func TestGrantStrictStatePerScope(t *testing.T) {
+	t.Parallel()
+	const reason = "foreign: mcp__docs__fetch"
+	cases := []struct {
+		scope         string
+		wantSuspended bool
+		wantClean     string
+		wantExposed   string
+	}{
+		{grantScopeExec, true, "active", "suspended (" + reason + ")"},
+		{grantScopeExecPrefix, true, "active", "suspended (" + reason + ")"},
+		{grantScopeFiles, true, "active", "suspended (" + reason + ")"},
+		{grantScopeVerify, true, "active", "suspended (" + reason + ")"},
+		{grantScopeProjectContext, false, "active", "active"},
+		{"", false, "active", "active"},
+	}
+	for _, tc := range cases {
+		if got := grantSuspendedByStrict(tc.scope); got != tc.wantSuspended {
+			t.Errorf("grantSuspendedByStrict(%q) = %v, want %v", tc.scope, got, tc.wantSuspended)
+		}
+		if got := grantStrictState(tc.scope, false, reason); got != tc.wantClean {
+			t.Errorf("grantStrictState(%q, clean) = %q, want %q", tc.scope, got, tc.wantClean)
+		}
+		if got := grantStrictState(tc.scope, true, reason); got != tc.wantExposed {
+			t.Errorf("grantStrictState(%q, exposed) = %q, want %q", tc.scope, got, tc.wantExposed)
+		}
+	}
+	if got := grantStrictState(grantScopeExec, true, ""); got != "suspended" {
+		t.Errorf("grantStrictState(exec, exposed, empty) = %q, want suspended", got)
+	}
+	syntheticToken := "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
+	if got := grantStrictState(grantScopeExec, true, "workspace: detector:typoglycemia path:"+syntheticToken); strings.Contains(got, syntheticToken) || !strings.Contains(got, "[REDACTED_SECRET]") {
+		t.Errorf("grantStrictState did not redact secret in reason: %q", got)
+	}
+}

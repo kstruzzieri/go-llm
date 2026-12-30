@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -49,6 +50,7 @@ type auditScanners struct {
 	workspace func(context.Context, string) auditResult
 	memory    func(context.Context, string) auditResult
 	proofs    func(context.Context, string, agentflow.Runner) auditResult
+	decisions func(context.Context, string) auditResult
 }
 
 // auditFlagError is a golem audit flag failure. Error() is the text it
@@ -84,7 +86,7 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 	f := auditFlags{root: ".", scope: "all"}
 	fs := flag.NewFlagSet("golem audit", flag.ContinueOnError)
 	fs.StringVar(&f.root, "root", f.root, "workspace root")
-	fs.StringVar(&f.scope, "scope", f.scope, "audit scope: all, workspace, memory, or proofs")
+	fs.StringVar(&f.scope, "scope", f.scope, "audit scope: all, workspace, memory, proofs, or decisions")
 	fs.StringVar(&f.agentflowSrc, "agentflow-src", "", "AgentFlow source checkout")
 	fs.Var(&f.agentflowEnv, "agentflow-env", "forward one named parent environment variable to AgentFlow (repeatable; names only)")
 	if err := parseQuietly(fs, args, output); err != nil {
@@ -127,10 +129,10 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 			"golem audit: -agentflow-env: %w", err)
 	}
 	switch f.scope {
-	case "all", "workspace", "memory", "proofs":
+	case "all", "workspace", "memory", "proofs", "decisions":
 	default:
-		return auditFlags{}, auditFlagFailure("invalid -scope "+cappedQuotedField(f.scope)+" (want all, workspace, memory, or proofs)",
-			"golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", f.scope)
+		return auditFlags{}, auditFlagFailure("invalid -scope "+cappedQuotedField(f.scope)+" (want all, workspace, memory, proofs, or decisions)",
+			"golem audit: invalid -scope %q (want all, workspace, memory, proofs, or decisions)", f.scope)
 	}
 	return f, nil
 }
@@ -145,7 +147,7 @@ func agentflowEnvRefusalFact(names []string) string {
 }
 
 func runAudit(ctx context.Context, args []string, out, errOut io.Writer) error {
-	return runAuditWith(ctx, args, out, errOut, auditScanners{workspace: auditWorkspace, memory: auditMemory, proofs: auditProofs})
+	return runAuditWith(ctx, args, out, errOut, auditScanners{workspace: auditWorkspace, memory: auditMemory, proofs: auditProofs, decisions: auditDecisions})
 }
 
 func runAuditWith(ctx context.Context, args []string, out, errOut io.Writer, scanners auditScanners) error {
@@ -187,7 +189,7 @@ func runAuditWith(ctx context.Context, args []string, out, errOut io.Writer, sca
 	runner := mustAgentflowRunner(root, source, f.agentflowEnv)
 	runner.DisablePythonBytecodeWrites()
 
-	results := make([]auditResult, 0, 3)
+	results := make([]auditResult, 0, 4)
 	if f.scope == "all" || f.scope == "workspace" {
 		results = append(results, scanners.workspace(ctx, root))
 	}
@@ -196,6 +198,15 @@ func runAuditWith(ctx context.Context, args []string, out, errOut io.Writer, sca
 	}
 	if f.scope == "all" || f.scope == "proofs" {
 		results = append(results, scanners.proofs(ctx, root, runner))
+	}
+	if f.scope == "decisions" && scanners.decisions != nil {
+		results = append(results, scanners.decisions(ctx, root))
+	} else if f.scope == "all" && scanners.decisions != nil {
+		// Opt-in decision ledger (ADR 0005): include in -scope all when a
+		// ledger or independent checkpoint survives.
+		if dr := scanners.decisions(ctx, root); dr.outcome != "not-present" {
+			results = append(results, dr)
+		}
 	}
 	if f.scope != "all" && len(results) == 1 && results[0].outcome == "not-present" {
 		results[0].outcome = "incomplete"
@@ -250,6 +261,18 @@ func renderAuditResult(out *strings.Builder, result auditResult) {
 	switch result.scope {
 	case "workspace":
 		fmt.Fprintf(out, " paths=%d", result.paths)
+		if len(result.approvalModes) > 0 {
+			modes := make([]string, 0, len(result.approvalModes))
+			for mode := range result.approvalModes {
+				modes = append(modes, mode)
+			}
+			sort.Strings(modes)
+			parts := make([]string, len(modes))
+			for i, mode := range modes {
+				parts[i] = fmt.Sprintf("%s=%d", mode, result.approvalModes[mode])
+			}
+			fmt.Fprintf(out, " approvals=%s", strconv.Quote(strings.Join(parts, ",")))
+		}
 	case "memory":
 		if result.total == nil {
 			out.WriteString(" total=unavailable")

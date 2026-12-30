@@ -1505,10 +1505,6 @@ func (e *plannerNoSubmissionError) humanFacts() []string {
 	return []string{plannerNoSubmissionText, "the agent run stopped: " + e.stop.reason.String()}
 }
 
-// lockedPlanRelText is how a -goal refusal names the plan lock: the
-// workspace-relative name every workspace shares, never the root it is in.
-const lockedPlanRelText = ".agent/plan.lock.json"
-
 // deniedPlanSavedFact names where a denied plan was saved for reference: the
 // path golem created, quoted, when neither the path nor its quoted rendering
 // needs redaction and the rendering fits the cap, else the temporary
@@ -1539,7 +1535,7 @@ func guardExistingPlan(root string) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return newIndexRefusal([]string{withErrno("refusing to plan: golem could not read "+lockedPlanRelText, err)},
+		return newIndexRefusal([]string{withErrno("refusing to plan: golem could not read "+lockedPlanRel, err)},
 			"refusing to plan: cannot read existing %s: %w", path, err)
 	}
 	var existing struct {
@@ -1549,20 +1545,20 @@ func guardExistingPlan(root string) error {
 		Locked        *bool              `json:"locked"`
 	}
 	if err := json.Unmarshal(b, &existing); err != nil {
-		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is not valid plan JSON", "resolve it via agentflow before planning"},
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRel + " is not valid plan JSON", "resolve it via agentflow before planning"},
 			"refusing to plan: %s exists but is not valid plan JSON: %w; resolve it via agentflow before planning", path, err)
 	}
 	if existing.SchemaVersion == nil || strings.TrimSpace(*existing.SchemaVersion) == "" ||
 		existing.Objective == nil || existing.Steps == nil || existing.Locked == nil {
-		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is not the recognized AgentFlow scaffold", "resolve it before planning"},
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRel + " is not the recognized AgentFlow scaffold", "resolve it before planning"},
 			"refusing to plan: %s is not the recognized AgentFlow scaffold; resolve it before planning", path)
 	}
 	if *existing.Locked {
-		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is already locked", "use agentflow to reset the run before re-planning"},
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRel + " is already locked", "use agentflow to reset the run before re-planning"},
 			"refusing to plan: %s is already locked; use agentflow to reset the run before re-planning", path)
 	}
 	if strings.TrimSpace(*existing.Objective) != "" || len(*existing.Steps) > 0 {
-		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " holds an unlocked draft", "resolve it via agentflow before planning"},
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRel + " holds an unlocked draft", "resolve it via agentflow before planning"},
 			"refusing to plan: %s holds an unlocked draft; resolve it via agentflow before planning", path)
 	}
 	return nil
@@ -1665,13 +1661,28 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 
 	planTools := append(agenttools.NewFileToolsForWorkspace(ws), newSubmitPlanTool(as))
 
+	goalText := f.goal
+	if _, _, hasSkill := parseLeadingSkillToken(goalText); hasSkill {
+		resolvedGoal, _, _, skillErr := resolveHeadlessTurnPrompt(loopCtx, stderr, sess, goalText)
+		if skillErr != nil {
+			return skillErr
+		}
+		goalText = resolvedGoal
+	}
+
 	// The same current fragments the runtime prompt carries, in the same
 	// order (#354 D10); refresh updates sysInputs, so a later -goal sees it.
 	system := plannerBasePrompt + injectedContext(sess.sysInputs)
 
 	plannerOpts := plannerModelOptions(sess.startupModelOptions)
+	if ap, ok := approver.(*replApprover); ok && sess.decisionLedgerActive() {
+		ap.promptDenialReason = true
+		ap.onDecision = func(_ context.Context, ev approvalEvent) {
+			sess.recordToolDecision(stderr, ev)
+		}
+	}
 	req := agent.Request{
-		Goal:       f.goal,
+		Goal:       goalText,
 		System:     system,
 		Tools:      planTools,
 		MaxSteps:   sess.maxSteps,
@@ -1680,6 +1691,7 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		Approver:   &authorPlanApprover{delegate: approver, sess: as},
 		SystemKeys: sess.sysInputs.systemKeys(),
 	}
+	sess.recordDecisionGoalSubmitted(stderr, goalText)
 	res, runErr := sess.orch.Run(loopCtx, req, agent.Observer(newRenderer(stderr, false, sess.maxSteps, sess.clock, sess.mixed)))
 	budgetExhausted := as.attempts >= maxPlanSubmissions
 

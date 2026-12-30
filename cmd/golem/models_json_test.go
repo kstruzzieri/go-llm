@@ -120,6 +120,9 @@ func TestGolemViewRequirementsShapes(t *testing.T) {
 	if req["planning"] != provider.CapChat|provider.CapStream|provider.CapToolCall {
 		t.Fatalf("planning requirements = %v", req["planning"])
 	}
+	if req["code-review"] != provider.CapChat|provider.CapStream {
+		t.Fatalf("code-review requirements = %v, want chat|stream", req["code-review"])
+	}
 	if _, ok := req["embedding"]; !ok {
 		t.Fatal("embedding shape missing")
 	}
@@ -193,6 +196,46 @@ func TestModelsJSONProjectsAuthoredPlanningEligibility(t *testing.T) {
 	}
 	if !chatFound {
 		t.Fatal("chat binding has no local/big candidate")
+	}
+}
+
+func TestModelsJSONProjectsAuthoredCodeReviewNonToolJudgeEligible(t *testing.T) {
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{"local": {BaseURL: "http://localhost:8080"}},
+		Models: map[string]config.ModelConfig{
+			"judge": {Name: "pure-judge", Provider: "local", Type: "dense", Capabilities: []string{"chat", "stream"}},
+		},
+		Defaults: map[string]string{config.UseCaseCodeReview: "judge", "agent": "judge"},
+	}
+	snap := configview.Build(configview.BuildInput{
+		Doc:          configview.DocSnapshot{Config: cfg, Origin: config.Origin{Source: config.OriginExplicit, Path: "/x"}},
+		Requirements: golemViewRequirements(),
+	})
+
+	review, ok := bindingByUseCase(snap, config.UseCaseCodeReview)
+	if !ok {
+		t.Fatalf("no code-review binding projected; bindings = %+v", snap.Bindings)
+	}
+	foundReview := false
+	for _, c := range review.Candidates {
+		if c.Selector == "local/pure-judge" {
+			foundReview = true
+			if c.Eligibility != configview.Eligibility(provider.CapEligible) {
+				t.Errorf("code-review eligibility for local/pure-judge = %q, want eligible", c.Eligibility)
+			}
+		}
+	}
+	if !foundReview {
+		t.Fatal("code-review binding missing local/pure-judge candidate")
+	}
+	agentRow, ok := bindingByUseCase(snap, "agent")
+	if !ok {
+		t.Fatal("no agent binding projected")
+	}
+	for _, c := range agentRow.Candidates {
+		if c.Selector == "local/pure-judge" && c.Eligibility != configview.Eligibility(provider.CapIneligible) {
+			t.Errorf("agent eligibility for local/pure-judge = %q, want ineligible", c.Eligibility)
+		}
 	}
 }
 

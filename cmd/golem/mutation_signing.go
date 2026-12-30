@@ -65,6 +65,10 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		identityReceipt(signer.KeyID())
 	}
 	verifier := signer.Verifier()
+	hasApprovals, err := store.hasApprovalTable(ctx)
+	if err != nil {
+		return nil, nil, mutationHistoryError{cause: err}
+	}
 	// Bounded pages include retained evidence after snapshot pruning and undo.
 	for cursor := int64(0); ; {
 		entries, err := store.scanReceipts(ctx, cursor, 100)
@@ -73,6 +77,17 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		}
 		if len(entries) == 0 {
 			break
+		}
+		var approvals map[string]checkpointApproval
+		if hasApprovals {
+			ids := make([]string, len(entries))
+			for i, entry := range entries {
+				ids[i] = entry.mutationID
+			}
+			approvals, err = store.loadApprovals(ctx, ids)
+			if err != nil {
+				return nil, nil, mutationHistoryError{cause: err}
+			}
 		}
 		for _, entry := range entries {
 			intent := entry.intent
@@ -84,6 +99,17 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 			}
 			if intent.Body.WorkspaceHash != store.workspaceHash {
 				return nil, nil, mutationHistoryError{cause: errors.New("workspace identity mismatch")}
+			}
+			if approvalEntry, ok := approvals[entry.mutationID]; ok {
+				if approvalEntry.approval.Body.AgentID != signer.KeyID() {
+					return nil, nil, &signingKeyError{keyPath: keyPath, mutationID: entry.mutationID, kid: approvalEntry.approval.Body.AgentID, fileKid: signer.KeyID()}
+				}
+				if err := agenttools.VerifyMutationApproval(ctx, verifier, approvalEntry.approval); err != nil {
+					return nil, nil, mutationHistoryError{cause: err}
+				}
+				if err := agenttools.BindMutationApproval(intent, approvalEntry.approval); err != nil {
+					return nil, nil, mutationHistoryError{cause: err}
+				}
 			}
 			cursor = entry.sequence
 		}

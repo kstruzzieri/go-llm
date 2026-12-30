@@ -191,6 +191,7 @@ func installActiveTestReader(t *testing.T, ready *readyRetrieve, dbPath string) 
 }
 
 func TestRunAutoIndex_PolicyFailuresDetach(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"empty", "open", "gate", "cancel", "publication"} {
 		t.Run(mode, func(t *testing.T) {
 			root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "k.db")
@@ -983,6 +984,7 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 }
 
 func TestRunAutoIndex_WaitsOutLeaseAndAdoptsPublishedGeneration(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
 	dbPath := filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -1037,6 +1039,7 @@ func TestRunAutoIndex_WaitsOutLeaseAndAdoptsPublishedGeneration(t *testing.T) {
 }
 
 func TestRunAutoIndex_AdoptedStoreUsesBorrowedFeedbackWeighter(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
 	dbPath := filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -1189,6 +1192,7 @@ func TestRunAutoIndex_PinsGenerationToSuccessfulProbeVectorSpace(t *testing.T) {
 // errno words for a path error, never the path, and never the line the
 // model reads. The model's text is unchanged (#917).
 func TestAutoIndexHumanLineErrnoOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("missing root", func(t *testing.T) {
 		tmp, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -1289,5 +1293,64 @@ func TestAutoIndexManagedSourceRefusalLine(t *testing.T) {
 		`that a fresh rebuild cannot preserve; remove them with "golem source rm" before rebuilding; using file and search tools`
 	if len(notices) != 1 || notices[0] != want {
 		t.Fatalf("notices = %q, want [%q]", notices, want)
+	}
+}
+
+func TestRunAutoIndex_RebuildNoticeScreensDataPath(t *testing.T) {
+	secret := secretTestValue()
+	for _, tc := range []struct {
+		name      string
+		dirParts  []string
+		posixOnly bool
+	}{
+		{name: "plain secret folder", dirParts: []string{secret}},
+		{name: "tab-glued secret folder", dirParts: []string{"a\t" + secret}, posixOnly: true},
+		{name: "long secret folder", dirParts: []string{secret, strings.Repeat("d", 120)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.posixOnly && runtime.GOOS == "windows" {
+				t.Skip("tab is not valid in Windows folder names")
+			}
+			root := t.TempDir()
+			writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
+			baseDir := filepath.Join(append([]string{t.TempDir()}, tc.dirParts...)...)
+			if err := os.MkdirAll(baseDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(baseDir, "k.db")
+
+			var seedNotices []string
+			seedJob := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &seedNotices)
+			runAutoIndex(context.Background(), seedJob)
+			if err := seedJob.ready.close(); err != nil {
+				t.Fatal(err)
+			}
+			active, err := resolveActiveGeneration(context.Background(), dbPath, "workspace:k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(active.metadataPath); err != nil {
+				t.Fatal(err)
+			}
+
+			var notices []string
+			job := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &notices)
+			runAutoIndex(context.Background(), job)
+			defer func() { _ = job.ready.close() }()
+
+			if got := retrieveStateOf(job.ready); got != retrieveReady {
+				t.Fatalf("state = %d, want ready; notices = %q", got, notices)
+			}
+			wantRebuild := "warning: retrieve auto-index rebuilding private store: prior index unavailable (open " +
+				dataPathFact(active.metadataPath) + ": " + syscall.ENOENT.Error() + ")"
+			if len(notices) != 2 || notices[0] != wantRebuild || !strings.HasPrefix(notices[1], "retrieve: auto-index ready, ") {
+				t.Fatalf("notices = %q\nwant rebuild %q then ready line", notices, wantRebuild)
+			}
+			for _, n := range notices {
+				if strings.Contains(n, secret) || strings.Contains(n, secret[3:]) {
+					t.Errorf("notice leaked secret: %q", n)
+				}
+			}
+		})
 	}
 }

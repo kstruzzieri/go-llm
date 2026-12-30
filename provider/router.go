@@ -14,10 +14,13 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -529,6 +532,20 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 		}
 	}
 
+	// 6b. Self-review refusal gate after normal selection (including sticky
+	// hysteresis) so normal selection runs first without silently downgrading
+	// to a weaker candidate (#847).
+	if req.SelfReviewPolicy == SelfReviewRefuse && len(req.AuthorModels) > 0 {
+		if author, matched := r.matchesAuthorProfile(executable[0].profile, req.AuthorModels); matched {
+			return nil, &SelfReviewRefusedError{
+				Candidate: r.identityForProfile(executable[0].profile),
+				Author:    author,
+				UseCase:   req.UseCase,
+				Model:     req.Model,
+			}
+		}
+	}
+
 	// 7. Build RoutePlan with fallback chain.
 	var fallbacks []scoredCandidate
 	maxFb := r.defaultOpts.maxFallbacks
@@ -813,37 +830,61 @@ func parseModelSelector(selector string) (ModelKey, bool) {
 // Route() joins them into ErrNoViableCandidate when the route fails.
 func (r *Router) resolveCandidates(ctx context.Context, req RoutingRequest) ([]*ModelProfile, []error, error) {
 	if req.Model == "" {
-		return r.recommendWithToolCallResolution(ctx, RecommendOpts{
+		return r.recommendWithToolCallResolutionForRequest(ctx, RecommendOpts{
 			AvailableRAM:       r.availableRAM,
 			PreferWarm:         req.PreferWarm,
 			RestrictToProvider: req.Provider, // empty == unrestricted
-		}, req.RequiredCaps)
+		}, req)
 	}
 
-	if key, ok := parseModelSelector(req.Model); ok {
+	return r.resolveSelectorCandidates(ctx, req, req.Model, req.Provider)
+}
+
+// resolveSelectorCandidates shares the pre-lookup refusal and capability
+// checks between direct selection and each strict review chain entry.
+func (r *Router) resolveSelectorCandidates(ctx context.Context, req RoutingRequest, selector, scope string) ([]*ModelProfile, []error, error) {
+	key, qualified := parseModelSelector(selector)
+	if !qualified && scope != "" {
+		key, qualified = ModelKey{Provider: scope, Model: selector}, true
+	}
+	if qualified {
+		if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
+			return nil, nil, refusal
+		}
 		profile, err := r.registry.Lookup(ctx, key)
 		if err != nil {
 			return nil, nil, err
 		}
-		resolved, diags := r.registry.EnsureToolCallResolved(ctx, []*ModelProfile{profile}, req.RequiredCaps)
+		resolved, diags := r.ensureToolCallResolvedForRequest(ctx, []*ModelProfile{profile}, req)
 		return resolved, diags, nil
 	}
-
-	if req.Provider != "" {
-		key := ModelKey{Provider: req.Provider, Model: req.Model}
-		profile, err := r.registry.Lookup(ctx, key)
-		if err != nil {
-			return nil, nil, err
-		}
-		resolved, diags := r.registry.EnsureToolCallResolved(ctx, []*ModelProfile{profile}, req.RequiredCaps)
-		return resolved, diags, nil
+	if profiles, err := r.strictReviewCandidates(ctx, req, "", selector); profiles != nil || err != nil {
+		return profiles, nil, err
 	}
-	profiles, err := r.registry.LookupAny(ctx, req.Model)
+	profiles, err := r.registry.LookupAny(ctx, selector)
 	if err != nil {
 		return nil, nil, err
 	}
-	resolved, diags := r.registry.EnsureToolCallResolved(ctx, profiles, req.RequiredCaps)
+	resolved, diags := r.ensureToolCallResolvedForRequest(ctx, profiles, req)
 	return resolved, diags, nil
+}
+
+func (r *Router) ensureToolCallResolvedForRequest(ctx context.Context, profiles []*ModelProfile, req RoutingRequest) ([]*ModelProfile, []error) {
+	if req.SelfReviewPolicy != SelfReviewRefuse || len(req.AuthorModels) == 0 {
+		return r.registry.EnsureToolCallResolved(ctx, profiles, req.RequiredCaps)
+	}
+	skipAuthor := func(p *ModelProfile) bool {
+		_, matched := r.matchesAuthorProfile(p, req.AuthorModels)
+		return matched
+	}
+	resolved, diagAt := r.registry.ensureToolCallResolvedSkipping(ctx, profiles, req.RequiredCaps, skipAuthor)
+	var diags []error
+	for _, d := range diagAt {
+		if d != nil {
+			diags = append(diags, d)
+		}
+	}
+	return resolved, diags
 }
 
 // joinNoViableCandidate wraps ErrNoViableCandidate with probe diagnostics
@@ -864,7 +905,59 @@ func capabilityResolutionTerminalError(diags []error) error {
 	return nil
 }
 
-// recommendWithToolCallResolution runs ModelRegistry.Recommend for the
+// strictReviewCandidates avoids discovery for a recommendation or bare
+// selector that can select an author. Score the valid local profiles through
+// the usual gates, including sticky selection. If an author has no usable
+// profile, refuse conservatively instead of dropping it from the ranking.
+// A nil slice and nil error leave normal discovery in charge.
+func (r *Router) strictReviewCandidates(ctx context.Context, req RoutingRequest, scope, model string) ([]*ModelProfile, error) {
+	if req.SelfReviewPolicy != SelfReviewRefuse || len(req.AuthorModels) == 0 {
+		return nil, nil
+	}
+	var providers []Provider
+	if model != "" {
+		var err error
+		providers, err = r.registry.providers.ProvidersForModel(model)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		providers = r.registry.providers.All()
+	}
+	eligible := make(map[string]bool)
+	for _, p := range providers {
+		if scope != "" && p.Name() != scope {
+			continue
+		}
+		if _, err := r.registry.bindMetaPurpose(ctx, DestinationPurposeModelRefresh, p.Name()); err == nil {
+			eligible[p.Name()] = true
+		}
+	}
+	cached := r.registry.cachedReviewProfiles(eligible, model)
+	for _, name := range slices.Sorted(maps.Keys(eligible)) {
+		for _, author := range req.AuthorModels {
+			key := ModelKey{Provider: name, Model: cmp.Or(model, author.Key.Model, author.Model)}
+			if cached[key] != nil || !SameModelIdentity(r.registry.IdentityFor(key, ""), author) {
+				continue
+			}
+			if refusal := r.preLookupSelfReviewRefusal(ctx, key, req); refusal != nil {
+				return nil, refusal
+			}
+		}
+	}
+	// Also consider digest aliases. When every cached author is already
+	// ruled out (e.g. by a breaker), allow normal reviewer discovery.
+	for _, p := range cached {
+		if r.preLookupSelfReviewRefusal(ctx, p.Key, req) != nil {
+			profiles := slices.Collect(maps.Values(cached))
+			sortProfiles(profiles)
+			return profiles, nil
+		}
+	}
+	return nil, nil
+}
+
+// recommendWithToolCallResolutionForRequest runs ModelRegistry.Recommend for the
 // given required caps, lazily resolving tool_call when possible. Recommend
 // filters by caps BEFORE the router sees candidates, which would silently
 // drop probe-resolvable models — so when resolution is wired and tool_call
@@ -886,7 +979,11 @@ func capabilityResolutionTerminalError(diags []error) error {
 // the bounded-eager preflight (Task 9) keeps this path rare.
 // Transient-error models re-probe on every route with no backoff —
 // deliberate; add a backoff seam here if it bites.
-func (r *Router) recommendWithToolCallResolution(ctx context.Context, opts RecommendOpts, reqCaps Capability) ([]*ModelProfile, []error, error) {
+func (r *Router) recommendWithToolCallResolutionForRequest(ctx context.Context, opts RecommendOpts, req RoutingRequest) ([]*ModelProfile, []error, error) {
+	if profiles, err := r.strictReviewCandidates(ctx, req, opts.RestrictToProvider, ""); profiles != nil || err != nil {
+		return profiles, nil, err
+	}
+	reqCaps := req.RequiredCaps
 	if !r.registry.canResolveToolCall() || !reqCaps.Has(CapToolCall) {
 		opts.RequiredCaps = reqCaps
 		profiles, err := r.registry.Recommend(ctx, opts)
@@ -897,14 +994,91 @@ func (r *Router) recommendWithToolCallResolution(ctx context.Context, opts Recom
 	if err != nil {
 		return nil, nil, err
 	}
-	candidates, diags := r.registry.EnsureToolCallResolved(ctx, candidates, reqCaps)
+	candidates, diags := r.ensureToolCallResolvedForRequest(ctx, candidates, req)
 	filtered := make([]*ModelProfile, 0, len(candidates))
 	for _, p := range candidates {
-		if p.Caps.Has(CapToolCall) {
+		evalProfile := r.withSkippedAuthorToolCallIfApplicable(ctx, p, req)
+		if evalProfile.Caps.Has(CapToolCall) {
 			filtered = append(filtered, p)
 		}
 	}
 	return filtered, diags, nil
+}
+
+func (r *Router) identityForProfile(p *ModelProfile) ModelIdentity {
+	if p == nil {
+		return ModelIdentity{}
+	}
+	return r.registry.IdentityFor(p.Key, p.Digest)
+}
+
+func (r *Router) matchesAuthorProfile(p *ModelProfile, authors []ModelIdentity) (ModelIdentity, bool) {
+	if p == nil || len(authors) == 0 {
+		return ModelIdentity{}, false
+	}
+	return MatchModelIdentity(r.identityForProfile(p), authors)
+}
+
+// withSkippedAuthorToolCallIfApplicable returns a shallow copy of p with
+// CapToolCall set when SelfReviewRefuse skipped live probing for an unresolved
+// authoring model whose tool_call verdict is not already settled no/cooldown.
+// This ensures normal selection evaluates the authoring model fairly rather
+// than dropping it and silently downgrading to a fallback candidate (#847).
+func (r *Router) withSkippedAuthorToolCallIfApplicable(ctx context.Context, p *ModelProfile, req RoutingRequest) *ModelProfile {
+	if p == nil || req.SelfReviewPolicy != SelfReviewRefuse || len(req.AuthorModels) == 0 {
+		return p
+	}
+	if !req.RequiredCaps.Has(CapToolCall) || p.Caps.Has(CapToolCall) || !r.registry.canResolveToolCall() {
+		return p
+	}
+	if _, matched := r.matchesAuthorProfile(p, req.AuthorModels); !matched {
+		return p
+	}
+	if r.registry.toolCallSettledNoWithoutProbe(ctx, p.Key, p.Digest) {
+		return p
+	}
+	cp := *p
+	cp.Caps |= CapToolCall
+	return &cp
+}
+
+func (r *Router) isBreakerBlockingNow(provider string) bool {
+	r.mu.RLock()
+	cb, ok := r.breakers[provider]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	info := cb.Info()
+	switch info.State {
+	case BreakerHalfOpen:
+		return true
+	case BreakerOpen:
+		return time.Now().Before(info.RecoverAt)
+	default:
+		return false
+	}
+}
+
+func (r *Router) preLookupSelfReviewRefusal(ctx context.Context, key ModelKey, req RoutingRequest) *SelfReviewRefusedError {
+	if req.SelfReviewPolicy != SelfReviewRefuse || len(req.AuthorModels) == 0 {
+		return nil
+	}
+	candID := r.registry.IdentityFor(key, "")
+	author, matched := MatchModelIdentity(candID, req.AuthorModels)
+	if !matched {
+		return nil
+	}
+	if r.registry.canEliminateAuthorStatically(ctx, key, req, r.availableRAM, r.tokenBudget, r.isBreakerBlockingNow(key.Provider)) {
+		return nil
+	}
+	return &SelfReviewRefusedError{
+		Candidate: candID,
+		Author:    author,
+		UseCase:   req.UseCase,
+		Chain:     slices.Clone(req.PreferredChain),
+		Model:     req.Model,
+	}
 }
 
 // scoreAll evaluates all candidates against the routing request, applying
@@ -919,7 +1093,7 @@ func (r *Router) recommendWithToolCallResolution(ctx context.Context, opts Recom
 //     read, otherwise the same neutral-feedback baseline)
 //   - scoreWithoutFeedback (neutral feedbackScore=0.5 with the pre-PR3
 //     feedback denominator preserved)
-func (r *Router) scoreAll(_ context.Context, candidates []*ModelProfile, req RoutingRequest, snap *feedbackSnapshot) []scoredCandidate {
+func (r *Router) scoreAll(ctx context.Context, candidates []*ModelProfile, req RoutingRequest, snap *feedbackSnapshot) []scoredCandidate {
 	selectActive := r.selectionActiveSignals(snap)
 	deltaActive := r.deltaActiveSignals(snap)
 	baseActive := r.baseActiveSignals()
@@ -936,13 +1110,15 @@ func (r *Router) scoreAll(_ context.Context, candidates []*ModelProfile, req Rou
 			continue
 		}
 
+		evalProfile := r.withSkippedAuthorToolCallIfApplicable(ctx, profile, req)
+
 		// Budget validation.
-		budget := r.tokenBudget.Validate(req, profile)
+		budget := r.tokenBudget.Validate(req, evalProfile)
 
 		// Score the candidate.
 		breaker := r.getOrCreateBreaker(profile.Key.Provider)
 		cf := snap.lookup(FeedbackKey{Provider: profile.Key.Provider, Model: profile.Key.Model, UseCase: req.UseCase})
-		bd := scoreCandidate(profile, req, budget, r.warmth, cf, breaker)
+		bd := scoreCandidate(evalProfile, req, budget, r.warmth, cf, breaker)
 
 		// Compute the three weighted score flavors.
 		neutralBD := scoreBreakdownWithNeutralFeedback(bd)
@@ -1203,15 +1379,17 @@ func (r *Router) buildPlan(winner scoredCandidate, fallbacks []scoredCandidate, 
 
 	planReq := req
 	planReq.Options = mergeModelDefaults(req.Options, r.modelDefaults[winner.profile.Key])
+	_, winnerSelfReview := r.matchesAuthorProfile(winner.profile, req.AuthorModels)
 	plan := &RoutePlan{
-		Kind:     inferRouteKind(req),
-		Provider: prov,
-		Model:    winner.profile.Key.Model,
-		Profile:  winner.profile,
-		Request:  planReq,
-		Score:    winner.score,
-		Budget:   winner.budget,
-		Reason:   buildReason(winner),
+		Kind:       inferRouteKind(req),
+		Provider:   prov,
+		Model:      winner.profile.Key.Model,
+		Profile:    winner.profile,
+		Request:    planReq,
+		Score:      winner.score,
+		Budget:     winner.budget,
+		Reason:     buildReason(winner),
+		SelfReview: winnerSelfReview,
 	}
 	plan.SetWasSticky(wasSticky)
 	plan.SetRecorder(r)
@@ -1248,23 +1426,39 @@ func (r *Router) buildPlan(winner scoredCandidate, fallbacks []scoredCandidate, 
 		plan.setFeedbackStatus(snap.status)
 	}
 
-	// Build fallback chain.
+	// Build fallback chain. Under SelfReviewRefuse, truncate at the first
+	// fallback matching AuthorModels and record refusedFallback so execution
+	// fails closed instead of silently downgrading past the authoring fallback
+	// to a lower-tier candidate (#847).
 	for _, fb := range fallbacks {
 		fbProv, fbErr := r.providers.Resolve(fb.profile.Key)
 		if fbErr != nil {
 			continue // skip unresolvable fallbacks
 		}
+		fbAuthor, fbSelfReview := r.matchesAuthorProfile(fb.profile, req.AuthorModels)
+		if req.SelfReviewPolicy == SelfReviewRefuse && fbSelfReview {
+			plan.refusedFallback = &SelfReviewRefusedError{
+				Candidate:     r.identityForProfile(fb.profile),
+				Author:        fbAuthor,
+				UseCase:       req.UseCase,
+				Chain:         slices.Clone(req.PreferredChain),
+				Model:         req.Model,
+				AfterFallback: true,
+			}
+			break
+		}
 		fbReq := req
 		fbReq.Options = mergeModelDefaults(req.Options, r.modelDefaults[fb.profile.Key])
 		fbPlan := RoutePlan{
-			Kind:     plan.Kind,
-			Provider: fbProv,
-			Model:    fb.profile.Key.Model,
-			Profile:  fb.profile,
-			Request:  fbReq,
-			Score:    fb.score,
-			Budget:   fb.budget,
-			Reason:   buildReason(fb),
+			Kind:       plan.Kind,
+			Provider:   fbProv,
+			Model:      fb.profile.Key.Model,
+			Profile:    fb.profile,
+			Request:    fbReq,
+			Score:      fb.score,
+			Budget:     fb.budget,
+			Reason:     buildReason(fb),
+			SelfReview: fbSelfReview,
 		}
 		plan.Fallbacks = append(plan.Fallbacks, fbPlan)
 	}

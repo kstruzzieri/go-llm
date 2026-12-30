@@ -68,6 +68,7 @@ func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 	// Pinning the known openers makes losing one as loud as adding one. A new
 	// opener that calls EnableWAL needs no entry.
 	for _, f := range []string{
+		"cmd/golem/checkpoint_store.go",
 		"cmd/golem/feedback.go",
 		"cmd/golem/session.go",
 		"mcp/server.go",
@@ -331,9 +332,20 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// Golem audit resolves its literal path once (#891 Part B).
 		{"cmd/golem/audit_store.go", "withAuditStore", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withAuditTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/golem/audit_store.go", "withAuditTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// Golem checkpoint writer resolves once upfront and secures its resolved Disk (#931).
+		{"cmd/golem/checkpoint_store.go", "openCheckpointStoreAt", resolveOpen, reresolve},
+		{"cmd/golem/checkpoint_store.go", "checkpointStore.secure", []string{"memory.SecureResolvedDBFiles"}, reresolve},
+		// Golem opt-in decision ledger resolves once upfront and secures its resolved Disk (ADR 0005).
+		{"cmd/golem/decision_ledger_store.go", "openDecisionLedgerLocked", resolveOpen, reresolve},
 		// Golem checkpoint snapshot peek/browse resolves its literal path once (#944).
 		{"cmd/golem/checkpoint_store.go", "withCheckpointSnapshot", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withCheckpointSnapshotTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/golem/checkpoint_store.go", "withCheckpointSnapshotTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// Golem session runtime, fingerprint shared store, and index writer secure their opened Disk (#931).
+		{"golem/session.go", "Runtime.threadStore", []string{"memory.OpenHardenedDBDisk", "memory.SecureResolvedDBFiles"}, reresolve},
+		{"golem/session.go", "Runtime.secureThreadStore", []string{"memory.SecureResolvedDBFiles"}, reresolve},
+		{"fingerprint/shared.go", "openSharedFile", []string{"memory.OpenHardenedDBDisk", "memory.SecureResolvedDBFiles"}, reresolve},
+		{"fingerprint/shared.go", "securingStore.secure", []string{"memory.SecureResolvedDBFiles"}, reresolve},
+		{"cmd/golem/index.go", "chmodIndexStoreDBFiles", []string{"sqlitedsn.MainFile", "memory.SecureResolvedDBFiles"}, reresolve},
 		// Workbench Runs receipt ledger resolves its literal path once (#937).
 		{"internal/runview/receipts.go", "Reader.scanReceiptLedger", []string{"sqlitedsn.ResolveTarget", "os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		// Its scan closure only hands disk to auditMemoryRecords; refsIn reads

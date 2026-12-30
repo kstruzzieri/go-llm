@@ -159,6 +159,9 @@ func (s *replSession) resumeSession(ctx context.Context, id string) (_ sessionIn
 	if err := s.renewCanary(); err != nil {
 		return sessionInfo{}, true, err
 	}
+	// Revoke only on success (#341 D8), while the outgoing session still
+	// owns these grants for the signed decision ledger.
+	s.grants.clear()
 	// Agent-memory tools close over this object, so retain its address.
 	*s.session = candidate
 	return info, true, nil

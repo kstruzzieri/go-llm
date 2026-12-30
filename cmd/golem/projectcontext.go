@@ -17,7 +17,7 @@ import (
 // including a forged, partial, or case-varied open marker that does not match
 // the full open constant verbatim. One regex serves both blocks so a project
 // file cannot forge a Git boundary and a branch name cannot forge a project one.
-var fenceSentinel = regexp.MustCompile(`(?i)(<<<|>>>)(PROJECT_CONTEXT|GIT_CONTEXT)`)
+var fenceSentinel = regexp.MustCompile(`(?i)(<<<|>>>)(PROJECT_CONTEXT|GIT_CONTEXT|WORKSPACE_SKILL)`)
 
 // configDirBase resolves the per-user config base ($XDG_CONFIG_HOME if absolute,
 // else $HOME/.config). A relative XDG_CONFIG_HOME is ignored; a relative or
@@ -93,6 +93,17 @@ const projectContextMaxBytes = 16 * 1024
 
 const projectContextLoadTimeout = 2 * time.Second
 
+// projectContextSnapshot holds the complete discovered project-context
+// document set alongside workspace Agent Skills and any skill diagnostics.
+type projectContextSnapshot struct {
+	docs            []projectcontext.Document
+	skills          []projectcontext.Skill
+	skillCollisions []skillCollision
+	skillIssues     []skillIssue
+	invalidSkills   map[string]skillIssue
+	skillsRootIssue *skillIssue
+}
+
 // loadProjectContextDocs discovers the bounded project-context documents for
 // the workspace at root plus the per-user global config dir. Exact consent needs
 // the complete candidate set, so config discovery and selected-file reads are strict.
@@ -111,4 +122,38 @@ func loadProjectContextDocs(ctx context.Context, root string, getenv func(string
 		Strict:   true,
 	}
 	return loader.Load(ctx)
+}
+
+// loadProjectContextSnapshot discovers project-context documents and immediate
+// workspace Agent Skills under one cooperative deadline so /trust binds both.
+func loadProjectContextSnapshot(ctx context.Context, root string, getenv func(string) string) (projectContextSnapshot, error) {
+	base, err := configDirBase(getenv)
+	if err != nil {
+		return projectContextSnapshot{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, projectContextLoadTimeout)
+	defer cancel()
+	loader := &projectcontext.Loader{
+		WorkspaceRoot: root,
+		GlobalDir:     filepath.Join(base, "golem"),
+		MaxBytes:      projectContextMaxBytes,
+		Strict:        true,
+	}
+	docs, err := loader.Load(ctx)
+	if err != nil {
+		return projectContextSnapshot{}, err
+	}
+	rawSkills, rawProblems, err := projectcontext.LoadSkills(ctx, root)
+	if err != nil {
+		return projectContextSnapshot{}, err
+	}
+	skills, collisions, issues, invalid, rootIssue := partitionWorkspaceSkills(rawSkills, rawProblems)
+	return projectContextSnapshot{
+		docs:            docs,
+		skills:          skills,
+		skillCollisions: collisions,
+		skillIssues:     issues,
+		invalidSkills:   invalid,
+		skillsRootIssue: rootIssue,
+	}, nil
 }

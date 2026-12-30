@@ -76,4 +76,21 @@ func TestCommandTrustNamesTheRule(t *testing.T) {
 		err.Error() != "path parent: lstat "+filepath.Dir(missing)+": no such file or directory" {
 		t.Errorf("missing parent: err = %v, rule %+v", err, ce)
 	}
+	dir := realTempDir(t)
+	realSub := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(dir, "link")
+	if err := os.Symlink(realSub, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	err = validateCommandPermissions(filepath.Join(linkParent, "cmd"), ownedFileInfo{mode: 0o700, uid: uint32(os.Geteuid())})
+	if !errors.As(err, &ce) || ce.Rule != "each folder above command must be a real folder, not a link" ||
+		err.Error() != "path parents must be non-symlink directories" {
+		t.Errorf("symlink parent: err = %v, rule %+v", err, ce)
+	}
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		t.Errorf("symlink parent: %T gained an Unwrap", err)
+	}
 }

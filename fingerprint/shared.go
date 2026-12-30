@@ -134,14 +134,14 @@ func openSharedFile(ctx context.Context, getenv func(string) string, root string
 			return nil, err
 		}
 	}
-	db, err := memory.OpenHardenedDB(ctx, path)
+	db, disk, err := memory.OpenHardenedDBDisk(ctx, path)
 	if err != nil {
 		return nil, err
 	}
 	store, err := NewStore(ctx, db)
 	if err != nil {
 		_ = db.Close()
-		_ = memory.SecureDBFiles(path) // best-effort: failed migrations may leave loose sidecars
+		_ = memory.SecureResolvedDBFiles(disk) // best-effort: failed migrations may leave loose sidecars
 		return nil, err
 	}
 	pruneErr := store.Prune(ctx, time.Now())
@@ -150,13 +150,13 @@ func openSharedFile(ctx context.Context, getenv func(string) string, root string
 	if warning != "" {
 		cause = pruneErr
 	}
-	if err := memory.SecureDBFiles(path); err != nil { // migrations and the prune may create -wal/-shm
+	if err := memory.SecureResolvedDBFiles(disk); err != nil { // migrations and the prune may create -wal/-shm
 		_ = db.Close()
 		return nil, err
 	}
 	return &SharedStore{
 		status: StoreFile, warning: warning, cause: cause, db: db, sqlite: store,
-		secured: &securingStore{SQLiteStore: store, path: path},
+		secured: &securingStore{SQLiteStore: store, path: disk},
 	}, nil
 }
 
@@ -245,7 +245,7 @@ type securingStore struct {
 	path string
 }
 
-func (s *securingStore) secure() { _ = memory.SecureDBFiles(s.path) } // best-effort: a loosened sidecar is worse than a surfaced write error
+func (s *securingStore) secure() { _ = memory.SecureResolvedDBFiles(s.path) } // best-effort: a loosened sidecar is worse than a surfaced write error
 
 func (s *securingStore) AppendEvidence(ctx context.Context, rows ...EvidenceRow) error {
 	defer s.secure()
