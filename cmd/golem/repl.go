@@ -20,6 +20,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/analysis"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/conversation"
@@ -55,6 +56,7 @@ type replSession struct {
 	recipes             map[string]recipe.Recipe
 	recipeHint          *recipeInvocationHint
 	recipeExec          *recipeExecutionHint
+	recipeCriteria      []recipe.Criterion
 	skillInvoke         *skillInvocation
 	secretMatcher       func(string) bool
 	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
@@ -299,6 +301,9 @@ type replSession struct {
 	// reviewIntent holds only the pre-mention goal of the most recent turn
 	// with checkpointed edits. lastGoal can contain unrelated chat or file data.
 	reviewIntent string
+	// reviewCriteria holds the screened acceptance criteria from the most recent
+	// recipe turn with checkpointed edits, sharing reviewIntent's lifecycle.
+	reviewCriteria []analysis.ReviewCriterion
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -426,11 +431,13 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		rawLine := line
 		var hint *recipeInvocationHint
 		var execHint *recipeExecutionHint
+		var criteria []recipe.Criterion
 		var skillInv *skillInvocation
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
 			execHint, sess.recipeExec = sess.recipeExec, nil
+			criteria, sess.recipeCriteria = sess.recipeCriteria, nil
 			skillInv, sess.skillInvoke = sess.skillInvoke, nil
 			if err := sess.consentNotShown; err != nil {
 				return err
@@ -503,6 +510,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			recipeHint:      hint,
 			recipeExec:      execHint,
 			reviewIntent:    mentionInput,
+			reviewCriteria:  criteria,
 			foreignExposure: expanded.ForeignExposure,
 		}
 		recordLine := line
@@ -820,6 +828,7 @@ type turnRunOptions struct {
 	escalation            *escalationTurnOptions
 	reviewRun             bool
 	reviewIntent          string
+	reviewCriteria        []recipe.Criterion
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -1226,8 +1235,10 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// failed. Never retain a blocked goal or replace intent on a chat turn.
 	if savedCP.Files > 0 {
 		sess.reviewIntent = ""
+		sess.reviewCriteria = nil
 		if !sensitiveBlock && !canaryBlock {
 			sess.reviewIntent = screenReviewIntent(sess, opts.reviewIntent)
+			sess.reviewCriteria = screenReviewCriteria(sess, opts.reviewCriteria)
 		}
 	}
 	var sessionSaveErr error
@@ -1516,6 +1527,7 @@ func lastRoutedModel(res agent.Result) string {
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
 	sess.recipeExec = nil
+	sess.recipeCriteria = nil
 	sess.skillInvoke = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
@@ -1556,7 +1568,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
 		if sess.session == nil {
 			sess.changes.reset()
 			sess.resetAuthorState()
@@ -1582,7 +1594,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
 		if sess.session == nil {
 			sess.changes.reset()
 			sess.resetAuthorState()
@@ -1641,7 +1653,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			sess.pressure = nil
 			sess.advisory = nil
-			sess.recentFailures, sess.lastGoal, sess.reviewIntent = nil, "", ""
+			sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
 			sess.changes.reset()
 			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())

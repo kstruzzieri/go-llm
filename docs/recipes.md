@@ -34,7 +34,7 @@ func loadReviewChange() (recipe.Recipe, error) {
 }
 ```
 
-## Version 1 format
+## Version 1 and version 2 formats
 
 A complete version 1 document looks like this:
 
@@ -53,9 +53,29 @@ A complete version 1 document looks like this:
 }
 ```
 
+Version 2 (`recipe.CurrentVersion == 2`) adds an optional top-level `"criteria"`
+array of acceptance criteria evaluated during `/review` (matching
+`agentflow.Criterion`'s `id`/`text` JSON shape):
+
+```json
+{
+  "version": 2,
+  "name": "implement-feature",
+  "description": "Implement a scoped feature with acceptance checks.",
+  "goal": "Implement {{inputs.target}}.",
+  "inputs": [
+    {"name": "target", "description": "Package or feature to implement"}
+  ],
+  "criteria": [
+    {"id": "ac-1", "text": "Adds unit tests covering {{inputs.target}}."},
+    {"id": "ac-2", "text": "Wraps returned errors with package and operation."}
+  ]
+}
+```
+
 | Field | Required | Meaning |
 |---|---:|---|
-| `version` | yes | Integer `1`. This versions the format; Git can version recipe content. |
+| `version` | yes | Integer `1` or `2`. This versions the format; Git can version recipe content. |
 | `name` | yes | Identity matching `[a-z][a-z0-9_-]*`, without a leading slash. |
 | `description` | yes | Nonblank task description for consumers such as help listings. |
 | `goal` | yes | Nonblank template-bearing text. Markdown and workflow instructions remain prose. |
@@ -64,6 +84,7 @@ A complete version 1 document looks like this:
 | `model_hint` | no | Advisory routing key. Omitted or `null` means no hint. |
 | `read_only` | no | Boolean execution hint. When `true`, Golem narrows that turn to read-only inspection tools even in a write-enabled REPL session and leaves the session's previous mode intact afterward. Default `false`. |
 | `max_steps` | no | Integer turn step ceiling (`0` to `200`). Omitted, `null`, or `0` inherits the session's step limit. Bounded by an explicit CLI `-max-steps` ceiling when set. |
+| `criteria` | no (v2 only) | Ordered acceptance criteria (`[{"id": "...", "text": "..."}]`). Rejected unconditionally in version 1 (including `null` and `[]`). Omitted, `null`, and `[]` in version 2 all mean no criteria. |
 
 Each input has a required `name` matching `[a-z][a-z0-9_]*`; names must be
 unique. Its `description` is optional literal text. A missing or `null`
@@ -74,6 +95,14 @@ Missing or `null` optional string fields decode to an empty string. Missing or
 `null` required metadata fails validation, and a `null` input-array element
 fails its indexed input-name validation.
 
+In version 2, each entry in `criteria` must be a JSON object with exactly two
+string keys, `id` and `text` (`id` and `text` are rejected outside
+`criteria[*]`). Each `id` must be nonblank, unique after whitespace trimming,
+and free of Unicode control (`Cc`) and format (`Cf`) characters (including bidi
+overrides and zero-width joiners). Each `text` must be nonblank and is
+template-bearing (`{{inputs.name}}`) under the same rules as `goal` and
+`context`; authored prose such as newlines and tabs is preserved.
+
 A present `model_hint` contains exactly one nonblank `role` or `use_case`.
 Unicode control (`Cc`) and format (`Cf`) characters, including bidi overrides
 and zero-width joiners, are rejected in hints. Other spelling, case, and
@@ -83,9 +112,10 @@ a caller may ignore it. A role is only a configured role key and a use case is
 only a configured use-case key;
 neither selects a provider, endpoint, or model directly.
 
-Version 1 has a closed schema. `$schema`, `provider`, `model`, `endpoint`,
-`tools`, `permissions`, `system`, `commands`, `steps`, `includes`, and other
-unknown fields are rejected. `$schema` is not accepted in version 1.
+Both version 1 and version 2 have closed schemas. `$schema`, `provider`,
+`model`, `endpoint`, `tools`, `permissions`, `system`, `commands`, `steps`,
+`includes`, and other unknown fields are rejected. `$schema` is not accepted in
+version 1 or version 2.
 
 ## Decoding rules
 
@@ -104,19 +134,26 @@ unpaired surrogate with U+FFFD; accepted decoded strings are otherwise
 preserved exactly. Trimming is used only to decide whether required text and
 hints are blank. `Parse` and `Load` return a zero `Recipe` on every error. I/O and JSON
 errors are wrapped, so callers can use `errors.Is` and `errors.As`; diagnostics
-do not include goal, context, or default values. Containers in any scalar field
-are rejected before their contents are inspected. Only `inputs` arrays, their object entries, and `model_hint` objects
-are supported containers.
+do not include goal, context, default, or criterion text values. Containers in
+any scalar field are rejected before their contents are inspected. Only `inputs`
+arrays and their object entries, `model_hint` objects, and (in version 2)
+`criteria` arrays and their object entries are supported containers. Non-array
+`criteria` values and non-object `criteria` elements fail cleanly before nested
+contents reach diagnostics.
 
 ## Template expansion
 
-Only `goal` and `context` are template-bearing. Descriptions and defaults are
-literal data. `Parse` and `Load` validate the format; `ValidateTemplates`
-checks active references without requiring input values. `Expand` validates
-metadata, supplied input names and UTF-8, required/default binding, and both
-templates, returning `(goal, context, error)`. Both strings are empty on every
-error. Its positive `maxBytes` limit bounds their combined expanded bytes;
+Only `goal`, `context`, and version 2 `criteria[*].text` are template-bearing.
+Descriptions, defaults, and criterion `id` values are literal data. `Parse` and
+`Load` validate the format; `ValidateTemplates` checks active references across
+`goal`, `context`, and all criteria without requiring input values. `ExpandAll`
+validates metadata, supplied input names and UTF-8, required/default binding,
+and all templates, returning `(Expanded{Goal, Context, Criteria}, error)` with
+a zero `Expanded` on every error. Its positive `maxBytes` limit bounds the
+combined expanded bytes across `goal`, `context`, and all `criteria[*].text`;
 checked appends reject overflow before allocating an oversized expansion.
+`Expand` preserves its `(goal, context, error)` signature and delegates to
+`ExpandAll`.
 
 A reference is exactly `{{inputs.name}}`, where `name` is a declared,
 case-sensitive input name matching `[a-z][a-z0-9_]*`. It contains no whitespace.
@@ -199,9 +236,20 @@ grant new authority. Likewise, `read_only: true` narrows only that turn's
 toolset to read-only inspection tools (preserving the session's write/exec mode
 for subsequent turns), and a positive `max_steps` sets that turn's step ceiling
 without requiring CLI `-max-steps` (capped by `-max-steps` when explicitly
-supplied, and by `recipe.MaxStepsLimit` = 200). Golem Workbench projects
-`read_only` and `max_steps` alongside other safe recipe metadata without
-exposing `goal`, `context`, or input `default` values.
+supplied, and by `recipe.MaxStepsLimit` = 200). Golem Workbench projects `read_only` and `max_steps` alongside other safe recipe
+metadata without exposing `goal`, `context`, input `default` values, or
+version 2 criterion `text`.
+
+When a version 2 recipe with `criteria` runs in the REPL and produces
+checkpointed file edits, Golem screens the expanded criteria under the same
+configured-secret and `secretscan` policy as `reviewIntent` (re-checked against
+the active profile at `/review` time, and cleared on `/clear`, `/new`,
+successful `/resume`, or any subsequent editing turn). Running `/review`
+(including `--with <consultant>`) fences those active criteria into the review
+prompt, requires a closed-enum outcome (`met`, `not_met`, or `cannot_tell`) and
+evidence for every requested ID, never folds `cannot_tell` into `met` or
+`approve` (`not_met` blocks, `cannot_tell` yields `needs_human`), and reports
+one line per criterion.
 
 `/recipes` lists the directory and valid commands sorted by name, with positional
 usage and descriptions. `/help` appends those same command entries. Unknown

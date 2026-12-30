@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	// CurrentVersion is the supported recipe format version.
-	CurrentVersion = 1
+	// CurrentVersion is the newest supported recipe format version.
+	CurrentVersion = 2
 	// MaxBytes is the largest recipe document Parse accepts.
 	MaxBytes = 64 * 1024
 	// MaxStepsLimit is the largest turn step ceiling a recipe may declare.
@@ -24,15 +24,23 @@ const (
 
 // Recipe is a reusable prompt bundle.
 type Recipe struct {
-	Version     int        `json:"version"`
-	Name        string     `json:"name"`
-	Description string     `json:"description"`
-	Goal        string     `json:"goal"`
-	Context     string     `json:"context"`
-	Inputs      []Input    `json:"inputs"`
-	ModelHint   *ModelHint `json:"model_hint"`
-	ReadOnly    bool       `json:"read_only,omitempty"`
-	MaxSteps    int        `json:"max_steps,omitempty"`
+	Version     int         `json:"version"`
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Goal        string      `json:"goal"`
+	Context     string      `json:"context"`
+	Inputs      []Input     `json:"inputs"`
+	ModelHint   *ModelHint  `json:"model_hint"`
+	ReadOnly    bool        `json:"read_only,omitempty"`
+	MaxSteps    int         `json:"max_steps,omitempty"`
+	Criteria    []Criterion `json:"criteria,omitempty"`
+}
+
+// Criterion declares one acceptance criterion evaluated during code review.
+// Its id/text JSON shape matches agentflow.Criterion.
+type Criterion struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 // Input declares a value used by a recipe. A nil Default requires a caller
@@ -69,7 +77,8 @@ func parse(data []byte) (Recipe, error) {
 	if isEmptyDocument(data) {
 		return Recipe{}, fmt.Errorf("empty document")
 	}
-	if err := checkJSONKeys(data); err != nil {
+	hasCriteria, err := checkJSONKeys(data)
+	if err != nil {
 		return Recipe{}, err
 	}
 
@@ -80,14 +89,14 @@ func parse(data []byte) (Recipe, error) {
 		return Recipe{}, fmt.Errorf("decode: %w", err)
 	}
 	var trailing any
-	err := dec.Decode(&trailing)
+	err = dec.Decode(&trailing)
 	if err == nil {
 		return Recipe{}, fmt.Errorf("decode: extra value")
 	}
 	if !errors.Is(err, io.EOF) {
 		return Recipe{}, fmt.Errorf("decode trailing data: %w", err)
 	}
-	if err := validate(recipe); err != nil {
+	if err := validateWithKeyPresence(recipe, hasCriteria); err != nil {
 		return Recipe{}, err
 	}
 	return recipe, nil
@@ -156,8 +165,20 @@ func isEmptyDocument(data []byte) bool {
 	return true
 }
 
-func checkJSONKeys(data []byte) error {
-	type objectState struct {
+type jsonScope uint8
+
+const (
+	scopeRoot jsonScope = iota
+	scopeInputsArray
+	scopeInput
+	scopeModelHint
+	scopeCriteriaArray
+	scopeCriterion
+)
+
+func checkJSONKeys(data []byte) (bool, error) {
+	type containerState struct {
+		scope     jsonScope
 		keys      map[string]struct{}
 		key       string
 		expectKey bool
@@ -167,90 +188,142 @@ func checkJSONKeys(data []byte) error {
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return fmt.Errorf("decode: %w", err)
+		return false, fmt.Errorf("decode: %w", err)
 	}
 	if tok != json.Delim('{') {
-		return fmt.Errorf("root: must be an object")
+		return false, fmt.Errorf("root: must be an object")
 	}
 
-	stack := []*objectState{{keys: map[string]struct{}{}, expectKey: true}}
+	hasCriteria := false
+	stack := []*containerState{{scope: scopeRoot, keys: map[string]struct{}{}, expectKey: true}}
 	for len(stack) > 0 {
 		tok, err = dec.Token()
 		if err != nil {
-			return fmt.Errorf("decode: %w", err)
+			return false, fmt.Errorf("decode: %w", err)
 		}
+		top := stack[len(stack)-1]
 		if delimiter, ok := tok.(json.Delim); ok {
-			if top := stack[len(stack)-1]; top != nil && !top.expectKey && (delimiter == '{' || delimiter == '[') {
-				switch top.key {
-				case "inputs":
-					if delimiter != '[' {
-						return fmt.Errorf("inputs: must be an array")
-					}
-				case "model_hint":
-					if delimiter != '{' {
-						return fmt.Errorf("model_hint: must be an object")
-					}
-				default:
-					// Scalar fields must fail before nested contents reach diagnostics.
-					return fmt.Errorf("%s: must be a scalar value", top.key)
-				}
-			}
-			switch delimiter {
-			case '{':
-				stack = append(stack, &objectState{keys: map[string]struct{}{}, expectKey: true})
-			case '[':
-				if stack[len(stack)-1] == nil {
-					return fmt.Errorf("inputs: entries must be objects")
-				}
-				stack = append(stack, nil)
-			default:
+			if delimiter == '}' || delimiter == ']' {
 				stack = stack[:len(stack)-1]
-				if len(stack) > 0 && stack[len(stack)-1] != nil {
-					stack[len(stack)-1].expectKey = true
+				if len(stack) > 0 {
+					parent := stack[len(stack)-1]
+					if parent.scope != scopeInputsArray && parent.scope != scopeCriteriaArray {
+						parent.expectKey = true
+					}
 				}
+				continue
+			}
+
+			switch top.scope {
+			case scopeInputsArray:
+				if delimiter != '{' {
+					return false, fmt.Errorf("inputs: entries must be objects")
+				}
+				stack = append(stack, &containerState{scope: scopeInput, keys: map[string]struct{}{}, expectKey: true})
+			case scopeCriteriaArray:
+				if delimiter != '{' {
+					return false, fmt.Errorf("criteria: entries must be objects")
+				}
+				stack = append(stack, &containerState{scope: scopeCriterion, keys: map[string]struct{}{}, expectKey: true})
+			default:
+				if top.scope == scopeRoot {
+					switch top.key {
+					case "inputs":
+						if delimiter != '[' {
+							return false, fmt.Errorf("inputs: must be an array")
+						}
+						stack = append(stack, &containerState{scope: scopeInputsArray})
+						continue
+					case "model_hint":
+						if delimiter != '{' {
+							return false, fmt.Errorf("model_hint: must be an object")
+						}
+						stack = append(stack, &containerState{scope: scopeModelHint, keys: map[string]struct{}{}, expectKey: true})
+						continue
+					case "criteria":
+						if delimiter != '[' {
+							return false, fmt.Errorf("criteria: must be an array")
+						}
+						stack = append(stack, &containerState{scope: scopeCriteriaArray})
+						continue
+					}
+				}
+				// Scalar fields must fail before nested contents reach diagnostics.
+				return false, fmt.Errorf("%s: must be a scalar value", top.key)
 			}
 			continue
 		}
 
-		top := stack[len(stack)-1]
-		if top == nil {
+		if top.scope == scopeInputsArray {
 			continue
 		}
+		if top.scope == scopeCriteriaArray {
+			return false, fmt.Errorf("criteria: entries must be objects")
+		}
 		if !top.expectKey {
+			if top.scope == scopeRoot && top.key == "criteria" && tok != nil {
+				return false, fmt.Errorf("criteria: must be an array")
+			}
 			top.expectKey = true
 			continue
 		}
 		key, ok := tok.(string)
 		if !ok {
-			return fmt.Errorf("decode: object key is not a string")
+			return false, fmt.Errorf("decode: object key is not a string")
 		}
-		if !knownJSONKey(key) {
-			return fmt.Errorf("decode: json: unknown field %q", key)
+		if !knownJSONKey(top.scope, key) {
+			return false, fmt.Errorf("decode: json: unknown field %q", key)
 		}
 		if _, duplicate := top.keys[key]; duplicate {
-			return fmt.Errorf("duplicate key %q", key)
+			return false, fmt.Errorf("duplicate key %q", key)
 		}
 		top.keys[key] = struct{}{}
 		top.key = key
 		top.expectKey = false
+		if top.scope == scopeRoot && key == "criteria" {
+			hasCriteria = true
+		}
 	}
-	return nil
+	return hasCriteria, nil
 }
 
-func knownJSONKey(key string) bool {
-	switch key {
-	case "version", "name", "description", "goal", "context", "inputs", "model_hint",
-		"read_only", "max_steps",
-		"default", "role", "use_case":
-		return true
-	default:
-		return false
+func knownJSONKey(scope jsonScope, key string) bool {
+	switch scope {
+	case scopeRoot:
+		switch key {
+		case "version", "name", "description", "goal", "context", "inputs", "model_hint",
+			"read_only", "max_steps", "criteria":
+			return true
+		}
+	case scopeInput:
+		switch key {
+		case "name", "description", "default":
+			return true
+		}
+	case scopeModelHint:
+		switch key {
+		case "role", "use_case":
+			return true
+		}
+	case scopeCriterion:
+		switch key {
+		case "id", "text":
+			return true
+		}
 	}
+	return false
 }
 
 func validate(recipe Recipe) error {
-	if recipe.Version != CurrentVersion {
-		return fmt.Errorf("version: must be %d", CurrentVersion)
+	return validateWithKeyPresence(recipe, len(recipe.Criteria) > 0)
+}
+
+func validateWithKeyPresence(recipe Recipe, hasCriteriaKey bool) error {
+	if recipe.Version != 1 && recipe.Version != CurrentVersion {
+		return fmt.Errorf("version: must be 1 or %d", CurrentVersion)
+	}
+	if recipe.Version == 1 && (hasCriteriaKey || len(recipe.Criteria) > 0) {
+		return fmt.Errorf("criteria: requires version %d", CurrentVersion)
 	}
 	if !validName(recipe.Name, true) {
 		return fmt.Errorf("name: must match [a-z][a-z0-9_-]*")
@@ -274,7 +347,28 @@ func validate(recipe Recipe) error {
 	if recipe.MaxSteps < 0 || recipe.MaxSteps > MaxStepsLimit {
 		return fmt.Errorf("max_steps: must be between 0 and %d", MaxStepsLimit)
 	}
-	return validateModelHint(recipe.ModelHint)
+	if err := validateModelHint(recipe.ModelHint); err != nil {
+		return err
+	}
+	return validateCriteria(recipe.Criteria)
+}
+
+func validateCriteria(criteria []Criterion) error {
+	seenIDs := make(map[string]struct{}, len(criteria))
+	for i, c := range criteria {
+		trimmedID := strings.TrimSpace(c.ID)
+		if trimmedID == "" || containsHintControl(c.ID) {
+			return fmt.Errorf("criteria[%d].id: must be nonblank and contain no control or format characters", i)
+		}
+		if _, exists := seenIDs[trimmedID]; exists {
+			return fmt.Errorf("criteria[%d].id: duplicate %q", i, trimmedID)
+		}
+		seenIDs[trimmedID] = struct{}{}
+		if strings.TrimSpace(c.Text) == "" {
+			return fmt.Errorf("criteria[%d].text: must be nonblank", i)
+		}
+	}
+	return nil
 }
 
 func validName(value string, allowHyphen bool) bool {

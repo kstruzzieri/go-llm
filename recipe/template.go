@@ -8,8 +8,15 @@ import (
 
 const inputMarker = "{{inputs."
 
-// ValidateTemplates validates active input references in a recipe's goal and
-// context without requiring values for declared inputs.
+// Expanded holds the template-expanded text fields of a Recipe.
+type Expanded struct {
+	Goal     string
+	Context  string
+	Criteria []Criterion
+}
+
+// ValidateTemplates validates active input references in a recipe's goal,
+// context, and acceptance criteria without requiring values for declared inputs.
 func ValidateTemplates(r Recipe) error {
 	if err := validate(r); err != nil {
 		return fmt.Errorf("recipe: %w", err)
@@ -25,17 +32,35 @@ func ValidateTemplates(r Recipe) error {
 	if err := scanTemplate(r.Context, "context", inputs, nil); err != nil {
 		return fmt.Errorf("recipe: %w", err)
 	}
+	for i, c := range r.Criteria {
+		field := fmt.Sprintf("criteria[%d].text", i)
+		if err := scanTemplate(c.Text, field, inputs, nil); err != nil {
+			return fmt.Errorf("recipe: %w", err)
+		}
+	}
 	return nil
 }
 
 // Expand validates and substitutes a recipe's input references. maxBytes
-// limits the combined byte length of the expanded goal and context.
+// limits the combined byte length of the expanded goal, context, and any
+// criteria text. Use ExpandAll to also receive expanded acceptance criteria.
 func Expand(r Recipe, values map[string]string, maxBytes int) (goal, context string, err error) {
+	expanded, err := ExpandAll(r, values, maxBytes)
+	if err != nil {
+		return "", "", err
+	}
+	return expanded.Goal, expanded.Context, nil
+}
+
+// ExpandAll validates and substitutes a recipe's input references across goal,
+// context, and every criterion's text. maxBytes limits the combined byte length
+// of the expanded goal, context, and all criteria text.
+func ExpandAll(r Recipe, values map[string]string, maxBytes int) (Expanded, error) {
 	if err := validate(r); err != nil {
-		return "", "", fmt.Errorf("recipe: %w", err)
+		return Expanded{}, fmt.Errorf("recipe: %w", err)
 	}
 	if maxBytes <= 0 {
-		return "", "", fmt.Errorf("recipe: maxBytes must be positive")
+		return Expanded{}, fmt.Errorf("recipe: maxBytes must be positive")
 	}
 
 	inputs := make(map[string]string, len(r.Inputs))
@@ -44,22 +69,22 @@ func Expand(r Recipe, values map[string]string, maxBytes int) (goal, context str
 	}
 	for name, value := range values {
 		if _, ok := inputs[name]; !ok {
-			return "", "", fmt.Errorf("recipe: input %q is not declared", name)
+			return Expanded{}, fmt.Errorf("recipe: input %q is not declared", name)
 		}
 		if !utf8.ValidString(value) {
-			return "", "", fmt.Errorf("recipe: input %q value must be valid UTF-8", name)
+			return Expanded{}, fmt.Errorf("recipe: input %q value must be valid UTF-8", name)
 		}
 	}
 	for _, input := range r.Inputs {
 		value, ok := values[input.Name]
 		if !ok {
 			if input.Default == nil {
-				return "", "", fmt.Errorf("recipe: missing required input %q", input.Name)
+				return Expanded{}, fmt.Errorf("recipe: missing required input %q", input.Name)
 			}
 			value = *input.Default
 		}
 		if !utf8.ValidString(value) {
-			return "", "", fmt.Errorf("recipe: input %q value must be valid UTF-8", input.Name)
+			return Expanded{}, fmt.Errorf("recipe: input %q value must be valid UTF-8", input.Name)
 		}
 		inputs[input.Name] = value
 	}
@@ -77,12 +102,33 @@ func Expand(r Recipe, values map[string]string, maxBytes int) (goal, context str
 		}
 	}
 	if err := scanTemplate(r.Goal, "goal", inputs, write("goal", &goalBuilder)); err != nil {
-		return "", "", fmt.Errorf("recipe: %w", err)
+		return Expanded{}, fmt.Errorf("recipe: %w", err)
 	}
 	if err := scanTemplate(r.Context, "context", inputs, write("context", &contextBuilder)); err != nil {
-		return "", "", fmt.Errorf("recipe: %w", err)
+		return Expanded{}, fmt.Errorf("recipe: %w", err)
 	}
-	return goalBuilder.String(), contextBuilder.String(), nil
+
+	var criteria []Criterion
+	if len(r.Criteria) > 0 {
+		criteria = make([]Criterion, 0, len(r.Criteria))
+		for i, c := range r.Criteria {
+			var critBuilder strings.Builder
+			field := fmt.Sprintf("criteria[%d].text", i)
+			if err := scanTemplate(c.Text, field, inputs, write(field, &critBuilder)); err != nil {
+				return Expanded{}, fmt.Errorf("recipe: %w", err)
+			}
+			criteria = append(criteria, Criterion{
+				ID:   c.ID,
+				Text: critBuilder.String(),
+			})
+		}
+	}
+
+	return Expanded{
+		Goal:     goalBuilder.String(),
+		Context:  contextBuilder.String(),
+		Criteria: criteria,
+	}, nil
 }
 
 func scanTemplate(template, field string, inputs map[string]string, write func(string) error) error {

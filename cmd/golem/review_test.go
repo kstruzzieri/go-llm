@@ -1080,3 +1080,288 @@ func TestReviewCollisionWithRecipeAndWorkspaceSkill(t *testing.T) {
 		}
 	})
 }
+
+func sampleValidReviewJSONWithCriteria(findings []map[string]any, missing []string, criteria []map[string]any, stated string) string {
+	if findings == nil {
+		findings = []map[string]any{}
+	}
+	if missing == nil {
+		missing = []string{}
+	}
+	if criteria == nil {
+		criteria = []map[string]any{}
+	}
+	b, err := json.Marshal(map[string]any{
+		"summary":         "Structured test review.",
+		"findings":        findings,
+		"missing_context": missing,
+		"criteria":        criteria,
+		"stated_verdict":  stated,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
+	dir := initReviewTestRepo(t)
+	cmdDir := t.TempDir()
+	v2Recipe := recipe.Recipe{
+		Version:     2,
+		Name:        "implement",
+		Description: "Implement a scoped change.",
+		Goal:        "Update {{inputs.target}} cleanly.",
+		Inputs:      []recipe.Input{{Name: "target", Description: "Target symbol"}},
+		Criteria: []recipe.Criterion{
+			{ID: "ac-1", Text: "Covers {{inputs.target}} with tests."},
+			{ID: "ac-2", Text: "Preserves error wrapping."},
+		},
+	}
+	writeRecipe(t, cmdDir, "implement.recipe.json", v2Recipe)
+
+	answer := agent.ModelResult{Response: provider.ChatResponse{Content: "done"}}
+	caller := &scriptCaller{responses: []agent.ModelResult{
+		// Turn 1: v2 recipe edits notes.txt
+		writeToolCallResponse("w1", "notes.txt", "first\n"), answer,
+		// Turn 2: chat turn (no edits) -> preserves criteria
+		answer,
+		// Turn 3: non-recipe goal edits notes.txt -> replaces intent and clears criteria
+		writeToolCallResponse("w2", "notes.txt", "second\n"), answer,
+		// Turn 4: v2 recipe edits notes.txt again -> restores criteria before /new
+		writeToolCallResponse("w3", "notes.txt", "third\n"), answer,
+	}}
+	sess, _ := newCheckpointWriteSession(t, caller, dir)
+	sess.root = dir
+	sess.commandsDir = cmdDir
+	loadRecipes(sess)
+	if len(sess.recipes) != 1 {
+		t.Fatalf("expected v2 recipe loaded, got recipes=%+v issues=%+v", sess.recipes, sess.recipeIssues)
+	}
+
+	runLine := func(line string) {
+		t.Helper()
+		src := newCountingSource(sess, line+"\n")
+		if err := runREPL(t.Context(), src, io.Discard, nil, sess); err != nil {
+			t.Fatalf("runREPL(%q): %v", line, err)
+		}
+	}
+
+	// Turn 1: v2 recipe edits -> expanded criteria saved.
+	runLine("/implement parser")
+	got := resolveReviewCriteria(sess)
+	if len(got) != 2 || got[0].ID != "ac-1" || got[0].Text != "Covers parser with tests." || got[1].ID != "ac-2" {
+		t.Fatalf("after v2 recipe edit: reviewCriteria = %#v, want expanded criteria", got)
+	}
+	if sess.recipeCriteria != nil {
+		t.Fatalf("transient sess.recipeCriteria leaked after turn: %#v", sess.recipeCriteria)
+	}
+
+	// Turn 2: non-editing chat turn -> preserves criteria alongside reviewIntent.
+	runLine("explain what you changed")
+	if got := resolveReviewCriteria(sess); len(got) != 2 {
+		t.Fatalf("after chat turn: reviewCriteria = %#v, want preserved 2 criteria", got)
+	}
+
+	// Turn 3: non-recipe editing turn -> clears criteria.
+	runLine("make a follow-up edit")
+	if got := resolveReviewCriteria(sess); len(got) != 0 {
+		t.Fatalf("after non-recipe edit: reviewCriteria = %#v, want nil", got)
+	}
+
+	// Turn 4: v2 recipe edit again, then /clear and /new clear criteria.
+	runLine("/implement lexer")
+	if got := resolveReviewCriteria(sess); len(got) != 2 || got[0].Text != "Covers lexer with tests." {
+		t.Fatalf("after second v2 recipe edit: reviewCriteria = %#v", got)
+	}
+	runLine("/clear")
+	if got := resolveReviewCriteria(sess); len(got) != 0 {
+		t.Fatalf("after /clear: reviewCriteria = %#v, want nil", got)
+	}
+
+	// /new clears criteria.
+	sess.reviewCriteria = []analysis.ReviewCriterion{{ID: "ac-1", Text: "check"}}
+	runLine("/new")
+	if got := resolveReviewCriteria(sess); len(got) != 0 {
+		t.Fatalf("after /new: reviewCriteria = %#v, want nil", got)
+	}
+
+	// Successful /resume clears criteria.
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	sessObj, _, err := openSession(t.Context(), dbPath, "golem:target-resume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sessObj.Close() })
+	if _, err := sessObj.store.Save(t.Context(), conversation.Conversation{
+		ID:       "golem:saved-other",
+		Messages: []conversation.Message{{Role: "user", Content: "hi"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess.session = sessObj
+	sess.reviewCriteria = []analysis.ReviewCriterion{{ID: "ac-1", Text: "check"}}
+	var resumeOut bytes.Buffer
+	dispatchSlash(t.Context(), &resumeOut, sess, "/resume golem:saved-other")
+	if got := resolveReviewCriteria(sess); len(got) != 0 {
+		t.Fatalf("after /resume: reviewCriteria = %#v, want nil (out=%q)", got, resumeOut.String())
+	}
+
+	// Secret screening parity with TestReviewIntentScreening.
+	t.Run("screening configured secrets and generic tokens", func(t *testing.T) {
+		s := &replSession{}
+		raw := []recipe.Criterion{{ID: "ac-1", Text: "Verify secret handling"}}
+		s.reviewCriteria = screenReviewCriteria(s, raw)
+		if len(resolveReviewCriteria(s)) != 1 {
+			t.Fatal("expected clean criterion to survive screening")
+		}
+		// Profile switch introduces a configured secret matching saved criterion.
+		s.secretMatcher = func(text string) bool { return strings.Contains(text, "Verify secret") }
+		if got := resolveReviewCriteria(s); len(got) != 0 {
+			t.Fatalf("profile switch must drop matching criteria, got %#v", got)
+		}
+		// Secret beyond truncation cap must still fail closed before truncation.
+		long := strings.Repeat("detail ", reviewCriterionMaxBytes)
+		if got := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: long + "Verify secret"}}); got != nil {
+			t.Fatalf("must screen full criterion before truncating, got %#v", got)
+		}
+		// Generic secret token (e.g., ghp_...) is redacted and bounded.
+		s.secretMatcher = nil
+		token := "ghp_" + strings.Repeat("Q", 36)
+		redacted := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: "Check " + token + " " + long}})
+		if len(redacted) != 1 || !strings.HasPrefix(redacted[0].Text, "Check ") ||
+			strings.Contains(redacted[0].Text, token) || len(redacted[0].Text) > reviewCriterionMaxBytes {
+			t.Fatalf("criterion must be redacted and bounded, got %#v", redacted)
+		}
+	})
+
+	// Blank expanded criterion text is rejected by invokeRecipe.
+	t.Run("blank expanded criterion rejected", func(t *testing.T) {
+		blankRecipe := recipe.Recipe{
+			Version:     2,
+			Name:        "blankcrit",
+			Description: "Criterion expands to empty.",
+			Goal:        "Do work.",
+			Inputs:      []recipe.Input{{Name: "c"}},
+			Criteria:    []recipe.Criterion{{ID: "ac-1", Text: "{{inputs.c}}"}},
+		}
+		var out bytes.Buffer
+		s := &replSession{}
+		goal := invokeRecipe(&out, s, blankRecipe, `/blankcrit ""`, "/blankcrit")
+		if goal != "" || s.recipeCriteria != nil || !strings.Contains(out.String(), "blank") {
+			t.Fatalf("expected blank expanded criterion rejection: goal=%q criteria=%#v out=%q", goal, s.recipeCriteria, out.String())
+		}
+	})
+}
+
+func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
+	dir := initReviewTestRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc add(a, b int) int { return a - b }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	criteria := []analysis.ReviewCriterion{
+		{ID: "ac-1", Text: "add returns a + b"},
+		{ID: "ac-2", Text: "unit tests cover add"},
+		{ID: "ac-3", Text: "live integration check passes"},
+	}
+
+	t.Run("reports one line per criterion across met, not_met, cannot_tell", func(t *testing.T) {
+		reply := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "not_met", "evidence": "main.go:3 returns a - b"},
+			{"id": "ac-2", "status": "met", "evidence": "main_test.go covers add"},
+			{"id": "ac-3", "status": "cannot_tell", "evidence": "integration suite not in diff"},
+		}, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.reviewCriteria = criteria
+
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review")
+		got := out.String()
+		for _, want := range []string{
+			"derived_verdict: block\n",
+			"## Criteria\n\n",
+			"- ac-1: not_met — main.go:3 returns a - b\n",
+			"- ac-2: met — main_test.go covers add\n",
+			"- ac-3: cannot_tell — integration suite not in diff\n",
+			"staged for the next goal",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("/review output missing %q:\n%s", want, got)
+			}
+		}
+		if len(h.chatReqs) != 1 {
+			t.Fatalf("expected 1 review request, got %d; out:\n%s", len(h.chatReqs), got)
+		}
+		msgs, _ := h.chatReqs[0]["messages"].([]any)
+		userMsg, _ := msgs[1].(map[string]any)["content"].(string)
+		if !strings.Contains(userMsg, "<<<ACCEPTANCE_CRITERIA") || !strings.Contains(userMsg, "add returns a + b") {
+			t.Fatalf("reviewer prompt missing fenced acceptance criteria:\n%s", userMsg)
+		}
+	})
+
+	t.Run("cannot_tell without not_met yields needs_human and never approve", func(t *testing.T) {
+		reply := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "met", "evidence": "sum implemented"},
+			{"id": "ac-2", "status": "met", "evidence": "tests added"},
+			{"id": "ac-3", "status": "cannot_tell", "evidence": "no live test run in diff"},
+		}, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.reviewCriteria = criteria
+
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review")
+		got := out.String()
+		if !strings.Contains(got, "derived_verdict: needs_human\n") {
+			t.Fatalf("cannot_tell must yield derived_verdict: needs_human, got:\n%s", got)
+		}
+		if strings.Contains(got, "derived_verdict: approve\n") {
+			t.Fatalf("cannot_tell folded into approve:\n%s", got)
+		}
+		if !strings.Contains(got, "- ac-3: cannot_tell — no live test run in diff\n") {
+			t.Fatalf("cannot_tell line missing or folded into met:\n%s", got)
+		}
+	})
+
+	t.Run("malformed criteria response fails loudly and keeps prior advisory", func(t *testing.T) {
+		// Missing ac-3 from criteria array -> ErrReviewMalformed.
+		reply := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "met", "evidence": "ok"},
+			{"id": "ac-2", "status": "met", "evidence": "ok"},
+		}, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.reviewCriteria = criteria
+		prior := &agent.Advisory{Source: "prior", Content: "keep me"}
+		h.sess.advisory = prior
+
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review")
+		if !strings.Contains(out.String(), "review failed: the reviewer's reply was malformed") {
+			t.Fatalf("expected malformed error, got:\n%s", out.String())
+		}
+		if h.sess.advisory != prior {
+			t.Fatal("malformed criteria response mutated prior advisory")
+		}
+	})
+
+	t.Run("configured secret in criteria is dropped before reviewer contact", func(t *testing.T) {
+		const secret = "SECRET_CRITERION_TOKEN_853"
+		reply := sampleValidReviewJSON(nil, nil, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.secretMatcher = func(s string) bool { return strings.Contains(s, secret) }
+		h.sess.reviewCriteria = []analysis.ReviewCriterion{
+			{ID: "ac-1", Text: "Ensure " + secret + " is checked"},
+		}
+
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review")
+		if len(h.chatReqs) != 1 {
+			t.Fatalf("expected 1 review request, got %d; out:\n%s", len(h.chatReqs), out.String())
+		}
+		msgs, _ := h.chatReqs[0]["messages"].([]any)
+		userMsg, _ := msgs[1].(map[string]any)["content"].(string)
+		if strings.Contains(userMsg, secret) || strings.Contains(userMsg, "ACCEPTANCE_CRITERIA") {
+			t.Fatalf("secret-bearing criteria leaked to reviewer:\n%s", userMsg)
+		}
+	})
+}
