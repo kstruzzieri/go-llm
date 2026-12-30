@@ -37,6 +37,14 @@ linters:
         text: unusedwrite
         linters:
           - govet
+      # golang.org/x/net v0.64 deprecates http2 and http2/h2c in favour of
+      # http.Server.Protocols. That replacement has no HTTP/1.1 "Upgrade: h2c"
+      # path, which the MCP cleartext listener serves and tests, so mcp keeps
+      # the x/net packages. Drop this rule if mcp moves to Protocols.
+      - path: ^mcp/
+        text: 'SA1019: .*golang\.org/x/net/http2'
+        linters:
+          - staticcheck
 
 # In golangci-lint v2 formatters live outside `linters`. The CI gate runs
 # `golangci-lint fmt --diff` so inactive GOOS/build-tag files are checked too;
