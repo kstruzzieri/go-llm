@@ -201,11 +201,13 @@ fi
 # Compare the active pins without maintaining a second list of versions.
 # The digest's provenance still needs a registry check when upgrading.
 toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
+# Go drops a toolchain line that equals the go line.
+[[ -n "$toolchain" ]] || toolchain="$(sed -n 's/^go //p' "$repo_root/go.mod")"
 base="$(sed -n 's/^FROM //p' "$repo_root/Dockerfile.ci")"
 if [[ ! "$toolchain" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ||
       "${base%@*}" != "golang:$toolchain-alpine" ||
       ! "$base" =~ @sha256:[0-9a-f]{64}$ ]]; then
-  printf 'Dockerfile.ci must pin golang:<go.mod toolchain>-alpine by SHA-256 digest\n' >&2
+  printf 'Dockerfile.ci must pin golang:<go.mod Go version>-alpine by SHA-256 digest\n' >&2
   exit 1
 fi
 lint_version="$(sed -n 's/^ARG GOLANGCI_LINT_VERSION=//p' "$repo_root/Dockerfile.ci")"

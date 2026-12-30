@@ -667,12 +667,15 @@ filesystem still skip in the container; the native Darwin job covers those.
 ## Updating Go and golangci-lint
 
 The Docker runner uses `golang:1.27.5-alpine` and golangci-lint `v2.16.0`.
-CI and release workflows read the `toolchain` directive in `go.mod`. Keep
-the separate `go 1.27.0` minimum unless library consumers need to upgrade.
+CI and release workflows read the `toolchain` directive in `go.mod`, or the
+`go` directive when there is no `toolchain` line. Go rejects a `toolchain` line
+equal to the `go` line, so add one only to build with a newer Go than library
+consumers need. Raise `go` when they must upgrade too, as they did for the
+standard-library security fixes in Go 1.27.5 (#1030).
 A floating image tag once picked up a Go patch whose export data the pinned
 linter could not read (#669).
 
-1. Update `toolchain` in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
+1. Update the Go version in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
    together. Run `docker buildx imagetools inspect golang:<version>-alpine`
    and copy the top-level `Digest:` for the multi-platform index. Individual
    platform manifests have different digests.
