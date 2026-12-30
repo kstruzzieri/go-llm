@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -766,8 +767,9 @@ func TestSubcommandRefusalFactsWorkbench(t *testing.T) {
 		if err == nil || err.Error() != "golem workbench: models.json not loaded: io" {
 			t.Fatalf("err = %v", err)
 		}
-		if got := lineC2(t, err); got != "golem: golem workbench: models.json not loaded: io\n" {
-			t.Errorf("line = %q", got)
+		wantLine := "golem: golem workbench: models.json not loaded: file could not be read (" + syscall.ENOENT.Error() + ")\n"
+		if got := lineC2(t, err); got != wantLine {
+			t.Errorf("line = %q, want %q", got, wantLine)
 		}
 		if !describeFailure(err).recognized() {
 			t.Error("main's line is not golem's words")
@@ -795,6 +797,42 @@ func TestSubcommandRefusalFactsWorkbench(t *testing.T) {
 		}
 		if exitCodeFor(err) != 1 {
 			t.Errorf("exit = %d", exitCodeFor(err))
+		}
+	})
+	// I4-W8 (#934): pin the workbench shutdown join (fmt.Errorf("golem workbench: %w",
+	// errors.Join(serr, shutErr))) through main's finishCLI writer.
+	t.Run("I4-W8 shutdown join", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			serr, shutErr error
+			want          string
+		}{
+			{
+				name: "listener errno",
+				serr: &net.OpError{Op: "accept", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, Err: os.NewSyscallError("accept", syscall.EMFILE)},
+				want: "golem: " + syscall.EMFILE.Error() + "\n",
+			},
+			{
+				name:    "untyped hostile shutdown error",
+				shutErr: &net.OpError{Op: "close", Net: "tcp", Err: errors.New(hostileText)},
+				want:    "golem: golem stopped\n",
+			},
+			{
+				name:    "shutdown timeout beside hostile serve error",
+				serr:    errors.New(hostileText),
+				shutErr: context.DeadlineExceeded,
+				want:    "golem: timed out\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := fmt.Errorf("golem workbench: %w", errors.Join(tc.serr, tc.shutErr))
+				var buf strings.Builder
+				exit := finishCLI(err, fatalContext{}, &buf)
+				assertNoHostile(t, buf.String())
+				if buf.String() != tc.want || exit != 1 {
+					t.Errorf("finishCLI = (%d, %q), want (1, %q)", exit, buf.String(), tc.want)
+				}
+			})
 		}
 	})
 }

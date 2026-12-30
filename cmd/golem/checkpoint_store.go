@@ -18,6 +18,8 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/signing"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // checkpointState is the lifecycle of one persisted checkpoint (#355).
@@ -52,10 +54,15 @@ const (
 // signed write-approval provenance records, leaving mutation_receipts v1 intact.
 const checkpointSchemaVersion = 4
 
+// checkpointLeaseHeldText is the shared human sentence for a held checkpoint
+// lease: used by the sentinel, failure_view's sentinel table, and the
+// lock-path refusal fact (#934).
+const checkpointLeaseHeldText = "another golem process holds this workspace's checkpoint store"
+
 // errCheckpointLeaseHeld reports that another live golem process owns this
 // workspace's checkpoint store. Checkpoints fail closed on contention (D10):
 // there is no last-writer-wins mode for undo history.
-var errCheckpointLeaseHeld = errors.New("golem: another golem process holds this workspace's checkpoint store")
+var errCheckpointLeaseHeld = errors.New("golem: " + checkpointLeaseHeldText)
 
 // checkpointStore persists per-turn mutation checkpoints in one hardened
 // per-workspace SQLite DB under the per-user data dir, owned exclusively via
@@ -109,14 +116,38 @@ func openCheckpointStore(ctx context.Context, getenv func(string) string, root s
 	return s, nil
 }
 
-// checkpointFacts is fact with err's errno words, for a checkpoint step's
-// failure, or nil when err already speaks: golem's own words below it, the
-// lease (its line names the lock file) or an interruption.
+// checkpointFacts is fact with err's errno words or SQLite not-a-database /
+// corrupt code, for a checkpoint step's failure, or nil when err already
+// speaks: golem's own words below it, the lease (its line names the lock file)
+// or an interruption. No move-aside repair is suggested because moving the
+// checkpoint database aside discards undo history (#934).
 func checkpointFacts(fact string, err error) []string {
 	if describeFailure(err).recognized() || errors.Is(err, errCheckpointLeaseHeld) || errors.Is(err, context.Canceled) {
 		return nil
 	}
-	return []string{withErrno(fact, err)}
+	if cause := errnoCause(err); cause != "" {
+		return []string{fact + " (" + cause + ")"}
+	}
+	if cause := checkpointSQLiteCause(err); cause != "" {
+		return []string{fact + " (" + cause + ")"}
+	}
+	return []string{fact}
+}
+
+// checkpointSQLiteCause maps SQLite's not-a-database and corrupt primary codes
+// to fixed, safe human words, never SQLite's own error text.
+func checkpointSQLiteCause(err error) string {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return ""
+	}
+	switch sqliteErr.Code() & 0xff {
+	case sqlite3.SQLITE_NOTADB:
+		return "file is not a database"
+	case sqlite3.SQLITE_CORRUPT:
+		return "database is corrupt"
+	}
+	return ""
 }
 
 // checkpointStepError is a startup checkpoint step's failure as run reports
@@ -230,7 +261,7 @@ func acquireCheckpointLease(path, disk string) (*checkpointLease, error) {
 	acquire := func(lockPath string) (*flockLease, error) {
 		lease, err := acquireFlockLease(lockPath)
 		if errors.Is(err, errIndexWriterLeaseHeld) {
-			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(lockPath) + ")"},
+			return nil, newIndexRefusal([]string{checkpointLeaseHeldText + " (lock " + dataPathFact(lockPath) + ")"},
 				"%w (lock %s)", errCheckpointLeaseHeld, lockPath)
 		}
 		return lease, err

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -214,6 +216,158 @@ func configLoadFacts(path string, err error) []string {
 		facts[0] = name + ": " + facts[0]
 	}
 	return facts
+}
+
+// configRemedy is golem's repair for a config failure, "" when it has none:
+// its flag for a refused key reference, and for a file that is not UTF-8
+// (#899) the offset config found, since golem shows no parser text and tools
+// such as jq accept such a file. The offset is a number, never file content.
+func configRemedy(d config.Diagnostic, err error) string {
+	var bad *config.InvalidUTF8Error
+	switch {
+	case d.Code == config.CodeKeyReferenceRefused:
+		return keyRefusalRemedy
+	case d.Code == config.CodeParseError && errors.As(err, &bad):
+		return "not valid UTF-8 at byte offset " + strconv.Itoa(bad.Offset) + "; fix that byte or save the file as UTF-8"
+	}
+	return ""
+}
+
+// configDiagnosticText is a config diagnostic's bounded words for Error():
+// its code, its subject, and golem's remedy (configRemedy).
+func configDiagnosticText(d config.Diagnostic, err error) string {
+	msg := string(d.Code)
+	if d.Subject != "" { // already control-free and bounded by config
+		msg += " " + d.Subject
+	}
+	if remedy := configRemedy(d, err); remedy != "" {
+		msg += "; " + remedy
+	}
+	return msg
+}
+
+// configDiagnosticFacts is a config diagnostic's one human projection (#917
+// I5, #934): golem's human words for the code and its subject through the
+// console cleaner, then golem's remedy (configRemedy). config bounds the
+// subject and drops controls, but lets line separators and mark floods
+// through. A discovery refusal names no file: config's only one is a
+// GO_LLM_CONFIG that is set but empty (config.discoverConfigPath), so golem
+// names the variable and the repair.
+func configDiagnosticFacts(d config.Diagnostic, err error) []string {
+	if d.Code == config.CodeConfigDiscoveryInvalid {
+		return []string{"GO_LLM_CONFIG is set but empty", "unset it, or set it to a models.json path"}
+	}
+	fact := configDiagnosticSentence(d, err)
+	if remedy := configRemedy(d, err); remedy != "" {
+		return []string{fact, remedy}
+	}
+	return []string{fact}
+}
+
+// configDiagnosticSentence renders a config.Diagnostic in golem's own words
+// rather than raw diagnostic codes (#934). Subject is cleaned and bounded with
+// cappedField; never reads err.Error().
+func configDiagnosticSentence(d config.Diagnostic, err error) string {
+	subj := ""
+	if d.Subject != "" {
+		subj = cappedField(d.Subject)
+	}
+	withSubj := func(base, with string) string {
+		if subj == "" {
+			return base
+		}
+		return strings.ReplaceAll(with, "%s", subj)
+	}
+	switch d.Code {
+	case config.CodeConfigNotFound:
+		return "file not found"
+	case config.CodeIO:
+		return withErrno("file could not be read", err)
+	case config.CodeParseError:
+		// The same code covers syntax, type mismatches and custom decoders
+		// (e.g. durations). Their error text can contain file contents.
+		var syntax *json.SyntaxError
+		var badUTF8 *config.InvalidUTF8Error
+		var wrongType *json.UnmarshalTypeError
+		switch {
+		case errors.As(err, &syntax), errors.As(err, &badUTF8):
+			return "invalid JSON"
+		case errors.As(err, &wrongType):
+			return "a configuration value has the wrong type"
+		default:
+			return "a configuration value could not be decoded"
+		}
+	case config.CodeRenderError:
+		return "configuration could not be formatted"
+	case config.CodeDuplicateKeys:
+		return "duplicate JSON keys"
+	case config.CodeProviderRequired:
+		return "at least one provider is required"
+	case config.CodeProviderNameInvalid:
+		return withSubj("invalid provider name", "invalid provider name %s")
+	case config.CodeProviderEndpointInvalid:
+		return withSubj("invalid provider base_url", "provider %s has an invalid base_url")
+	case config.CodeProviderFormatInvalid:
+		return withSubj("invalid provider api_format", "provider %s has an invalid api_format")
+	case config.CodeSlotPolicyInvalid:
+		return withSubj("invalid slot policy", "invalid slot policy for %s")
+	case config.CodeModelInvalid:
+		return withSubj("invalid model entry", "invalid model %s")
+	case config.CodeThinkInvalid:
+		return withSubj("invalid thinking configuration", "invalid thinking configuration for %s")
+	case config.CodeProviderNotFound:
+		if d.SubjectKind == config.SubjectRole {
+			return withSubj("a role refers to an unknown provider", "role %s refers to an unknown provider")
+		}
+		return withSubj("unknown provider", "unknown provider %s")
+	case config.CodeDefaultsInvalid:
+		if d.SubjectKind == config.SubjectRole {
+			return withSubj("defaults refer to an unknown role", "defaults refer to unknown role %s")
+		}
+		return withSubj("invalid defaults", "invalid default for %s")
+	case config.CodeKeyReferenceMalformed:
+		return withSubj("malformed API key reference", "malformed API key reference for provider %s")
+	case config.CodeKeyReferenceUnavailable:
+		return withSubj("referenced API key is unavailable", "referenced API key is unavailable for provider %s")
+	case config.CodeKeyReferenceRefused:
+		return withSubj("API key reference refused", "API key reference refused for provider %s")
+	case config.CodeInvalidArgument:
+		return withSubj("invalid configuration value", "invalid configuration value for %s")
+	case config.CodeRoleNotFound:
+		return withSubj("unknown role", "unknown role %s")
+	case config.CodeProviderExists:
+		return withSubj("provider already exists", "provider %s already exists")
+	case config.CodeProviderInUse:
+		return withSubj("provider is in use", "provider %s is in use")
+	case config.CodeEligibilityIneligible:
+		return withSubj("model is not eligible", "model %s is not eligible")
+	case config.CodeEligibilityUnknown:
+		return withSubj("model eligibility is unknown", "model %s eligibility is unknown")
+	case config.CodeSelectorConflict:
+		return withSubj("conflicting model selector", "conflicting model selector %s")
+	case config.CodeTargetExists:
+		return withSubj("target already exists", "target %s already exists")
+	case config.CodeRevisionConflict:
+		return "configuration changed since it was read"
+	case config.CodeDurabilityUncertain:
+		return "configuration save durability could not be confirmed"
+	case config.CodeRoleExists:
+		return withSubj("role already exists", "role %s already exists")
+	case config.CodeRoleInUse:
+		return withSubj("role is in use", "role %s is in use")
+	case config.CodeUseCaseNotFound:
+		return withSubj("unknown use case", "unknown use case %s")
+	case config.CodeDropConfirmationRequired:
+		return withSubj("confirmation required to drop fields", "confirmation required to drop fields for %s")
+	case config.CodeCredentialNotFound:
+		return withSubj("credential not found", "credential not found for %s")
+	case config.CodeCredentialStoreUnavailable:
+		return "credential store is unavailable"
+	case config.CodeCredentialAccessDenied:
+		return "credential store access denied"
+	default:
+		return withSubj("invalid configuration", "invalid configuration for %s")
+	}
 }
 
 // absoluteConfigPath makes a relative config path absolute at load time. On

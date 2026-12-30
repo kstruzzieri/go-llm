@@ -35,58 +35,58 @@ type observ struct {
 // dataDirBase + validatePathOutsideWorkspace), validates they fall outside the
 // workspace, and creates the trace dir. Returns nil when both are disabled.
 func newObserv(getenv func(string) string, root string, trace, telemetry bool, clock func() time.Time) (*observ, error) {
+	o, _, err := newObservChecked(getenv, root, trace, telemetry, clock)
+	return o, err
+}
+
+// newObservChecked is newObserv plus the exact path whose check failed when err
+// is non-nil (empty when dataDirBase itself failed), recorded at check time so
+// observSetupError never has to re-probe the filesystem when formatting (#934).
+func newObservChecked(getenv func(string) string, root string, trace, telemetry bool, clock func() time.Time) (*observ, string, error) {
 	if !trace && !telemetry {
-		return nil, nil
+		return nil, "", nil
 	}
 	if clock == nil {
 		clock = time.Now
 	}
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	o := &observ{trace: trace, telemetry: telemetry, clock: clock}
 	if trace {
 		o.traceDir = filepath.Join(base, "golem", "traces")
 		if err := validatePathOutsideWorkspace(o.traceDir, root); err != nil {
-			return nil, err
+			return nil, o.traceDir, err
 		}
 		if err := os.MkdirAll(o.traceDir, sessionDirMode); err != nil {
-			return nil, newIndexRefusal([]string{withErrno("the trace folder "+dataPathFact(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
+			return nil, o.traceDir, newIndexRefusal([]string{withErrno("the trace folder "+dataPathFact(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
 		}
 	}
 	if telemetry {
 		o.telemetryPath = filepath.Join(base, "golem", "telemetry.jsonl")
 		if err := validatePathOutsideWorkspace(o.telemetryPath, root); err != nil {
-			return nil, err
+			return nil, o.telemetryPath, err
 		}
 		dir := filepath.Dir(o.telemetryPath)
 		if err := os.MkdirAll(dir, sessionDirMode); err != nil {
-			return nil, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathFact(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
+			return nil, dir, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathFact(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
 		}
 	}
-	return o, nil
+	return o, "", nil
 }
 
 // observSetupError is main's observability boundary: Error() and chain as
 // the fmt.Errorf it replaced, one wrapper over newObserv's error, with the
 // lead on its facts (#917 I3). newObserv returns its data-directory and
-// workspace refusals bare, as before #917, so their words are built here; the
-// path inside the workspace is the trace folder when -trace is on and it
-// resolves inside, else the telemetry file, the order newObserv checks them.
-func observSetupError(err error, getenv func(string) string, root string, trace bool) error {
+// workspace refusals bare, as before #917, so their words are built here from
+// failedPath recorded at check time (#934).
+func observSetupError(err error, failedPath string) error {
 	const lead = "golem: observability setup: "
 	if len(firstHumanFacts(err)) > 0 {
 		return withLead(lead, err)
 	}
-	path := ""
-	if base, berr := dataDirBase(getenv); berr == nil {
-		path = filepath.Join(base, "golem", "telemetry.jsonl")
-		if traceDir := filepath.Join(base, "golem", "traces"); trace && validatePathOutsideWorkspace(traceDir, root) != nil {
-			path = traceDir
-		}
-	}
-	facts := slices.Clone((&dataPathError{path: path, err: err}).humanFacts())
+	facts := slices.Clone((&dataPathError{path: failedPath, err: err}).humanFacts())
 	if len(facts) > 0 {
 		facts[0] = strings.TrimPrefix(lead, "golem: ") + facts[0]
 	}
