@@ -45,7 +45,7 @@ Package-by-package map: [docs/library.md#packages](docs/library.md#packages).
 - **A model backend** (use one or mix both):
   - **Hosted OpenAI-compatible API** — bring your own key ([setup](#use-a-hosted-api-bring-your-own-key))
   - **Local server** — **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (`llama-server`, recommended for local performance) or [Ollama](https://ollama.com) (default: `http://localhost:11434`)
-- **Go 1.27.0+** only if building from source or embedding `go-llm` as a Go library (use Go 1.27.5 to match CI and release builds; prebuilt binaries require no Go toolchain).
+- **Go 1.27.5+** only if building from source or embedding `go-llm` as a Go library (prebuilt binaries require no Go toolchain).
 
 ## Installation
 

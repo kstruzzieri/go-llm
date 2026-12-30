@@ -4,7 +4,7 @@
 # network lookup that could hang. The built-in Dockerfile frontend supports
 # everything used here, including RUN --mount=type=cache.
 #
-# Match go.mod's toolchain and the lint version in .github/workflows/ci.yml.
+# Match go.mod's Go version and the lint version in .github/workflows/ci.yml.
 # A floating Go patch broke lint's export-data reader in #669. Update both
 # versions together and use the top-level multi-platform index digest from
 # docker buildx imagetools inspect golang:<version>-alpine.
