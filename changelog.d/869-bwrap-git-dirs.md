@@ -1,5 +1,0 @@
-### Fixed — Linux Bubblewrap pre-run protection for existing git directories and in-progress state (#869)
-
-- Extend Linux Bubblewrap pre-run git protection (`agent/tools/bwrap_git_linux.go`, `agent/tools/exec_linux.go`) to mount and protect existing git directories beyond plain `.git` trees: existing bare repositories (including when the workspace root is a git directory), `HEAD`+`commondir` layouts (including outside-workspace `commondir` pointers and symlinked `objects`/`refs`), `--separate-git-dir` gitfile targets, `.git`-symlink targets, symlinked container targets, and lookup-resolved git directories on case-insensitive filesystems and submounts.
-- Mount pre-existing in-progress rebase and sequencer state (`rebase-merge`, `rebase-apply`, `sequencer`) read-only inside recognized git directories (refusing symlinked entries before spawn), while keeping ordinary git workflows, in-progress merge commits, and the ordinary-workspace argv pin unchanged.
-- Update `docs/golem.md`, `docs/security/containment-inventory.json`, and `docs/security/containment-inventory.md`, and add unit and Linux Bubblewrap behavioral tests.

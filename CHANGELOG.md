@@ -6,6 +6,162 @@ All notable changes to `go-llm` are documented here. Downstream consumers
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-30
+
+### Security — Detect missing decision ledger history (#1022)
+
+Golem now keeps a signed checkpoint separately from each opt-in decision ledger. Both `golem audit -scope decisions` and `-scope all` detect lost final entries, conflicting history and deletion of a checkpointed nonempty ledger. Older ledgers get their first checkpoint when recording is next enabled. Back up the ledger and checkpoint together. Rolling both back together requires independent evidence to detect.
+
+### Fixed — Golem failure-line wording, exit-code consistency, and test coverage follow-ups (#934)
+
+Golem's human-facing failure lines and exit codes now resolve the remaining follow-ups from #917 without altering machine output (`golem.result.v1`, `-json` stdout) or weakening the `#917`/`#925` no-untrusted-text guarantees:
+
+- **Clearer failure messages:** Corrupt checkpoint databases report SQLite's `file is not a database` / `database is corrupt` cause (without prescribing a move-aside repair that would discard undo history). Configuration diagnostics in `golem ops` and shared human failure lines render plain English instead of raw diagnostic codes such as `provider_endpoint_invalid` while keeping `Error()` codes intact. Headless `-p` runs with refused MCP servers no longer print a redundant `mcp: catalog admission failed` line between the per-server warning and the final error line. Late-mount `/allow-write`, `/mode`, and checkpoint-recovery lines drop repeated `checkpoint store:` / `checkpoint recovery:` leads, the held-lease sentence and `.agent/plan.lock.json` path each share one literal, and observability setup records the exact failing path at check time instead of re-probing when formatting.
+- **Consistent exit codes:** Sandbox flag and setup refusals under `-p` now exit `2` like other pre-run flag errors; `-plan` and `-goal` combined with `-p` now exit `1` to match `-agentflow-status` / `-agentflow-resume` and `headlessExitApplies`; and a failed `-agentflow-status -json` output write now exits `3` under the AgentFlow status exit contract.
+
+### Fixed — Single-resolution SQLite hardening and checkpoint lease canonicalization (#931)
+
+- Resolve the checkpoint database `sqlitedsn.Target` once upfront in `cmd/golem/checkpoint_store.go` before workspace-boundary validation, directory creation/chmod, exclusive `.lock` acquisition, and SQLite open, so symlinked parent/dotfile spellings of one checkpoint database share a single lease and re-secure `target.Disk` directly via `memory.SecureResolvedDBFiles`.
+- Retain the configured-path checkpoint lease alongside the canonical lease when they identify different lock files, preserving exclusive ownership while an older Golem session remains running. Release both leases on close or a failed open.
+- Preserve existing shared directory permissions when checkpoint files or the checkpoint directory are symlinked, while keeping dedicated checkpoint directories private and database files at `0600`.
+- Switch `golem/session.go`, `fingerprint/shared.go`, and `cmd/golem/index.go` (plus `cmd/golem/index_generation.go`) from re-resolving `memory.SecureDBFiles(path)` to securing the opened database file directly via `memory.OpenHardenedDBDisk` / `sqlitedsn.MainFile` and `memory.SecureResolvedDBFiles`.
+- Extend `internal/sqlitedsn` opener guards and add symlinked-alias checkpoint lease canonicalization and `SecureResolvedDBFiles` hygiene tests.
+
+### Fixed — Safe causes for provider protocol errors and screened auto-index rebuild paths (#925)
+
+`provider/openaicompat` and `ollama` now export protocol and response-decode sentinels that callers can match with `errors.Is`. OpenAI-compatible clients expose `ErrNoChoices`, `ErrStreamMissingUsage`, `ErrStreamIncomplete`, `ErrInvalidEmbedResponse`, and `ErrDecodeResponse`. Ollama clients expose `ErrDecodeResponse`, `ErrStreamChunkDecode`, and `ErrNoEmbeddings`. Existing `Error()` strings stay byte-identical, and `errors.Unwrap` reaches the original decoder errors at the same depth.
+
+Golem maps those sentinels to fixed human-facing failure causes without exposing raw server payloads or changing machine output (`golem.result.v1`, `-json`, exit codes, or headless stdout), and screens data-directory paths in the automatic index rebuild notice.
+
+### Fixed — Re-prompt on unrecognized approval responses (#893)
+
+- Interactive approval prompts in Golem now keep the pending tool call active and re-prompt with only the valid choices for that prompt (`y`/`n`, `y`/`a`/`n`, or `y`/`s`/`p`/`n`) when given unrecognized non-empty input (such as a typo like `ky`) or an unavailable grant shortcut (`p` when prefix grants are unavailable, or `a`/`s`/`p` on `[y/N]`-only prompts).
+- Empty Enter, `n`/`no`, EOF, read/display errors, Ctrl-C cancellation, and exceeding the bounded retry cap (3 consecutive unrecognized responses after the initial prompt) still deny or cancel fail-closed, and unrecognized input never creates a session grant.
+
+### Fixed — Shutdown post-run git-check notices and multi-line `/jobs` notes (#871)
+
+- `/jobs` and `/jobs stop` now split multi-line backend notes (such as post-run git-check notes joined with `\n`) and render every non-empty line with its own `  note: ` prefix through `sandboxNoticeLine`, preserving control-character escaping, credential screening, and Seatbelt blocked-load guidance on lines 2+.
+- `BackgroundManager.Shutdown()` now waits for buffered post-run sandbox notice callbacks to finish delivering before returning, while keeping normal job completion (`job.done`) unblocked by slow terminals.
+- Exiting the REPL (via `/exit`, `Ctrl-D`, double `Ctrl-C`, or read error) now leaves idle-prompt mode before unbinding the line source and tearing down background managers, so shutdown post-run git-check notices print cleanly without being dropped or followed by a spurious `golem> ` prompt.
+
+### Fixed — Linux Bubblewrap pre-run protection for existing git directories and in-progress state (#869)
+
+- Extend Linux Bubblewrap pre-run git protection (`agent/tools/bwrap_git_linux.go`, `agent/tools/exec_linux.go`) to mount and protect existing git directories beyond plain `.git` trees: existing bare repositories (including when the workspace root is a git directory), `HEAD`+`commondir` layouts (including outside-workspace `commondir` pointers and symlinked `objects`/`refs`), `--separate-git-dir` gitfile targets, `.git`-symlink targets, symlinked container targets, and lookup-resolved git directories on case-insensitive filesystems and submounts.
+- Mount pre-existing in-progress rebase and sequencer state (`rebase-merge`, `rebase-apply`, `sequencer`) read-only inside recognized git directories (refusing symlinked entries before spawn), while keeping ordinary git workflows, in-progress merge commits, and the ordinary-workspace argv pin unchanged.
+- Update `docs/golem.md`, `docs/security/containment-inventory.json`, and `docs/security/containment-inventory.md`, and add unit and Linux Bubblewrap behavioral tests.
+
+### Added — `/structure [base]` in-process Go import-edge structure delta (#855)
+
+- Added the `/structure [base]` REPL slash command (default `HEAD`, reserved in `internal/golemmeta` and documented in `/help` and `docs/golem.md`) to compute Go package import-edge deltas purely in-process with `go/parser` (`parser.ImportsOnly`) and hardened read-only host Git reads (`internal/hostgit.PrepareReadOnly` + `StreamWithInput`, rejecting leading `-` and range/pathspec syntax on `base`).
+- Runs zero `go` toolchain commands, zero workspace commands, and zero model calls so `/structure` works in Runtime Profile `Inspect` and guarantees every reported edge comes strictly from parsed Go AST `import` declarations rather than model output.
+- Lists touched packages even when imports stay the same, skips Git submodules on both sides, and reports skipped Go source and module files. Layering rules can use paths relative to each discovered module.
+- Separates imports appearing only in `*_test.go` files (or `_test` packages) with explicit `[test-only]` labels instead of merging them into production edges, reports non-Go workspaces as unavailable, and bounds large sections deterministically with exact omitted counts.
+- Supports optional declarative workspace layering rules in `.golem-structure.json` (read as data via `os.OpenRoot` with symlink rejection and a 64 KiB cap, never executed), flagging added edges that break a declared rule by name and explicitly reporting `none declared` when no rules are configured.
+
+### Added — Recipe format version 2 acceptance criteria and `/review` evaluation (#853)
+
+- Recipe format version 2 adds optional ordered acceptance criteria with unique, single-line IDs and template text. `recipe.ExpandAll` expands the goal, context and criteria within one byte budget. Version 1 and the `recipe.Expand` signature remain supported.
+- Workbench validates criterion templates and omits criterion text from its catalog and Markdown reports.
+- `analysis.WithReviewCriteria` adds acceptance checks to structured reviews while keeping `ReviewRequest` comparable. `ReviewReport.Criteria` and `FormatReviewReport` show the status and evidence for each ID. Unmet criteria block approval and uncertain results require human review.
+- Golem's `/review` and `/review --with <consultant>` evaluate the last checkpointed edit's screened criteria. Review stops before contacting either reviewer if IDs contain secrets or the complete set cannot be included safely.
+
+### Added — Signed write-approval provenance and `/changes` review short list (#850)
+
+- Published [ADR 0005](docs/adr/0005-golem-signed-approval-decision-ledger-and-write-provenance.md) defining adjacent Ed25519-signed write-approval provenance (`"go-llm/mutation-approval/v1"`) alongside untouched v1 mutation receipts (`"go-llm/mutation-receipt/v1"`).
+- Recorded signed write-approval provenance in an additive v4 `mutation_approvals` checkpoint table across all six write paths: interactive per-call approval (`prompt`), blanket session/mode grants (`grant_all_edits`, `mode_edit`, `mode_auto`), headless `-allow-tool` (`headless_allow_tool`), late `/allow-write`, scratch promotion (`promote_artifact`), and `/undo`/`/rewind` inverse mutations (`undo`).
+- Preserved backward compatibility in `golem audit -scope workspace`: legacy v3 stores and migrated v1 receipts without `mutation_approvals` rows verify unchanged with approval mode `unknown`, while tampered, unbound, or orphaned approval records fail with `violation`.
+- Added post-write `verify_command` outcome tracking (`passed`, `failed`, `not_run`) and the `/changes` REPL command grouping changed files by honest approval mode (`"approved at a prompt"`, never `"read"` or `"reviewed"`) plus the short list of blanket-approved changes with no subsequent passing verification.
+
+### Added — Opt-in signed decision ledger (`-decision-ledger`, `/decisions`, and `golem audit -scope decisions`) (#849)
+
+- Added a strictly opt-in signed decision ledger under domain `"go-llm/decision-ledger/v1"` ([ADR 0005](docs/adr/0005-golem-signed-approval-decision-ledger-and-write-provenance.md)), gated behind `-decision-ledger` and `/decisions on|off`. When off, prompts and stored bytes are unchanged and no ledger database is created.
+- Captured sequence-numbered, SHA-256 hash-chained, Ed25519-signed content-light entries directly at host approval boundaries across all six event types: `goal_submitted` (SHA-256 digest only), `approval_denied` (with an optional one-line `operator`-authored reason prompted only when enabled and screened through `internal/secretscan` + control sanitization), `grant_changed` (opaque grant ID and scope), `strict_fresh_approval`, `advisory_staged`, and `undo_applied`. Signing or write failures surface visibly and never silently drop entries.
+- Added `/decisions` (list verified entries), `/decisions on|off` (session toggle), and `/decisions export` (PR-ready Markdown export), and registered `/decisions` in `internal/golemmeta`.
+- Extended `golem audit` with `-scope decisions` (and included it in `-scope all` when a ledger is present) to verify Ed25519 signatures, workspace binding, contiguous sequence numbers, and hash-chain integrity offline.
+
+### Added — Isolated read-only `/review` command with consultant comparison (#848)
+
+- Added the built-in `/review [--with <consultant>] [--no-self-review] [target]` REPL command in `cmd/golem` and reserved `/review` in `internal/golemmeta` (`ReservedSlashCommands` / `IsReservedSlashCommand`), cleanly shadowing and reporting any user recipe or workspace skill named `review`.
+- Wired `/review` into `#846` (`analysis.BuildStructuredReviewPrompt`, `analysis.ParseReviewReport(raw, nil)`, `analysis.FormatReviewReport`) and `#847` (`newCodeReviewModelCaller` / lazy `code-review` routing, pre-call self-review and unknown-authorship visibility, execution-time fallback notices, and `--no-self-review` zero-traffic refusal via `provider.ErrSelfReviewRefused`).
+- Pre-collected diffs and working-tree status on the host via hardened read-only `internal/hostgit` with strict leading-`-` target rejection, credential-path withholding (`IsCredentialPath`), configured-secret refusal, and `secretscan` redaction for full parity across `Inspect`, native `-sandbox`, and `Trusted (host)`.
+- Enforced strict isolation on every `/review` run: zero prior conversation messages or history summary, approved `PROJECT_CONTEXT` only when `/trust` is active, strictly read-only inspection tools (or tool-free when the resolved `code-review` profile lacks `CapToolCall`), `Approver = nil`, `Verifier = nil`, no checkpoint journal writes, and no session-state or author-list mutation.
+- Added operator-invoked `/review --with <consultant> [target]` routed through `/consult` (`consultants.json`, `-interceptors`, `consult.Run`, and `InspectAdvisory`) with deterministic Go location-only comparison (canonical slash-cleaned relative path + overlapping `[startLine, endLine]` intervals, file-only matching file-only) into **cited by both**, **local only**, and **consultant only**, staging one `agent.Advisory` on success only while leaving any prior staged advisory untouched on failure, empty/refused targets, or cancellation.
+
+### Added — Make self-review visible and refusable across provider routing and Golem (#847)
+
+- Added `config.UseCaseCodeReview` (`"code-review"`, falling back through `"analysis"` to `"chat"`), registered its non-tool capability requirement (`chat|stream`) in `agent.UseCaseRequirements()`, and kept `"code-review"` destination admission lazy rather than eager at startup.
+- Added canonical `provider.ModelIdentity`, zero-I/O `(*provider.ModelRegistry).IdentityFor`, `provider.SameModelIdentity`, and `provider.ClassifyReviewAuthorship` (`unknown`, `self_review`, `different_model`), with always-on endpoint/adapter bindings in `providerbootstrap` to detect self-review across provider aliases, dual Ollama/OpenAI-compatible adapters, implicit `:latest` tags, and Ollama content digests.
+- Added `provider.SelfReviewPolicy` (`SelfReviewAllow`, `SelfReviewRefuse`), `RoutingRequest.AuthorModels`, `provider.ErrSelfReviewRefused` / `*provider.SelfReviewRefusedError`, and `SelfReview` metadata on `RoutePlan` and `RouteOutcome`. Under `SelfReviewRefuse`, normal candidate selection runs first without silently downgrading to weaker fallbacks, known authoring candidates fail closed with zero network/probe traffic, and `RoutePlan` guards execution-time fallbacks against silently landing on an authoring model.
+- Added multi-author session tracking in `cmd/golem` (including `delegate_code` and `/escalate` turns), persisted in `sessions.db` across `/resume`, cleared on `/new` and `/clear`, and retained across `/model set` and `/use`, along with hardened read-only Git dirty-edit attribution and a reusable lazy `"code-review"` routing seam for pre-call visibility, quiet different-model reviews, and strict refusal.
+
+### Added — Structured code review findings and derived gate verdict (#846)
+
+- `analysis`: added `CodeReviewer.ReviewStructured`, `ParseReviewReport`, `DeriveReviewVerdict`, `BuildStructuredReviewPrompt`, and `FormatReviewReport` for structured JSON code reviews (`ReviewReport`, `ReviewFinding`, `ReviewRequest`) with closed severity, evidence, and verdict enums and loud `ErrReviewMalformed` failure on malformed or incomplete model output.
+- `analysis`: gate verdicts (`approve`, `block`, `needs_human`) are derived in Go from finding severities and declared `missing_context`, recording `StatedVerdict` and `VerdictMismatch` rather than trusting the model's self-reported verdict.
+- `analysis` rejects duplicate and noncanonical JSON field names. Only host-supplied `ObservedRun` witnesses with nonblank summaries can back `EvidenceObserved` claims. Unbacked claims are downgraded with `EvidenceDowngraded: true`.
+- `ReviewStructured` records the optional `ReviewRequest.Target`, UTC completion time, and provider routing metadata on `ReviewReport`. `FormatReviewReport` includes the required toolkit headers and labels missing metadata as `unknown`. Existing `NewCodeReviewer`, `NewCodeReviewerWithChat`, and `CodeReviewer.Review` signatures and prompts remain unchanged.
+
+### Added — Workspace Agent Skills as /trust-gated slash commands (#840)
+
+Golem now discovers workspace Agent Skills under `.agents/skills/<dir>/SKILL.md` and exposes approved skills as `/<name> [args]` slash commands in the REPL and in headless `-p` and `-goal` invocations, gated by the existing `/trust` project-context approval model.
+
+- **Hardened discovery and front-matter parsing (`projectcontext`):** Scans only immediate depth-1 `.agents/skills/<dir>/SKILL.md` directories (skipping `.claude/skills/<same-name>` duplicates so `.agents/skills` is canonical), verifies every parent directory component and `SKILL.md` with `os.Lstat` identity checks to reject symlinks and non-regular files, enforces valid UTF-8 and a hard 64 KiB raw size cap with no truncation, and parses `---` front matter using the Go standard library only (`name` matching `^[a-z0-9]+(-[a-z0-9]+)*$` and `<dir>`, control/separator/bidi-free `description`, unknown keys ignored). Invalid skill directories and collisions with built-ins or user recipes are surfaced in startup needs-attention and `/status` without blocking `/trust` for remaining valid skills or `AGENTS.md`.
+- **Snapshot `/trust` binding with zero-skill compatibility:** Discovered skills appear in `/trust` manifests (`not injected` before approval, `on /<name>` once approved and runnable, or `shadowed by user recipe /<name>` in the REPL) while skill bodies remain outside the 16 KiB always-injected `PROJECT_CONTEXT` block. Both the aggregate digest and local grant preimage hash each skill's workspace-relative slash path, exact byte size, and raw SHA-256; repositories with no skills keep byte-identical `v0.10.0` digests and grant keys.
+- **Skill invocation and delegation.** Golem refreshes project context and checks approval before invoking a skill from the verified snapshot. Changes on disk revoke approval. In the REPL, inline mentions expand only in the operator's arguments. The keyed `WORKSPACE_SKILL` frame contains only the Markdown body. Descriptions stay in the catalog. Delegation extends one hop to workspace files named in that body. System rules, operator instructions, and tool approvals still apply.
+- **Headless invocation and harness write protection.** User recipes remain REPL-only. In `-p` and `-goal`, a leading skill command requires `-trust-project-context` for the current snapshot. Invalid, disabled, and unapproved skills fail before model execution with `project_context_untrusted` in machine output. With `-no-project-context`, Golem checks only the named entry and parent metadata. Writes and edits under `.agents/` require explicit human approval and are denied headlessly even under `-allow-tool`.
+
+### Fixed — Pin final-answer recovery to the reasoning model (#832)
+
+- `agent.Orchestrator` now stamps `provider.ChatRequest.Provider` and `provider.ChatRequest.Model` on the `#767` thinking-only answer-recovery step from the reasoning step's `RouteOutcome.ActualModel`, keeping tools disabled on the recovery request.
+- `agent.NewRouterModelCallerWithChain` and Golem's configured chain caller validate pinned requests against the admitted preferred chain before routing and execute them with a single-entry `StrictChain`, preventing tool-free recovery calls from drifting to another model in the chain.
+- When the pinned reasoning model cannot be routed or reached on the recovery step, the run finishes cleanly via the reasoning step's empty-answer path instead of falling back to a model that never produced the reasoning, while still propagating caller cancellation and observer errors.
+
+### Fixed — Inherited-FD audit leaves parent descriptors intact (#711)
+
+- Keep the sandbox descriptor audit read-only so descriptor reuse cannot cause it to mark an unrelated parent descriptor close-on-exec, and refusing a host file cannot release its POSIX record locks by closing a duplicate.
+- Exempt the macOS `com.apple.netsrc` resolver socket using Seatbelt's existing child-side descriptor exclusion. The socket remains usable and unchanged in the parent, while sandboxed children start with only their configured stdio descriptors. Other inheritable descriptors remain refused.
+- Drain transient `syscall.ForkLock.RLock` windows before treating a descriptor as inheritable, with callbacks outside the lock to avoid recursive-lock deadlocks.
+- Cover descriptor reuse, host record-lock preservation, child exclusion for both command lifetimes, unchanged refusal behavior and concurrent `ForkLock` activity.
+
+### Added — Agent-memory voluntary recall benchmark metric and seeded corpus (#469)
+
+Extended `cmd/llm-bench` paired evaluation (`paired.go`, `report.go`) with a
+voluntary agent-memory recall metric family and a committed 24-trace seeded
+golden corpus (`docs/llm/memory-recall-corpus/`), kept cleanly distinct from
+`#864`'s pre-recalled `files=differ` label evaluation (`cmd/llm-bench/recall.go`).
+
+- **Seeded golden corpus (`docs/llm/memory-recall-corpus/`)**: 24 deterministic
+  traces built from `cases.json` (`-build-memory-recall-corpus`) covering all
+  three base strata (`relevant_present`=16, `none_present`=4,
+  `other_workspace`=4) and the 2026-10-29 triage addendum dimensions: retrieval
+  within the default search limit of `8` and byte budget, separate evidence-use
+  grading (LongMemEval split), stale-fact abstention, repeated failed
+  approaches, query form (`exact` vs `paraphrased`), and session lifecycle
+  (`active_session`, `post_compaction`, `post_restart`) using Golem's shipped
+  session-backed agent-memory prompt and real `memory.MemoryRecordStore`
+  replays.
+- **Paired bootstrap-CI reporting & zero-leak gate**: extended
+  `computePairedAnalysis` and `formatPairedReport` (reusing `bootstrapDeltaCI`,
+  `seed=1`, `n=10000`, and allowing label-free `-paired-report -labels ""`) to
+  report recall firing rate, false-recall rate, evidence retrieval rate,
+  evidence-use rate, use-given-retrieval, stale-fact action error rate,
+  repeated-failed-approach rate, added context bytes, per-stratum counts,
+  paired model-vs-baseline deltas with 95% CIs, and a zero cross-workspace leak
+  check.
+- **Falsifiability, prerequisites check & live baseline**: added committed
+  falsifiability tests proving removing `agent_memory_search` from the corpus
+  toolset drives recall rate to `0`, added `-check-memory-recall-prereqs` to
+  validate corpus invariants and local model availability, and published the
+  shipped-configuration baseline in
+  `docs/llm/benchmarks/2026-12-26-agent-memory-recall-baseline.md` (0
+  cross-workspace leaks).
+
+### Added — Per-grant strict-approval state and suspension reason in `/grants` (#412)
+
+- Under `-strict-approval`, `/grants` now displays each listed session grant's authoritative state (`active` vs `suspended (<reason>)`) derived from its grant scope and the conversation's exposure record.
+- Reusable tool and verifier grants (`all-edits`, `exact` command/verifier grants, and `exec-prefix` grants) report `suspended (<reason>)` with the bounded, control-sanitized, secret-redacted exposure cause (foreign source, workspace detector hit, unknown history, or unreadable record) once the conversation is exposed, while `project context` snapshot trust stays `active` because strict approval suspends only tool and verifier grants.
+- Non-strict `/grants` listings are unchanged.
+
 ## [0.10.0] - 2026-12-25
 
 ### Fixed — Credential and price isolation across configurations (#997)
