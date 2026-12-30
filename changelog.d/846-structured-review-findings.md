@@ -1,6 +1,0 @@
-### Added — Structured code review findings and derived gate verdict (#846)
-
-- `analysis`: added `CodeReviewer.ReviewStructured`, `ParseReviewReport`, `DeriveReviewVerdict`, `BuildStructuredReviewPrompt`, and `FormatReviewReport` for structured JSON code reviews (`ReviewReport`, `ReviewFinding`, `ReviewRequest`) with closed severity, evidence, and verdict enums and loud `ErrReviewMalformed` failure on malformed or incomplete model output.
-- `analysis`: gate verdicts (`approve`, `block`, `needs_human`) are derived in Go from finding severities and declared `missing_context`, recording `StatedVerdict` and `VerdictMismatch` rather than trusting the model's self-reported verdict.
-- `analysis` rejects duplicate and noncanonical JSON field names. Only host-supplied `ObservedRun` witnesses with nonblank summaries can back `EvidenceObserved` claims. Unbacked claims are downgraded with `EvidenceDowngraded: true`.
-- `ReviewStructured` records the optional `ReviewRequest.Target`, UTC completion time, and provider routing metadata on `ReviewReport`. `FormatReviewReport` includes the required toolkit headers and labels missing metadata as `unknown`. Existing `NewCodeReviewer`, `NewCodeReviewerWithChat`, and `CodeReviewer.Review` signatures and prompts remain unchanged.
