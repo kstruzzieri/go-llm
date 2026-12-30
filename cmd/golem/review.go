@@ -35,6 +35,7 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/hostgit"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 )
@@ -567,51 +568,55 @@ func screenReviewIntent(sess *replSession, goal string) string {
 	return strings.TrimSpace(bounded)
 }
 
-// resolveReviewCriteria checks the saved recipe acceptance criteria against
-// the current profile, which may have changed since the turn that produced
-// the edit. Any configured-secret match drops the entire set (fail closed).
-func resolveReviewCriteria(sess *replSession) []analysis.ReviewCriterion {
-	if sess == nil || len(sess.reviewCriteria) == 0 {
-		return nil
-	}
-	matcher := sessionBaseSecretMatcher(sess)
-	out := make([]analysis.ReviewCriterion, 0, len(sess.reviewCriteria))
-	for _, c := range sess.reviewCriteria {
-		if matcher(c.ID) || matcher(c.Text) {
-			return nil
-		}
-		out = append(out, c)
-	}
-	return out
+// A refused set retains only a fixed diagnostic. Its zero value means the
+// last edit had no criteria, which is the only case that can omit them.
+type reviewCriteriaState struct {
+	items   []analysis.ReviewCriterion
+	refusal string
 }
 
-// screenReviewCriteria screens and bounds expanded recipe acceptance criteria
-// under the same configured-secret and secretscan policy as screenReviewIntent.
-// Any configured-secret match or empty post-screen criterion drops the entire
-// set so partial or secret-bearing criteria are never sent to a reviewer.
-func screenReviewCriteria(sess *replSession, criteria []recipe.Criterion) []analysis.ReviewCriterion {
+const reviewCriteriaWithheld = "recipe criteria could not be safely included"
+
+// resolveReviewCriteria rechecks the current profile without discarding a
+// refusal or mutating the snapshot if the operator switches profiles.
+func resolveReviewCriteria(sess *replSession) reviewCriteriaState {
+	if sess == nil {
+		return reviewCriteriaState{}
+	}
+	saved := sess.reviewCriteria
+	if len(saved.items) == 0 {
+		return saved
+	}
+	matcher := sessionBaseSecretMatcher(sess)
+	for _, c := range saved.items {
+		if matcher(c.ID) || matcher(c.Text) || len(secretscan.Scan(c.ID)) > 0 {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
+		}
+	}
+	return saved
+}
+
+// screenReviewCriteria never truncates a requirement or rewrites an ID.
+// Only complete, screened sets can be evaluated by a reviewer.
+func screenReviewCriteria(sess *replSession, criteria []recipe.Criterion) reviewCriteriaState {
 	if len(criteria) == 0 {
-		return nil
+		return reviewCriteriaState{}
 	}
 	matcher := sessionBaseSecretMatcher(sess)
 	remaining := reviewCriteriaMaxTotalBytes
 	out := make([]analysis.ReviewCriterion, 0, len(criteria))
 	for _, c := range criteria {
 		id := strings.TrimSpace(c.ID)
-		if id == "" || matcher(c.ID) || matcher(id) {
-			return nil
+		if !promptfence.ValidCriterionID(c.ID) || matcher(c.ID) || (id != c.ID && matcher(id)) || len(secretscan.Scan(id)) > 0 {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
 		}
-		capBytes := min(reviewCriterionMaxBytes, remaining)
-		if capBytes <= 0 {
-			return nil
+		screened, _, err := screenHandoffText("review criterion", c.Text, matcher, false)
+		text := strings.TrimSpace(screened)
+		if err != nil || text == "" || (text != c.Text && matcher(text)) {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
 		}
-		bounded, _, err := screenAndBoundText("review criterion", strings.TrimSpace(c.Text), capBytes, matcher, false)
-		if err != nil {
-			return nil
-		}
-		text := strings.TrimSpace(bounded)
-		if text == "" {
-			return nil
+		if len(text) > reviewCriterionMaxBytes || len(text) > remaining {
+			return reviewCriteriaState{refusal: "recipe criteria exceed the review limit (4 KiB each, 16 KiB total)"}
 		}
 		remaining -= len(text)
 		out = append(out, analysis.ReviewCriterion{
@@ -619,7 +624,7 @@ func screenReviewCriteria(sess *replSession, criteria []recipe.Criterion) []anal
 			Text: text,
 		})
 	}
-	return out
+	return reviewCriteriaState{items: out}
 }
 
 // buildReviewRequest assembles the isolated agent.Request for a /review run:
@@ -639,11 +644,10 @@ func buildReviewRequest(
 	budget agent.Budget,
 ) (agent.Request, string, error) {
 	userPrompt, _, err := analysis.BuildStructuredReviewPrompt(analysis.ReviewRequest{
-		Diff:     collected.diff,
-		Intent:   intent,
-		Criteria: criteria,
-		Target:   collected.target,
-	}, "")
+		Diff:   collected.diff,
+		Intent: intent,
+		Target: collected.target,
+	}, "", analysis.WithReviewCriteria(criteria))
 	if err != nil {
 		return agent.Request{}, "", fmt.Errorf("golem: build review prompt: %w", err)
 	}
@@ -1389,6 +1393,13 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 		}
 	}
 
+	saved := resolveReviewCriteria(sess)
+	if saved.refusal != "" {
+		_, _ = fmt.Fprintln(out, "review failed: "+saved.refusal)
+		return
+	}
+	criteria := saved.items
+
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), sess.interrupts)
 	defer cancel()
 
@@ -1468,7 +1479,6 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 	}
 
 	intent := resolveReviewIntent(sess)
-	criteria := resolveReviewCriteria(sess)
 	req, structuredPrompt, err := buildReviewRequest(sess, collected, intent, criteria, reviewTools, budget)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "review failed: "+describeFailure(err).line("review request could not be constructed"))

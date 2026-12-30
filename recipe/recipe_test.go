@@ -1243,6 +1243,16 @@ func TestParseVersion2Criteria(t *testing.T) {
 			diagnostic: "criteria[0].text",
 		},
 		{
+			name:       "v2 line separator in id aliases a space in the prompt",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"a b","text":"first"},{"id":"a\u2028b","text":"second"}]}`,
+			diagnostic: "criteria[1].id",
+		},
+		{
+			name:       "v2 id with paragraph separator",
+			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"\u2029ac","text":"ok"}]}`,
+			diagnostic: "criteria[0].id",
+		},
+		{
 			name:       "v2 id with C0 control",
 			document:   `{"version":2,"name":"review","description":"Review code.","goal":"Review it.","criteria":[{"id":"ac\u00001","text":"ok"}]}`,
 			diagnostic: "criteria[0].id",

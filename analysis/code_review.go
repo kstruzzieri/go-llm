@@ -17,6 +17,7 @@ type reviewConfig struct {
 	language     string
 	focus        string
 	observedRuns []ObservedRun
+	criteria     []ReviewCriterion
 }
 
 // ReviewOption configures a code review request.
@@ -45,6 +46,15 @@ func WithObservedRuns(runs []ObservedRun) ReviewOption {
 	copied := append([]ObservedRun(nil), runs...)
 	return func(cfg *reviewConfig) {
 		cfg.observedRuns = copied
+	}
+}
+
+// WithReviewCriteria supplies an ordered copy of acceptance criteria for
+// ReviewStructured and BuildStructuredReviewPrompt. Review ignores this option.
+func WithReviewCriteria(criteria []ReviewCriterion) ReviewOption {
+	copied := append([]ReviewCriterion(nil), criteria...)
+	return func(cfg *reviewConfig) {
+		cfg.criteria = copied
 	}
 }
 

@@ -1128,8 +1128,10 @@ func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
 		answer,
 		// Turn 3: non-recipe goal edits notes.txt -> replaces intent and clears criteria
 		writeToolCallResponse("w2", "notes.txt", "second\n"), answer,
-		// Turn 4: v2 recipe edits notes.txt again -> restores criteria before /new
+		// Turn 4: v2 recipe edits notes.txt again -> restores criteria before /clear
 		writeToolCallResponse("w3", "notes.txt", "third\n"), answer,
+		// Turn 5: the expanded criterion exceeds the review limit.
+		writeToolCallResponse("w4", "notes.txt", "fourth\n"), answer,
 	}}
 	sess, _ := newCheckpointWriteSession(t, caller, dir)
 	sess.root = dir
@@ -1149,7 +1151,7 @@ func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
 
 	// Turn 1: v2 recipe edits -> expanded criteria saved.
 	runLine("/implement parser")
-	got := resolveReviewCriteria(sess)
+	got := resolveReviewCriteria(sess).items
 	if len(got) != 2 || got[0].ID != "ac-1" || got[0].Text != "Covers parser with tests." || got[1].ID != "ac-2" {
 		t.Fatalf("after v2 recipe edit: reviewCriteria = %#v, want expanded criteria", got)
 	}
@@ -1159,30 +1161,35 @@ func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
 
 	// Turn 2: non-editing chat turn -> preserves criteria alongside reviewIntent.
 	runLine("explain what you changed")
-	if got := resolveReviewCriteria(sess); len(got) != 2 {
+	if got := resolveReviewCriteria(sess).items; len(got) != 2 {
 		t.Fatalf("after chat turn: reviewCriteria = %#v, want preserved 2 criteria", got)
 	}
 
 	// Turn 3: non-recipe editing turn -> clears criteria.
 	runLine("make a follow-up edit")
-	if got := resolveReviewCriteria(sess); len(got) != 0 {
+	if got := resolveReviewCriteria(sess); len(got.items) != 0 || got.refusal != "" {
 		t.Fatalf("after non-recipe edit: reviewCriteria = %#v, want nil", got)
 	}
 
 	// Turn 4: v2 recipe edit again, then /clear and /new clear criteria.
 	runLine("/implement lexer")
-	if got := resolveReviewCriteria(sess); len(got) != 2 || got[0].Text != "Covers lexer with tests." {
+	if got := resolveReviewCriteria(sess).items; len(got) != 2 || got[0].Text != "Covers lexer with tests." {
 		t.Fatalf("after second v2 recipe edit: reviewCriteria = %#v", got)
 	}
 	runLine("/clear")
-	if got := resolveReviewCriteria(sess); len(got) != 0 {
+	if got := resolveReviewCriteria(sess); len(got.items) != 0 || got.refusal != "" {
 		t.Fatalf("after /clear: reviewCriteria = %#v, want nil", got)
 	}
 
-	// /new clears criteria.
-	sess.reviewCriteria = []analysis.ReviewCriterion{{ID: "ac-1", Text: "check"}}
+	// Refusals survive checkpoint capture and share the same reset boundaries.
+	// /clear dropped the fixture's previous write grant.
+	sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
+	runLine("/implement " + strings.Repeat("x", reviewCriterionMaxBytes))
+	if got := resolveReviewCriteria(sess); got.refusal == "" || len(got.items) != 0 {
+		t.Fatal("checkpoint lost the refusal or retained partial criteria")
+	}
 	runLine("/new")
-	if got := resolveReviewCriteria(sess); len(got) != 0 {
+	if got := resolveReviewCriteria(sess); len(got.items) != 0 || got.refusal != "" {
 		t.Fatalf("after /new: reviewCriteria = %#v, want nil", got)
 	}
 
@@ -1200,10 +1207,10 @@ func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess.session = sessObj
-	sess.reviewCriteria = []analysis.ReviewCriterion{{ID: "ac-1", Text: "check"}}
+	sess.reviewCriteria.items = []analysis.ReviewCriterion{{ID: "ac-1", Text: "check"}}
 	var resumeOut bytes.Buffer
 	dispatchSlash(t.Context(), &resumeOut, sess, "/resume golem:saved-other")
-	if got := resolveReviewCriteria(sess); len(got) != 0 {
+	if got := resolveReviewCriteria(sess); len(got.items) != 0 || got.refusal != "" {
 		t.Fatalf("after /resume: reviewCriteria = %#v, want nil (out=%q)", got, resumeOut.String())
 	}
 
@@ -1212,23 +1219,22 @@ func TestReviewRecipeV2CriteriaLifecycleAndScreening(t *testing.T) {
 		s := &replSession{}
 		raw := []recipe.Criterion{{ID: "ac-1", Text: "Verify secret handling"}}
 		s.reviewCriteria = screenReviewCriteria(s, raw)
-		if len(resolveReviewCriteria(s)) != 1 {
+		if len(resolveReviewCriteria(s).items) != 1 {
 			t.Fatal("expected clean criterion to survive screening")
 		}
 		// Profile switch introduces a configured secret matching saved criterion.
 		s.secretMatcher = func(text string) bool { return strings.Contains(text, "Verify secret") }
-		if got := resolveReviewCriteria(s); len(got) != 0 {
+		if got := resolveReviewCriteria(s); got.refusal == "" || len(got.items) != 0 {
 			t.Fatalf("profile switch must drop matching criteria, got %#v", got)
 		}
-		// Secret beyond truncation cap must still fail closed before truncation.
+		// Screen the entire input before applying the byte budget.
 		long := strings.Repeat("detail ", reviewCriterionMaxBytes)
-		if got := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: long + "Verify secret"}}); got != nil {
-			t.Fatalf("must screen full criterion before truncating, got %#v", got)
+		if got := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: long + "Verify secret"}}); got.refusal != reviewCriteriaWithheld || len(got.items) != 0 {
+			t.Fatal("full criterion must be screened before size checks")
 		}
-		// Generic secret token (e.g., ghp_...) is redacted and bounded.
 		s.secretMatcher = nil
 		token := "ghp_" + strings.Repeat("Q", 36)
-		redacted := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: "Check " + token + " " + long}})
+		redacted := screenReviewCriteria(s, []recipe.Criterion{{ID: "ac-1", Text: "Check " + token}}).items
 		if len(redacted) != 1 || !strings.HasPrefix(redacted[0].Text, "Check ") ||
 			strings.Contains(redacted[0].Text, token) || len(redacted[0].Text) > reviewCriterionMaxBytes {
 			t.Fatalf("criterion must be redacted and bounded, got %#v", redacted)
@@ -1273,17 +1279,16 @@ func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
 			{"id": "ac-3", "status": "cannot_tell", "evidence": "integration suite not in diff"},
 		}, "approve")
 		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
-		h.sess.reviewCriteria = criteria
+		h.sess.reviewCriteria.items = criteria
 
 		var out bytes.Buffer
 		dispatchSlash(t.Context(), &out, h.sess, "/review")
 		got := out.String()
 		for _, want := range []string{
 			"derived_verdict: block\n",
-			"## Criteria\n\n",
-			"- ac-1: not_met — main.go:3 returns a - b\n",
-			"- ac-2: met — main_test.go covers add\n",
-			"- ac-3: cannot_tell — integration suite not in diff\n",
+			"missing: acceptance evidence for ac-1: not_met — main.go:3 returns a - b\n",
+			"loaded: acceptance evidence for ac-2: met — main_test.go covers add\n",
+			"missing: acceptance evidence for ac-3: cannot_tell — integration suite not in diff\n",
 			"staged for the next goal",
 		} {
 			if !strings.Contains(got, want) {
@@ -1307,7 +1312,7 @@ func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
 			{"id": "ac-3", "status": "cannot_tell", "evidence": "no live test run in diff"},
 		}, "approve")
 		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
-		h.sess.reviewCriteria = criteria
+		h.sess.reviewCriteria.items = criteria
 
 		var out bytes.Buffer
 		dispatchSlash(t.Context(), &out, h.sess, "/review")
@@ -1318,7 +1323,7 @@ func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
 		if strings.Contains(got, "derived_verdict: approve\n") {
 			t.Fatalf("cannot_tell folded into approve:\n%s", got)
 		}
-		if !strings.Contains(got, "- ac-3: cannot_tell — no live test run in diff\n") {
+		if !strings.Contains(got, "missing: acceptance evidence for ac-3: cannot_tell — no live test run in diff\n") {
 			t.Fatalf("cannot_tell line missing or folded into met:\n%s", got)
 		}
 	})
@@ -1330,7 +1335,7 @@ func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
 			{"id": "ac-2", "status": "met", "evidence": "ok"},
 		}, "approve")
 		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
-		h.sess.reviewCriteria = criteria
+		h.sess.reviewCriteria.items = criteria
 		prior := &agent.Advisory{Source: "prior", Content: "keep me"}
 		h.sess.advisory = prior
 
@@ -1344,24 +1349,65 @@ func TestReviewRecipeV2CriteriaEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("configured secret in criteria is dropped before reviewer contact", func(t *testing.T) {
+	t.Run("profile switch refuses matching criteria before reviewer contact", func(t *testing.T) {
 		const secret = "SECRET_CRITERION_TOKEN_853"
 		reply := sampleValidReviewJSON(nil, nil, "approve")
 		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
 		h.sess.secretMatcher = func(s string) bool { return strings.Contains(s, secret) }
-		h.sess.reviewCriteria = []analysis.ReviewCriterion{
+		h.sess.reviewCriteria.items = []analysis.ReviewCriterion{
 			{ID: "ac-1", Text: "Ensure " + secret + " is checked"},
 		}
 
 		var out bytes.Buffer
 		dispatchSlash(t.Context(), &out, h.sess, "/review")
-		if len(h.chatReqs) != 1 {
-			t.Fatalf("expected 1 review request, got %d; out:\n%s", len(h.chatReqs), out.String())
+		if len(h.chatReqs) != 0 || !strings.Contains(out.String(), reviewCriteriaWithheld) || strings.Contains(out.String(), secret) {
+			t.Fatal("expected a safe refusal without contacting the reviewer")
 		}
-		msgs, _ := h.chatReqs[0]["messages"].([]any)
-		userMsg, _ := msgs[1].(map[string]any)["content"].(string)
-		if strings.Contains(userMsg, secret) || strings.Contains(userMsg, "ACCEPTANCE_CRITERIA") {
-			t.Fatalf("secret-bearing criteria leaked to reviewer:\n%s", userMsg)
+	})
+
+	t.Run("only complete screened sets can be reviewed", func(t *testing.T) {
+		reply := sampleValidReviewJSON(nil, nil, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		prior := &agent.Advisory{Source: "prior", Content: "keep me"}
+		h.sess.advisory = prior
+		full := strings.Repeat("x", reviewCriterionMaxBytes)
+		atLimit := []recipe.Criterion{{ID: "a", Text: full}, {ID: "b", Text: full}, {ID: "c", Text: full}, {ID: "d", Text: full}}
+		oneByteLeft := slices.Clone(atLimit)
+		oneByteLeft[3].Text = full[1:]
+		if got := screenReviewCriteria(h.sess, atLimit); got.refusal != "" || len(got.items) != 4 || got.items[3].Text != full {
+			t.Fatal("exactly 16 KiB of criteria should survive intact")
+		}
+		token := "ghp_" + strings.Repeat("Q", 36)
+		for _, tc := range []struct {
+			name   string
+			input  []recipe.Criterion
+			reason string
+		}{
+			{"single oversized criterion", []recipe.Criterion{{ID: "a", Text: full + "!"}}, "exceed the review limit"},
+			{"total limit exhausted", append(atLimit, recipe.Criterion{ID: "e", Text: "x"}), "exceed the review limit"},
+			{"last criterion would be truncated", append(oneByteLeft, recipe.Criterion{ID: "e", Text: "xx"}), "exceed the review limit"},
+			{"generic secret in ID", []recipe.Criterion{{ID: "a", Text: "safe"}, {ID: token, Text: "check"}}, reviewCriteriaWithheld},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h.sess.reviewCriteria = screenReviewCriteria(h.sess, tc.input)
+				if len(h.sess.reviewCriteria.items) != 0 {
+					t.Fatal("refusal retained criterion data")
+				}
+				var out bytes.Buffer
+				dispatchSlash(t.Context(), &out, h.sess, "/review")
+				if !strings.Contains(out.String(), tc.reason) || strings.Contains(out.String(), token) || strings.Contains(out.String(), "approve") {
+					t.Fatal("review must safely explain the refusal without a verdict")
+				}
+				if len(h.chatReqs) != 0 || h.sess.advisory != prior {
+					t.Fatal("refused review contacted the model or replaced prior advice")
+				}
+			})
+		}
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/clear")
+		dispatchSlash(t.Context(), &out, h.sess, "/review")
+		if len(h.chatReqs) != 1 || !strings.Contains(out.String(), "derived_verdict: approve") || strings.Contains(h.rawBodies[0], "ACCEPTANCE_CRITERIA") {
+			t.Fatal("clear did not restore ordinary review")
 		}
 	})
 }

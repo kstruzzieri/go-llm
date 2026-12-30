@@ -20,7 +20,6 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/agent/tools"
-	"github.com/kstruzzieri/go-llm/analysis"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/conversation"
@@ -303,7 +302,7 @@ type replSession struct {
 	reviewIntent string
 	// reviewCriteria holds the screened acceptance criteria from the most recent
 	// recipe turn with checkpointed edits, sharing reviewIntent's lifecycle.
-	reviewCriteria []analysis.ReviewCriterion
+	reviewCriteria reviewCriteriaState
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -1235,7 +1234,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// failed. Never retain a blocked goal or replace intent on a chat turn.
 	if savedCP.Files > 0 {
 		sess.reviewIntent = ""
-		sess.reviewCriteria = nil
+		sess.reviewCriteria = reviewCriteriaState{}
 		if !sensitiveBlock && !canaryBlock {
 			sess.reviewIntent = screenReviewIntent(sess, opts.reviewIntent)
 			sess.reviewCriteria = screenReviewCriteria(sess, opts.reviewCriteria)
@@ -1568,7 +1567,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
 		if sess.session == nil {
 			sess.changes.reset()
 			sess.resetAuthorState()
@@ -1594,7 +1593,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
+		sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
 		if sess.session == nil {
 			sess.changes.reset()
 			sess.resetAuthorState()
@@ -1653,7 +1652,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			sess.pressure = nil
 			sess.advisory = nil
-			sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", nil
+			sess.recentFailures, sess.lastGoal, sess.reviewIntent, sess.reviewCriteria = nil, "", "", reviewCriteriaState{}
 			sess.changes.reset()
 			sess.syncAuthorsFromSession()
 			_, _ = fmt.Fprintln(out, info.line())

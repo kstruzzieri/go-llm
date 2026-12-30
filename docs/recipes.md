@@ -98,19 +98,18 @@ fails its indexed input-name validation.
 In version 2, each entry in `criteria` must be a JSON object with exactly two
 string keys, `id` and `text` (`id` and `text` are rejected outside
 `criteria[*]`). Each `id` must be nonblank, unique after whitespace trimming,
-and free of Unicode control (`Cc`) and format (`Cf`) characters (including bidi
-overrides and zero-width joiners). Each `text` must be nonblank and is
+and free of Unicode control (`Cc`) and format (`Cf`) characters, line separators
+(U+2028) and paragraph separators (U+2029). This keeps IDs distinct when they
+appear on one line in a review. Each `text` must be nonblank and is
 template-bearing (`{{inputs.name}}`) under the same rules as `goal` and
 `context`; authored prose such as newlines and tabs is preserved.
 
 A present `model_hint` contains exactly one nonblank `role` or `use_case`.
 Unicode control (`Cc`) and format (`Cf`) characters, including bidi overrides
 and zero-width joiners, are rejected in hints. Other spelling, case, and
-whitespace are preserved exactly, and the vocabulary is open. This restriction
-applies only to routing hints; authored prose is preserved. The hint is advisory:
-a caller may ignore it. A role is only a configured role key and a use case is
-only a configured use-case key;
-neither selects a provider, endpoint, or model directly.
+whitespace are preserved exactly, and the vocabulary is open. A caller may
+ignore the hint. A role or use case names a configured key. Neither selects
+a provider, endpoint, or model directly.
 
 Both version 1 and version 2 have closed schemas. `$schema`, `provider`,
 `model`, `endpoint`, `tools`, `permissions`, `system`, `commands`, `steps`,
@@ -210,7 +209,7 @@ template. An exact loaded `/recipe` is allowed; otherwise `/recipe` suggests
 `/recipes` without executing it.
 
 At startup and explicit reload, Golem validates JSON, metadata, and active
-references in both templates before publishing the catalog. At startup each
+references in all templates before publishing the catalog. At startup each
 file that does not load is one entry naming the file and why, for example
 `recipe bad.recipe.json was not loaded: it is not a valid recipe`, with
 `/recipes reload` as the repair; reload diagnostics identify filenames,
@@ -240,16 +239,28 @@ supplied, and by `recipe.MaxStepsLimit` = 200). Golem Workbench projects `read_o
 metadata without exposing `goal`, `context`, input `default` values, or
 version 2 criterion `text`.
 
-When a version 2 recipe with `criteria` runs in the REPL and produces
-checkpointed file edits, Golem screens the expanded criteria under the same
-configured-secret and `secretscan` policy as `reviewIntent` (re-checked against
-the active profile at `/review` time, and cleared on `/clear`, `/new`,
-successful `/resume`, or any subsequent editing turn). Running `/review`
-(including `--with <consultant>`) fences those active criteria into the review
-prompt, requires a closed-enum outcome (`met`, `not_met`, or `cannot_tell`) and
-evidence for every requested ID, never folds `cannot_tell` into `met` or
-`approve` (`not_met` blocks, `cannot_tell` yields `needs_human`), and reports
-one line per criterion.
+When a version 2 recipe produces checkpointed file edits, Golem saves its
+screened criteria for `/review` and `/review --with <consultant>`. Golem
+redacts recognizable secrets in criterion text. An ID must retain its identity,
+so a secret detected in an ID prevents review. A configured credential in
+either field also prevents review. Golem checks the active profile again at
+review time. The screened text must fit 4 KiB per criterion and 16 KiB total.
+If the complete set cannot be included, review stops before contacting either
+reviewer and preserves the previous advisory. A subsequent checkpointed edit
+replaces this state. `/clear`, `/new` and a successful `/resume` discard it.
+
+Each reviewer receives fenced criteria and must provide a status and written
+evidence for every ID. Golem reports one line per criterion. A `not_met`
+result blocks approval. A `cannot_tell` result requires human review unless
+another result or finding already blocks approval.
+
+Go callers can pass `analysis.WithReviewCriteria(criteria)` to
+`ReviewStructured` or `BuildStructuredReviewPrompt`. When building the prompt
+directly, pass the same criteria to `ParseReviewReportWithCriteria`.
+`FormatReviewReport` records acceptance evidence under `## Context`. The
+toolkit treats missing acceptance evidence as requiring human review at
+minimum. Use `ReviewReport.Verdict` for the Go gate, which blocks on
+`not_met` even without a High or Critical finding.
 
 `/recipes` lists the directory and valid commands sorted by name, with positional
 usage and descriptions. `/help` appends those same command entries. Unknown

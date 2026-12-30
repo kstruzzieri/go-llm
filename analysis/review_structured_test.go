@@ -951,8 +951,8 @@ func TestFormatReviewReport(t *testing.T) {
 
 	t.Run("criteria render one line per criterion", func(t *testing.T) {
 		rep := &ReviewReport{
-			Verdict:        VerdictNeedsHuman,
-			StatedVerdict:  VerdictNeedsHuman,
+			Verdict:        VerdictBlock,
+			StatedVerdict:  VerdictBlock,
 			Findings:       []ReviewFinding{},
 			MissingContext: []string{},
 			Criteria: []CriterionResult{
@@ -962,14 +962,23 @@ func TestFormatReviewReport(t *testing.T) {
 			},
 		}
 		got := FormatReviewReport(rep)
+		var sections []string
+		for line := range strings.SplitSeq(got, "\n") {
+			if strings.HasPrefix(line, "## ") {
+				sections = append(sections, line)
+			}
+		}
+		if !slices.Equal(sections, []string{"## Context", "## Findings", "## Verification", "## Escalation", "## Next"}) {
+			t.Fatalf("unexpected toolkit sections: %v", sections)
+		}
 		for _, want := range []string{
-			"## Criteria\n\n",
-			"- ac-1: met — diff adds tests\n",
-			"- ac-2: not_met — missing wrap on error path\n",
-			"- ac-3: cannot_tell — runtime check not in diff\n",
+			"loaded: acceptance evidence for ac-1: met — diff adds tests\n",
+			"missing: acceptance evidence for ac-2: not_met — missing wrap on error path\n",
+			"missing: acceptance evidence for ac-3: cannot_tell — runtime check not in diff\n",
+			"- asserted: The Go review gate blocks this change because an acceptance criterion was not met.\n",
 		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("formatted report missing %q:\n%s", want, got)
+			if strings.Count(got, want) != 1 {
+				t.Errorf("expected exactly one %q in report:\n%s", want, got)
 			}
 		}
 	})
@@ -996,10 +1005,12 @@ func TestStructuredReviewCriteria(t *testing.T) {
 	})
 
 	t.Run("prompt with criteria fences ACCEPTANCE_CRITERIA and requires criteria schema", func(t *testing.T) {
-		prompt, _, err := BuildStructuredReviewPrompt(ReviewRequest{
-			Diff:     "+x",
-			Criteria: criteria,
-		}, "")
+		// Existing callers can still use ReviewRequest as a map key.
+		var _ map[ReviewRequest]bool
+		input := slices.Clone(criteria)
+		opt := WithReviewCriteria(input)
+		input[0].ID = "changed"
+		prompt, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x"}, "", opt)
 		if err != nil {
 			t.Fatalf("BuildStructuredReviewPrompt: %v", err)
 		}
@@ -1010,6 +1021,8 @@ func TestStructuredReviewCriteria(t *testing.T) {
 			"Adds unit tests for the new behavior.",
 			"ac-2]",
 			"ac-3]",
+			"findings[].evidence MUST be one of",
+			"criteria[].evidence MUST give a non-empty, free-text justification",
 		} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("prompt missing %q:\n%s", want, prompt)
@@ -1024,11 +1037,13 @@ func TestStructuredReviewCriteria(t *testing.T) {
 		invalidSets := [][]ReviewCriterion{
 			{{ID: "   ", Text: "ok"}},
 			{{ID: "ac\u202e1", Text: "ok"}},
+			{{ID: "a b", Text: "one"}, {ID: "a\u2028b", Text: "two"}},
+			{{ID: "a\u2029b", Text: "ok"}},
 			{{ID: "ac-1", Text: "one"}, {ID: "ac-1", Text: "two"}},
 			{{ID: "ac-1", Text: "   "}},
 		}
 		for _, set := range invalidSets {
-			if _, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x", Criteria: set}, ""); err == nil {
+			if _, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x"}, "", WithReviewCriteria(set)); err == nil {
 				t.Errorf("BuildStructuredReviewPrompt(%+v) = nil, want error", set)
 			}
 			called := false
@@ -1036,7 +1051,7 @@ func TestStructuredReviewCriteria(t *testing.T) {
 				called = true
 				return nil, nil
 			}, nil, "m")
-			if _, err := cr.ReviewStructured(context.Background(), ReviewRequest{Diff: "+x", Criteria: set}); err == nil {
+			if _, err := cr.ReviewStructured(context.Background(), ReviewRequest{Diff: "+x"}, WithReviewCriteria(set)); err == nil {
 				t.Errorf("ReviewStructured(%+v) = nil, want error", set)
 			}
 			if called {
@@ -1049,6 +1064,13 @@ func TestStructuredReviewCriteria(t *testing.T) {
 		raw := `{"findings":[],"missing_context":[],"criteria":[],"stated_verdict":"approve"}`
 		if _, err := ParseReviewReport(raw, nil); !errors.Is(err, ErrReviewMalformed) {
 			t.Fatalf("ParseReviewReport(unexpected criteria) error = %v, want ErrReviewMalformed", err)
+		}
+	})
+
+	t.Run("response IDs cannot hide line separators in trimmed whitespace", func(t *testing.T) {
+		raw := `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1\u2029","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`
+		if _, err := ParseReviewReportWithCriteria(raw, nil, criteria[:1]); !errors.Is(err, ErrReviewMalformed) {
+			t.Fatalf("response ID with line separator: %v", err)
 		}
 	})
 
@@ -1191,10 +1213,7 @@ func TestStructuredReviewCriteria(t *testing.T) {
 				Done: true,
 			}, nil
 		}, nil, "reviewer-m")
-		rep, err := cr.ReviewStructured(context.Background(), ReviewRequest{
-			Diff:     "+return nil",
-			Criteria: criteria,
-		})
+		rep, err := cr.ReviewStructured(context.Background(), ReviewRequest{Diff: "+return nil"}, WithReviewCriteria(criteria))
 		if err != nil {
 			t.Fatalf("ReviewStructured: %v", err)
 		}

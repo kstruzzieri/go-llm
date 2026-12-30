@@ -15,6 +15,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/analysis"
+	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 func consultJSONTranscript(t *testing.T, answer string) string {
@@ -242,6 +243,24 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 		}
 	})
 
+	t.Run("withheld recipe IDs stop both reviewers", func(t *testing.T) {
+		reply := sampleValidReviewJSON(nil, nil, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.interceptorsOn = true
+		h.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, reply))
+		h.sess.reviewCriteria = screenReviewCriteria(h.sess, []recipe.Criterion{{ID: "ghp_" + strings.Repeat("Q", 36), Text: "check"}})
+		prior := makePrior()
+		h.sess.advisory = prior
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review --with claude")
+		if !strings.Contains(out.String(), reviewCriteriaWithheld) || len(h.chatReqs) != 0 || h.sess.advisory != prior {
+			t.Fatal("refused comparison must preserve prior advice and avoid model calls")
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(h.sess.consultants["claude"].Command), "stdin")); !os.IsNotExist(err) {
+			t.Fatal("refused comparison should not reach the consultant")
+		}
+	})
+
 	t.Run("criteria reported per line in consultant comparison and malformed consultant criteria fail loudly", func(t *testing.T) {
 		criteria := []analysis.ReviewCriterion{
 			{ID: "ac-1", Text: "add returns a + b"},
@@ -261,7 +280,7 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 		h.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
 			agent.WithInterceptors(interceptor.Defaults()...))
 		h.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, consultJSON))
-		h.sess.reviewCriteria = criteria
+		h.sess.reviewCriteria.items = criteria
 
 		var out bytes.Buffer
 		dispatchSlash(t.Context(), &out, h.sess, "/review --with claude")
@@ -270,8 +289,8 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 			"### Criteria\n",
 			"- ac-1: local=not_met (subtracts at main.go:3) | consultant=not_met (wrong operator)\n",
 			"- ac-2: local=cannot_tell (no runtime output) | consultant=met (verified statically)\n",
-			"- ac-1: not_met — subtracts at main.go:3\n",
-			"- ac-2: cannot_tell — no runtime output\n",
+			"missing: acceptance evidence for ac-1: not_met — subtracts at main.go:3\n",
+			"missing: acceptance evidence for ac-2: cannot_tell — no runtime output\n",
 			"staged for the next goal",
 		} {
 			if !strings.Contains(got, want) {
@@ -292,7 +311,7 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 		h2.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
 			agent.WithInterceptors(interceptor.Defaults()...))
 		h2.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, badConsultJSON))
-		h2.sess.reviewCriteria = criteria
+		h2.sess.reviewCriteria.items = criteria
 		prior := makePrior()
 		h2.sess.advisory = prior
 

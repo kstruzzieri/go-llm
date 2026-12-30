@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/kstruzzieri/go-llm/internal/promptfence"
 )
 
 const (
@@ -357,8 +359,8 @@ func validateCriteria(criteria []Criterion) error {
 	seenIDs := make(map[string]struct{}, len(criteria))
 	for i, c := range criteria {
 		trimmedID := strings.TrimSpace(c.ID)
-		if trimmedID == "" || containsHintControl(c.ID) {
-			return fmt.Errorf("criteria[%d].id: must be nonblank and contain no control or format characters", i)
+		if !promptfence.ValidCriterionID(c.ID) {
+			return fmt.Errorf("criteria[%d].id: must be nonblank and contain no control, format or line separator characters", i)
 		}
 		if _, exists := seenIDs[trimmedID]; exists {
 			return fmt.Errorf("criteria[%d].id: duplicate %q", i, trimmedID)
