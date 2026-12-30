@@ -1,0 +1,14 @@
+name: govulncheck (release)
+
+# Scans every release pull request, whatever it changes. See govulncheck.yml.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release scan
+    uses: ./.github/workflows/govulncheck.yml

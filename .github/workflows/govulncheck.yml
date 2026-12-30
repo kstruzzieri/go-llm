@@ -1,0 +1,64 @@
+name: govulncheck
+
+# The vulnerability database changes without the code changing, so the main
+# trigger is a schedule, and a failed run is the alert. A newly published
+# advisory must not block unrelated work, so only two kinds of pull request are
+# scanned: those that change go.mod or go.sum, here, and release pull requests
+# into main, through govulncheck-release.yml. That is a second file because
+# GitHub requires a trigger's branches and paths filters to match together, so
+# one pull_request trigger cannot say "these paths, or this base".
+on:
+  schedule:
+    # Mondays at 07:17 UTC, on the default branch (develop).
+    - cron: '17 7 * * 1'
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    branches-ignore: [main]
+    paths: [go.mod, go.sum]
+
+# Cancel stale PR runs on new pushes; let scheduled and manual runs complete
+concurrency:
+  group: govulncheck-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Reachable vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          # A scheduled run would save its small cache on develop under the key
+          # the CI jobs use. Every pull request would then restore that one and
+          # never save its own, fuller cache.
+          cache: false
+
+      # Installed before GOOS is set, so the tool is built for the runner.
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      # The packages that get built differ by platform, and GOOS is enough to
+      # select them from a Linux runner. Scan every platform before failing.
+      # Status 3 means reachable vulnerabilities; any other failure means the
+      # scan did not finish, which must not pass either.
+      - name: Scan every release platform
+        run: |
+          failed=0
+          for goos in linux darwin windows; do
+            printf '\n== GOOS=%s ==\n' "$goos"
+            rc=0
+            GOOS="$goos" govulncheck ./... || rc=$?
+            case "$rc" in
+              0) ;;
+              3) echo "::error::reachable vulnerabilities on $goos"; failed=1 ;;
+              *) echo "::error::govulncheck could not scan $goos (status $rc)"; failed=1 ;;
+            esac
+          done
+          exit "$failed"
