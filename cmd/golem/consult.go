@@ -167,6 +167,7 @@ func handleConsult(ctx context.Context, out io.Writer, sess *replSession, line s
 		_, _ = fmt.Fprintf(out, "replaced staged advice from %s\n", sess.advisory.Source)
 	}
 	sess.advisory = &adv
+	sess.recordDecisionAdvisoryStaged(out, adv.Source, adv.Digest)
 	// adv.Tool, not r.Adapter+r.Version: the terminal shows the operator the
 	// same attribution line the model is given, from the same value.
 	_, _ = fmt.Fprintf(out, "%s (%s, model %s, exit %d, %s):\n%s\n",

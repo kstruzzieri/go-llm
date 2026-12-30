@@ -67,6 +67,7 @@ type flags struct {
 	allowWrite          bool
 	allowExec           bool
 	strictApproval      bool // -strict-approval: suspend reusable approvals once a conversation is exposed (#584)
+	decisionLedger      bool // -decision-ledger: opt-in signed decision ledger (ADR 0005)
 	scratch             bool
 	delegate            bool
 	delegateSet         bool
@@ -210,6 +211,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.allowWrite, "allow-write", false, "enable approval-gated write_file/edit_file tools")
 	fs.BoolVar(&f.allowExec, "allow-exec", false, "enable the approval-gated run_command and background command tools (start/status/tail/stop)")
 	fs.BoolVar(&f.strictApproval, "strict-approval", false, "suspend reusable approvals (session grants, /auto-edits) after outside content, unknown provenance, command output under Seatbelt or bwrap with network allowed, or a strong workspace detector hit with -interceptors. Each file write or edit, command, background start, verifier run and agent-memory write then asks [y/N] every time or is denied headlessly (including in -p even with -allow-tool). With -sandbox seatbelt|bwrap and -sandbox-network allowed those commands run with network denied (checked at startup). AgentFlow modes only perform the startup check")
+	fs.BoolVar(&f.decisionLedger, "decision-ledger", false, "enable the opt-in signed decision ledger recording host approval-boundary events (zero impact when off)")
 	fs.DurationVar(&f.screenBudget, "credential-screen-budget", 5*time.Second, "time the credential screen may spend reading the workspace before each command (5s to 5m); a longer budget makes a large workspace usable, not fast: every command waits for the read")
 	fs.BoolVar(&f.scratch, "scratch", false, "run approved commands in a disposable snapshot of the workspace with .git omitted (requires -allow-exec): accident isolation on the host runtime, an enforced write boundary under a sandbox runtime; artifacts reach the real workspace only via approved promote_artifact (needs -allow-write)")
 	fs.BoolVar(&f.delegate, "delegate", false, "enable the delegate_code tool (route a scoped codegen sub-task to a specialist model)")
@@ -2646,6 +2648,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// .golem.json): a cancellation landing during a write batch then surfaces
 	// from verifyBatch instead of from the next model call. Both end the run
 	// as canceled.
+	var decisionStore *decisionLedgerStore
+	if f.decisionLedger {
+		ds, derr := openDecisionLedgerStore(ctx, os.Getenv, root, receipt)
+		if derr != nil {
+			return fmt.Errorf("golem: decision ledger: %w", derr)
+		}
+		decisionStore = ds
+		defer func() { runErr = errors.Join(runErr, decisionStore.Close()) }()
+	}
+
 	var orchVerifier agent.Verifier
 	var verifySlot *agenttools.VerifierSlot
 	if isREPLMode(f) || effectiveAllowWrite {
@@ -2781,6 +2793,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		retrieveOmitted:         retrieveOmitted,
 		session:                 sessn,
 		strictApproval:          f.strictApproval,
+		decisionLedger:          f.decisionLedger,
+		decisions:               decisionStore,
 		journal:                 journal,
 		changes:                 newSessionChangeTracker(),
 		bgManager:               bgManager,
@@ -2851,6 +2865,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
 	sess.syncAuthorsFromSession()
+	sess.bindDecisionGrants(stderr)
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey

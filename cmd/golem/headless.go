@@ -285,9 +285,11 @@ func (a *trackedHeadlessApprover) ApproveKeyed(ctx context.Context, call provide
 	if err != nil {
 		return d, err
 	}
-	if a.onDecision != nil {
+	// The dispatch observer records all unattended denials, including the
+	// ones that never reach this approver. Only approvals need call scope.
+	if d.Approved && a.onDecision != nil {
 		mode := ""
-		if d.Approved && (call.Function.Name == "write_file" || call.Function.Name == "edit_file") {
+		if call.Function.Name == "write_file" || call.Function.Name == "edit_file" {
 			mode = agenttools.ApprovalModeHeadlessAllowTool
 		}
 		a.onDecision(ctx, approvalEvent{

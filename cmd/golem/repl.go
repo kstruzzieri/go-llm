@@ -212,6 +212,9 @@ type replSession struct {
 	journal           *checkpointJournal // nil unless writes or /rewind opened the store
 	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
 	changes           *sessionChangeTracker
+	decisionLedger    bool                 // opt-in -decision-ledger / /decisions on (ADR 0005)
+	decisions         *decisionLedgerStore // nil unless -decision-ledger or /decisions on opened it
+	lateDecisions     *decisionLedgerStore // closed by closeLateMounts when opened via /decisions on
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -341,6 +344,7 @@ func (s *replSession) bindJournalCallbacks(j *checkpointJournal) {
 		return
 	}
 	j.setOnCommitted(s.changeTracker().recordMutation)
+	j.setOnUndoApplied(s.recordDecisionUndoApplied)
 }
 
 // repairFacts is what a command response's repair lines may name: the
@@ -845,6 +849,32 @@ func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (di
 	return capped, capped
 }
 
+// All unattended denials reach the host's Denied bit, even when dispatch has
+// no approver or strict suspension bypasses the allowlist. Neither the public
+// tool.finished event nor the model-visible result is used as evidence.
+type headlessDenialObserver struct {
+	sess *replSession
+	out  io.Writer
+}
+
+func (headlessDenialObserver) OnStep(context.Context, agent.StepEvent) error         { return nil }
+func (headlessDenialObserver) OnToolCall(context.Context, agent.ToolCallEvent) error { return nil }
+func (headlessDenialObserver) OnToken(context.Context, agent.TokenEvent) error       { return nil }
+
+func (o headlessDenialObserver) OnToolResult(_ context.Context, e agent.ToolResultEvent) error {
+	if e.Denied {
+		o.sess.recordToolDecision(o.out, approvalEvent{Call: e.Call})
+	}
+	return nil
+}
+
+func (s *replSession) observeHeadlessDenials(out io.Writer, obs agent.Observer) agent.Observer {
+	if !s.decisionLedgerActive() {
+		return obs
+	}
+	return composeObserver(headlessDenialObserver{sess: s, out: out}, nil, obs)
+}
+
 func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
 	hint := opts.recipeHint
 	execHint := opts.recipeExec
@@ -895,6 +925,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				tj.recordCallApproval(agent.ToolCallScope(actx), ev.ApprovalMode)
 			}
 		}
+		sess.recordToolDecision(renderOut, ev)
 	}
 	switch {
 	case turnReadOnly:
@@ -912,6 +943,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.mode = turnMode
 		ap.allowPrefixGrants = sess.stdinTerminal
 		ap.onDecision = onApprovalDecision
+		ap.promptDenialReason = sess.decisionLedgerActive()
 		approver = ap
 	}
 
@@ -1018,6 +1050,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		groundObserver = groundCollector
 	}
 	observer := composeObserver(rend, sink, feedbackObserver, groundObserver)
+	if approver == nil || sess.headlessApprover != nil {
+		observer = sess.observeHeadlessDenials(renderOut, observer)
+	}
 
 	// Trace metadata only: the runtime builds the real agent.Request. Tools,
 	// Approver, and Options are deliberately absent — the runtime supplies its
@@ -1144,6 +1179,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	var preDirtyOK bool
 	if !opts.reviewRun {
 		preDirty, preDirtyOK = sess.capturePreTurnGitBaseline(runCtx)
+	}
+	if sess.decisionLedgerActive() {
+		sess.recordDecisionGoalSubmitted(renderOut, line)
 	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
@@ -1488,6 +1526,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleTrust(ctx, out, sess, fields)
 	case "/destinations":
 		handleDestinations(ctx, out, sess, fields)
+	case "/decisions":
+		handleDecisions(ctx, out, sess, fields)
 	case "/help":
 		_, _ = fmt.Fprint(out, golemHelp)
 		if len(sess.recipes) != 0 {
@@ -1595,9 +1635,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
-			// Success only (#341 D8, ADR 0003): a failed /resume leaves the
-			// active session — and therefore its grants and mode — untouched.
-			sess.grants.clear()
+			// resumeSession has already cleared the outgoing grants.
 			if sess.resetMutatingMode() {
 				_, _ = fmt.Fprintln(out, "mode reset to ask")
 			}
@@ -1695,9 +1733,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 			return "", false
 		}
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: the toggle must never lie
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			_, suspended := strictExposure(ctx, sess)
@@ -1714,9 +1750,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
 	case "/grants":
-		if sess.grants == nil {
-			sess.grants = newApprovalGrants() // D9: state shown must be state stored
-		}
+		sess.ensureGrants(out)
 		switch {
 		case len(fields) == 1:
 			entries := sess.grants.list()
@@ -2351,6 +2385,8 @@ const golemHelp = `commands:
                  inspect project documents or approve their exact snapshot
   /destinations [revoke <id> | clear]
                  list, revoke, or clear remembered remote model destinations
+  /decisions [on|off|export]
+                 show, toggle, or export the opt-in signed decision ledger as PR-ready Markdown
   /grants [revoke <id> | clear]
                  list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)

@@ -1572,6 +1572,7 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 	}
 	prior := sess.advisory
 	sess.advisory = &stagedAdv
+	sess.recordDecisionAdvisoryStaged(out, stagedAdv.Source, stagedAdv.Digest)
 	if prior != nil {
 		_, _ = fmt.Fprintf(out, "replaced staged advice from %s\n", prior.Source)
 	}

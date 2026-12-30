@@ -1675,6 +1675,12 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 	system := plannerBasePrompt + injectedContext(sess.sysInputs)
 
 	plannerOpts := plannerModelOptions(sess.startupModelOptions)
+	if ap, ok := approver.(*replApprover); ok && sess.decisionLedgerActive() {
+		ap.promptDenialReason = true
+		ap.onDecision = func(_ context.Context, ev approvalEvent) {
+			sess.recordToolDecision(stderr, ev)
+		}
+	}
 	req := agent.Request{
 		Goal:       goalText,
 		System:     system,
@@ -1685,6 +1691,7 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		Approver:   &authorPlanApprover{delegate: approver, sess: as},
 		SystemKeys: sess.sysInputs.systemKeys(),
 	}
+	sess.recordDecisionGoalSubmitted(stderr, goalText)
 	res, runErr := sess.orch.Run(loopCtx, req, agent.Observer(newRenderer(stderr, false, sess.maxSteps, sess.clock, sess.mixed)))
 	budgetExhausted := as.attempts >= maxPlanSubmissions
 

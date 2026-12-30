@@ -20,12 +20,14 @@ import (
 // boundary for write-approval provenance and optional decision-ledger capture
 // (ADR 0005).
 type approvalEvent struct {
-	Call         provider.ToolCall
-	Approved     bool
-	ApprovalMode string
-	Fresh        bool
-	ViaGrant     bool
-	ViaMode      string
+	Call           provider.ToolCall
+	Approved       bool
+	ApprovalMode   string
+	Fresh          bool
+	ViaGrant       bool
+	ViaMode        string
+	Reason         string
+	VerifierDigest string
 }
 
 func writeApprovalModeFor(toolName string, viaGrant bool, viaMode permissionMode) string {
@@ -76,6 +78,10 @@ type replApprover struct {
 	// onDecision, when non-nil, receives every completed approval or denial at
 	// this host boundary (ADR 0005).
 	onDecision func(ctx context.Context, ev approvalEvent)
+	// promptDenialReason prompts for an optional one-line operator reason after
+	// an interactive denial. Strictly false unless the opt-in decision ledger
+	// is enabled (ADR 0005).
+	promptDenialReason bool
 }
 
 func (a *replApprover) notifyDecision(ctx context.Context, ev approvalEvent) {
@@ -345,6 +351,12 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		})
 		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
+	decision := approvalEvent{Call: call, Fresh: fresh}
+	if isVerify && a.onDecision != nil {
+		// verify_command has synthetic {} arguments, even for different
+		// commands. Bind the decision to exactly what the host displayed.
+		decision.VerifierDigest = agenttools.ContentHash([]byte(preview))
+	}
 	prompt := question
 	for attempt := 0; ; attempt++ {
 		line, ok, err := a.src.ReadAnswer(ctx, prompt)
@@ -362,22 +374,29 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		}
 		if !ok {
 			_, _ = fmt.Fprintln(a.out)
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, nil // EOF: deny
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
-			a.notifyDecision(ctx, approvalEvent{
-				Call:         call,
-				Approved:     true,
-				ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
-				Fresh:        fresh,
-			})
+			decision.Approved = true
+			decision.ApprovalMode = writeApprovalModeFor(call.Function.Name, false, "")
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{Approved: true}, nil
 		case "", "n", "no":
 			_, _ = fmt.Fprintln(a.out)
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
-			return agent.ApprovalDecision{}, nil
+			if a.promptDenialReason {
+				line, ok, err = a.src.ReadAnswer(ctx, "Denial reason (optional, Enter to skip): ")
+				if err == nil && ok {
+					decision.Reason = screenDecisionReason(line)
+				} else if errors.Is(err, errInterrupted) {
+					err = context.Canceled
+				}
+			}
+			// The denial stands even if the optional prompt failed. Propagate
+			// the error so its unread answer cannot become a later approval or goal.
+			a.notifyDecision(ctx, decision)
+			return agent.ApprovalDecision{}, err
 		case "s", "session":
 			if grantable && prefixGrantable {
 				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
@@ -407,7 +426,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		}
 		if attempt >= maxApprovalRetries {
 			_, _ = fmt.Fprintln(a.out, "too many unrecognized responses; denied")
-			a.notifyDecision(ctx, approvalEvent{Call: call, Approved: false, Fresh: fresh})
+			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, nil
 		}
 		prompt = approvalRetryQuestion(grantable, prefixGrantable)
