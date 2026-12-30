@@ -35,6 +35,7 @@ type mockLLMServer struct {
 	compatModels   []string
 	chatStatus     int
 	chatReply      string
+	chatStep       func(call int32) (status int, reply, thinking string)
 	onChat         func(r *http.Request)
 	totalRequests  atomic.Int32
 	modelsRequests atomic.Int32
@@ -86,6 +87,7 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 	compatModels := append([]string(nil), m.compatModels...)
 	chatStatus := m.chatStatus
 	chatReply := m.chatReply
+	chatStep := m.chatStep
 	onChat := m.onChat
 	m.mu.Unlock()
 
@@ -164,9 +166,13 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 	case "/v1/chat/completions":
-		m.chatRequests.Add(1)
+		callNum := m.chatRequests.Add(1)
 		if onChat != nil {
 			onChat(r)
+		}
+		var chatThinking string
+		if chatStep != nil {
+			chatStatus, chatReply, chatThinking = chatStep(callNum)
 		}
 		if chatStatus >= 400 {
 			http.Error(w, "backend error", chatStatus)
@@ -180,12 +186,19 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 		if req.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher, _ := w.(http.Flusher)
+			delta := map[string]any{"role": "assistant"}
+			if chatReply != "" || chatThinking == "" {
+				delta["content"] = chatReply
+			}
+			if chatThinking != "" {
+				delta["reasoning_content"] = chatThinking
+			}
 			chunk1 := map[string]any{
 				"id":    "chatcmpl-1",
 				"model": req.Model,
 				"choices": []map[string]any{{
 					"index": 0,
-					"delta": map[string]any{"role": "assistant", "content": chatReply},
+					"delta": delta,
 				}},
 			}
 			b1, _ := json.Marshal(chunk1)
@@ -217,13 +230,17 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		msg := map[string]any{"role": "assistant", "content": chatReply}
+		if chatThinking != "" {
+			msg["reasoning_content"] = chatThinking
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":    "chatcmpl-1",
 			"model": req.Model,
 			"choices": []map[string]any{{
 				"index":         0,
-				"message":       map[string]any{"role": "assistant", "content": chatReply},
+				"message":       msg,
 				"finish_reason": "stop",
 			}},
 		})
@@ -1087,5 +1104,238 @@ func TestSelfReviewWiring_StrictRefusalZeroHTTPWithEvidenceLogAndProber(t *testi
 	if authorSrv.totalRequests.Load() != 0 || fallbackSrv.totalRequests.Load() != 0 {
 		t.Fatalf("strict refusal HTTP requests = (author=%d, fallback=%d), want (0, 0)",
 			authorSrv.totalRequests.Load(), fallbackSrv.totalRequests.Load())
+	}
+}
+
+// Scenario 8: /review thinking-only answer recovery honors the fallback model
+// pin instead of re-resolving the configured code-review chain back to primary.
+func TestSelfReviewWiring_ReviewFallbackThinkingRecoveryStaysPinned(t *testing.T) {
+	ctx := context.Background()
+	repo := initReviewTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc add(a, b int) int { return a + b + 0 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	primarySrv := newMockLLMServer(t, nil, []string{"rev-model"}, "")
+	authorSrv := newMockLLMServer(t, nil, []string{"gemma4:latest"}, "authored")
+
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"reviewer": {BaseURL: primarySrv.url(), APIFormat: "openai-compat"},
+			"author":   {BaseURL: authorSrv.url(), APIFormat: "openai-compat"},
+		},
+		Models: map[string]config.ModelConfig{
+			"agent":  {Name: "gemma4:latest", Provider: "author", Capabilities: []string{"chat", "stream", "tool_call"}, ContextWindow: 32768},
+			"review": {Name: "rev-model", Provider: "reviewer", Capabilities: []string{"chat", "stream"}, ContextWindow: 32768, Fallbacks: []string{"agent"}},
+		},
+		Defaults: map[string]string{
+			"agent":                  "agent",
+			config.UseCaseCodeReview: "review",
+		},
+	}
+
+	sess, _ := buildWiringSession(t, cfg, repo, nil)
+	if _, err := runOnce(ctx, io.Discard, nil, sess, "touch main.go", nil); err != nil {
+		t.Fatalf("authoring runOnce: %v", err)
+	}
+
+	t.Run("fallback thinking-only recovery stays pinned to fallback reviewer", func(t *testing.T) {
+		primaryReply := `{"summary":"wrongly switched back to primary","findings":[],"missing_context":[],"stated_verdict":"approve"}`
+		recoveredReply := `{"summary":"recovered from pinned fallback","findings":[],"missing_context":[],"stated_verdict":"approve"}`
+
+		primarySrv.resetCounts()
+		authorSrv.resetCounts()
+		primarySrv.mu.Lock()
+		primarySrv.chatStep = func(call int32) (int, string, string) {
+			if call == 1 {
+				// One 503 leaves the circuit breaker closed, so a non-pinned
+				// recovery retry would route right back to primarySrv.
+				return http.StatusServiceUnavailable, "", ""
+			}
+			return http.StatusOK, primaryReply, ""
+		}
+		primarySrv.mu.Unlock()
+
+		authorSrv.mu.Lock()
+		authorSrv.chatStep = func(call int32) (int, string, string) {
+			if call == 1 {
+				return http.StatusOK, "", "inspecting add() diff invariants..."
+			}
+			return http.StatusOK, recoveredReply, ""
+		}
+		authorSrv.mu.Unlock()
+
+		var out bytes.Buffer
+		dispatchSlash(ctx, &out, sess, "/review")
+		got := out.String()
+
+		if primarySrv.chatRequests.Load() != 1 {
+			t.Fatalf("primarySrv chatRequests = %d, want 1 (recovery must stay pinned to fallback)", primarySrv.chatRequests.Load())
+		}
+		if authorSrv.chatRequests.Load() != 2 {
+			t.Fatalf("authorSrv chatRequests = %d, want 2 (initial thinking-only + pinned recovery)", authorSrv.chatRequests.Load())
+		}
+		if strings.Contains(got, "wrongly switched back to primary") {
+			t.Fatalf("recovery switched back to primary reviewer:\n%s", got)
+		}
+		for _, want := range []string{
+			"review: fallback switched to authoring model author/gemma4:latest (self-review)\n",
+			"recovered from pinned fallback",
+			"self-review via fallback (author/gemma4:latest)",
+			"derived_verdict: approve\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("/review output missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "review: self-review (author/gemma4:latest authored changes in this session)") {
+			t.Errorf("pinned recovery emitted a duplicate planned self-review pre-notice after fallback:\n%s", got)
+		}
+		if sess.advisory == nil || sess.advisory.Model != "author/gemma4:latest" || !strings.Contains(sess.advisory.Content, "self-review via fallback (author/gemma4:latest)") {
+			t.Fatalf("staged advisory = %+v, want author/gemma4:latest with fallback self-review attribution", sess.advisory)
+		}
+	})
+
+	t.Run("unavailable fallback on recovery does not switch back to primary", func(t *testing.T) {
+		primaryReply := `{"summary":"wrongly switched back to primary","findings":[],"missing_context":[],"stated_verdict":"approve"}`
+		prior := &agent.Advisory{Source: "prior", Content: "keep prior advisory"}
+		sess.advisory = prior
+
+		primarySrv.resetCounts()
+		authorSrv.resetCounts()
+		primarySrv.mu.Lock()
+		primarySrv.chatStep = func(call int32) (int, string, string) {
+			if call == 1 {
+				return http.StatusServiceUnavailable, "", ""
+			}
+			return http.StatusOK, primaryReply, ""
+		}
+		primarySrv.mu.Unlock()
+
+		authorSrv.mu.Lock()
+		authorSrv.chatStep = func(call int32) (int, string, string) {
+			if call == 1 {
+				return http.StatusOK, "", "thinking before server outage..."
+			}
+			return http.StatusServiceUnavailable, "", ""
+		}
+		authorSrv.mu.Unlock()
+
+		var out bytes.Buffer
+		dispatchSlash(ctx, &out, sess, "/review")
+		got := out.String()
+
+		if primarySrv.chatRequests.Load() != 1 {
+			t.Fatalf("primarySrv chatRequests = %d, want 1 (unavailable recovery must not switch back to primary)", primarySrv.chatRequests.Load())
+		}
+		if authorSrv.chatRequests.Load() != 2 {
+			t.Fatalf("authorSrv chatRequests = %d, want 2", authorSrv.chatRequests.Load())
+		}
+		if !strings.Contains(got, "review failed: the reviewer's reply was malformed") {
+			t.Fatalf("expected malformed output failure after unavailable thinking-only recovery, got:\n%s", got)
+		}
+		if sess.advisory != prior {
+			t.Fatalf("failed recovery mutated prior advisory: got %+v, want %+v", sess.advisory, prior)
+		}
+	})
+}
+
+func TestExecuteCodeReviewChat_RecoveryPinValidation(t *testing.T) {
+	ctx := context.Background()
+	reviewerSrv := newMockLLMServer(t, nil, []string{"rev-model"}, "reviewed")
+	authorSrv := newMockLLMServer(t, nil, []string{"gemma4:latest"}, "pinned-ok")
+
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"reviewer": {BaseURL: reviewerSrv.url(), APIFormat: "openai-compat"},
+			"author":   {BaseURL: authorSrv.url(), APIFormat: "openai-compat"},
+		},
+		Models: map[string]config.ModelConfig{
+			"agent":  {Name: "gemma4:latest", Provider: "author", Capabilities: []string{"chat", "stream", "tool_call"}, ContextWindow: 32768},
+			"review": {Name: "rev-model", Provider: "reviewer", Capabilities: []string{"chat", "stream"}, ContextWindow: 32768, Fallbacks: []string{"agent"}},
+		},
+		Defaults: map[string]string{
+			"agent":                  "agent",
+			config.UseCaseCodeReview: "review",
+		},
+	}
+
+	sess, _ := buildWiringSession(t, cfg, t.TempDir(), nil)
+	// Warm model listings once so zero-HTTP assertions below isolate executeCodeReviewChat.
+	if _, err := executeCodeReviewChat(ctx, sess, io.Discard, provider.ChatRequest{
+		Messages: []provider.ChatMessage{{Role: "user", Content: "warm"}},
+	}, nil, codeReviewOptions{policy: provider.SelfReviewAllow, allowAdmission: true}); err != nil {
+		t.Fatalf("warm executeCodeReviewChat: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		provider  string
+		model     string
+		opts      codeReviewOptions
+		wantErr   string
+		wantChats int32
+	}{
+		{
+			name:     "rejects provider containing slash",
+			provider: "author/evil",
+			model:    "gemma4:latest",
+			opts:     codeReviewOptions{policy: provider.SelfReviewAllow, allowAdmission: true},
+			wantErr:  "invalid pinned provider",
+		},
+		{
+			name:     "rejects pin outside configured strict review chain",
+			provider: "rogue",
+			model:    "unlisted",
+			opts:     codeReviewOptions{policy: provider.SelfReviewAllow, allowAdmission: true},
+			wantErr:  "not in preferred chain",
+		},
+		{
+			name:     "rejects pin mismatching explicit modelOverride",
+			provider: "author",
+			model:    "gemma4:latest",
+			opts:     codeReviewOptions{policy: provider.SelfReviewAllow, modelOverride: "reviewer/rev-model", allowAdmission: true},
+			wantErr:  "does not match model override",
+		},
+		{
+			name:      "accepts pin matching bare modelOverride",
+			provider:  "author",
+			model:     "gemma4:latest",
+			opts:      codeReviewOptions{policy: provider.SelfReviewAllow, modelOverride: "gemma4:latest", allowAdmission: true},
+			wantChats: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reviewerSrv.resetCounts()
+			authorSrv.resetCounts()
+
+			res, err := executeCodeReviewChat(ctx, sess, io.Discard, provider.ChatRequest{
+				Provider: tc.provider,
+				Model:    tc.model,
+				Messages: []provider.ChatMessage{{Role: "user", Content: "recover"}},
+			}, nil, tc.opts)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				if reviewerSrv.totalRequests.Load() != 0 || authorSrv.totalRequests.Load() != 0 {
+					t.Fatalf("unexpected HTTP contact on invalid pin: reviewer=%d author=%d",
+						reviewerSrv.totalRequests.Load(), authorSrv.totalRequests.Load())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if reviewerSrv.chatRequests.Load() != 0 || authorSrv.chatRequests.Load() != tc.wantChats {
+				t.Fatalf("chatRequests = (reviewer=%d, author=%d), want (0, %d)",
+					reviewerSrv.chatRequests.Load(), authorSrv.chatRequests.Load(), tc.wantChats)
+			}
+			if res.RouteOutcome == nil || res.RouteOutcome.ActualModel != (provider.ModelKey{Provider: "author", Model: "gemma4:latest"}) {
+				t.Fatalf("RouteOutcome = %+v, want author/gemma4:latest", res.RouteOutcome)
+			}
+		})
 	}
 }
