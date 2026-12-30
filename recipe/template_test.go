@@ -350,6 +350,134 @@ func templateRecipe(goal, context string, inputs ...Input) Recipe {
 	}
 }
 
+func TestExpandAllCriteria(t *testing.T) {
+	// Compile-time check that Expand keeps its exact v0.10.0 signature.
+	assertExpandSignature := func(fn func(Recipe, map[string]string, int) (string, string, error)) {
+		if fn == nil {
+			t.Fatal("Expand function is nil")
+		}
+	}
+	assertExpandSignature(Expand)
+
+	r := Recipe{
+		Version:     2,
+		Name:        "implement",
+		Description: "Implement feature.",
+		Goal:        "Build {{inputs.target}}.",
+		Context:     "Follow {{inputs.style}}.",
+		Inputs: []Input{
+			{Name: "target"},
+			{Name: "style", Default: templateStringPointer("repo conventions")},
+		},
+		Criteria: []Criterion{
+			{ID: "ac-1", Text: `Tests cover {{inputs.target}} literally (\{{inputs.target}} and \\{{inputs.target}}).`},
+			{ID: "ac-2", Text: `Matches {{inputs.style}}.`},
+		},
+	}
+
+	if err := ValidateTemplates(r); err != nil {
+		t.Fatalf("ValidateTemplates(valid v2) error = %v, want nil", err)
+	}
+
+	got, err := ExpandAll(r, map[string]string{"target": "{{inputs.style}}"}, 1024)
+	if err != nil {
+		t.Fatalf("ExpandAll(valid v2) error = %v, want nil", err)
+	}
+	if got.Goal != "Build {{inputs.style}}." {
+		t.Errorf("Goal = %q, want %q", got.Goal, "Build {{inputs.style}}.")
+	}
+	if got.Context != "Follow repo conventions." {
+		t.Errorf("Context = %q, want %q", got.Context, "Follow repo conventions.")
+	}
+	if len(got.Criteria) != 2 {
+		t.Fatalf("len(Criteria) = %d, want 2", len(got.Criteria))
+	}
+	wantC0 := `Tests cover {{inputs.style}} literally ({{inputs.target}} and \{{inputs.style}}).`
+	if got.Criteria[0].ID != "ac-1" || got.Criteria[0].Text != wantC0 {
+		t.Errorf("Criteria[0] = %#v, want {ac-1 %q}", got.Criteria[0], wantC0)
+	}
+	if got.Criteria[1].ID != "ac-2" || got.Criteria[1].Text != "Matches repo conventions." {
+		t.Errorf("Criteria[1] = %#v, want {ac-2 %q}", got.Criteria[1], "Matches repo conventions.")
+	}
+
+	// Expand delegates to ExpandAll and returns goal + context identically.
+	goal, ctxText, err := Expand(r, map[string]string{"target": "auth"}, 1024)
+	if err != nil || goal != "Build auth." || ctxText != "Follow repo conventions." {
+		t.Fatalf("Expand(v2) = %q, %q, %v, want Build auth., Follow repo conventions., nil", goal, ctxText, err)
+	}
+}
+
+func TestValidateTemplatesAndExpandAllRejectBadCriterionTemplates(t *testing.T) {
+	badTemplates := []struct {
+		name     string
+		template string
+	}{
+		{name: "undeclared input", template: "Check {{inputs.missing}}"},
+		{name: "malformed unclosed", template: "Check {{inputs.x"},
+		{name: "malformed uppercase", template: "Check {{inputs.X}}"},
+	}
+	for _, tt := range badTemplates {
+		t.Run(tt.name, func(t *testing.T) {
+			r := Recipe{
+				Version:     2,
+				Name:        "implement",
+				Description: "Implement.",
+				Goal:        "Do {{inputs.x}}.",
+				Inputs:      []Input{{Name: "x"}},
+				Criteria:    []Criterion{{ID: "ac-1", Text: tt.template}},
+			}
+			if err := ValidateTemplates(r); err == nil || !strings.Contains(err.Error(), "criteria[0].text") {
+				t.Errorf("ValidateTemplates(%s) error = %v, want criteria[0].text diagnostic", tt.name, err)
+			}
+			got, err := ExpandAll(r, map[string]string{"x": "ok"}, 1024)
+			if err == nil || !strings.Contains(err.Error(), "criteria[0].text") {
+				t.Errorf("ExpandAll(%s) error = %v, want criteria[0].text diagnostic", tt.name, err)
+			}
+			if got.Goal != "" || got.Context != "" || got.Criteria != nil {
+				t.Errorf("ExpandAll(%s) = %#v on error, want zero Expanded", tt.name, got)
+			}
+		})
+	}
+}
+
+func TestExpandAllCombinedByteLimitIncludesCriteria(t *testing.T) {
+	r := Recipe{
+		Version:     2,
+		Name:        "implement",
+		Description: "Implement.",
+		Goal:        "abc", // 3 bytes
+		Context:     "de",  // 2 bytes
+		Inputs:      []Input{{Name: "x"}},
+		Criteria: []Criterion{
+			{ID: "ac-1", Text: "{{inputs.x}}"}, // 3 bytes when x="fgh"
+			{ID: "ac-2", Text: "ij"},           // 2 bytes
+		},
+	}
+	// Combined = 3 + 2 + 3 + 2 = 10 bytes.
+	got, err := ExpandAll(r, map[string]string{"x": "fgh"}, 10)
+	if err != nil {
+		t.Fatalf("ExpandAll(exact limit 10) error = %v, want nil", err)
+	}
+	if got.Goal != "abc" || got.Context != "de" || len(got.Criteria) != 2 || got.Criteria[0].Text != "fgh" || got.Criteria[1].Text != "ij" {
+		t.Errorf("ExpandAll(exact limit 10) = %#v", got)
+	}
+
+	// One byte under limit must fail in criteria[1].text and return zero Expanded.
+	got, err = ExpandAll(r, map[string]string{"x": "fgh"}, 9)
+	if err == nil || !strings.Contains(err.Error(), "criteria[1].text") || !strings.Contains(err.Error(), "9") {
+		t.Errorf("ExpandAll(limit 9) error = %v, want criteria[1].text overflow naming 9", err)
+	}
+	if got.Goal != "" || got.Context != "" || got.Criteria != nil {
+		t.Errorf("ExpandAll(limit 9) = %#v on error, want zero Expanded", got)
+	}
+
+	// Expand delegates to ExpandAll, so it enforces the same combined limit.
+	goal, ctxText, err := Expand(r, map[string]string{"x": "fgh"}, 9)
+	if err == nil || !strings.Contains(err.Error(), "criteria[1].text") || goal != "" || ctxText != "" {
+		t.Errorf("Expand(limit 9) = %q, %q, %v, want empty strings and criteria[1].text error", goal, ctxText, err)
+	}
+}
+
 func templateStringPointer(value string) *string {
 	return &value
 }

@@ -315,6 +315,78 @@ func TestRecipesRootedMetadataOnlyAndSymlinkRefusal(t *testing.T) {
 	}
 }
 
+func TestRecipesV2StripsCriteriaTextAndValidatesCriterionTemplates(t *testing.T) {
+	cmdDir := t.TempDir()
+	const criterionSecret = "SECRET_CRITERION_PROSE_853"
+
+	v2Valid := `{
+		"version": 2,
+		"name": "implement-feature",
+		"description": "Implement a scoped feature",
+		"inputs": [{"name": "target", "description": "Package or file"}],
+		"goal": "Implement {{inputs.target}}",
+		"criteria": [
+			{"id": "ac-1", "text": "` + criterionSecret + ` for {{inputs.target}}"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(cmdDir, "implement-feature.recipe.json"), []byte(v2Valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2BadTemplate := `{
+		"version": 2,
+		"name": "bad-criteria-template",
+		"description": "Broken template inside criteria",
+		"goal": "Do work",
+		"criteria": [
+			{"id": "ac-1", "text": "References {{inputs.undeclared}}"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(cmdDir, "bad-criteria-template.recipe.json"), []byte(v2BadTemplate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v1WithEmptyCriteria := `{
+		"version": 1,
+		"name": "v1-empty-criteria",
+		"description": "V1 must reject criteria even when empty",
+		"goal": "Do work",
+		"criteria": []
+	}`
+	if err := os.WriteFile(filepath.Join(cmdDir, "v1-empty-criteria.recipe.json"), []byte(v1WithEmptyCriteria), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := Build(context.Background(), Input{
+		StoreRoot:     t.TempDir(),
+		CommandsDir:   cmdDir,
+		ConsultAbsent: true,
+	})
+
+	if snap.Recipes.State != RecipeStateOK {
+		t.Fatalf("Recipes.State = %q, want ok", snap.Recipes.State)
+	}
+	if len(snap.Recipes.Recipes) != 1 || snap.Recipes.Recipes[0].Name != "implement-feature" {
+		t.Fatalf("Recipes = %+v, want [implement-feature]", snap.Recipes.Recipes)
+	}
+	probByFile := map[string]RecipeProblemView{}
+	for _, p := range snap.Recipes.Problems {
+		probByFile[p.Filename] = p
+	}
+	if probByFile["bad-criteria-template.recipe.json"].Code != "invalid" {
+		t.Fatalf("bad-criteria-template problem = %+v, want invalid", probByFile["bad-criteria-template.recipe.json"])
+	}
+	if probByFile["v1-empty-criteria.recipe.json"].Code != "invalid" {
+		t.Fatalf("v1-empty-criteria problem = %+v, want invalid", probByFile["v1-empty-criteria.recipe.json"])
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), criterionSecret) || strings.Contains(snap.Display.MarkdownReport, criterionSecret) {
+		t.Fatalf("configproj snapshot leaked criterion text %q", criterionSecret)
+	}
+}
+
 func TestConsultStatusRedactsPathsAndDigests(t *testing.T) {
 	t.Run("valid consultants withhold command path and sha256 digest", func(t *testing.T) {
 		dir, err := filepath.EvalSymlinks(t.TempDir())

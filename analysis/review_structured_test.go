@@ -948,4 +948,280 @@ func TestFormatReviewReport(t *testing.T) {
 			t.Errorf("unicode line breaks not indented:\nwant substring:\n%q\ngot:\n%s", want, got)
 		}
 	})
+
+	t.Run("criteria render one line per criterion", func(t *testing.T) {
+		rep := &ReviewReport{
+			Verdict:        VerdictBlock,
+			StatedVerdict:  VerdictBlock,
+			Findings:       []ReviewFinding{},
+			MissingContext: []string{},
+			Criteria: []CriterionResult{
+				{ID: "ac-1", Status: CriterionMet, Evidence: "diff adds tests"},
+				{ID: "ac-2", Status: CriterionNotMet, Evidence: "missing wrap\non error path"},
+				{ID: "ac-3", Status: CriterionCannotTell, Evidence: "runtime check\u2028not in diff"},
+			},
+		}
+		got := FormatReviewReport(rep)
+		var sections []string
+		for line := range strings.SplitSeq(got, "\n") {
+			if strings.HasPrefix(line, "## ") {
+				sections = append(sections, line)
+			}
+		}
+		if !slices.Equal(sections, []string{"## Context", "## Findings", "## Verification", "## Escalation", "## Next"}) {
+			t.Fatalf("unexpected toolkit sections: %v", sections)
+		}
+		for _, want := range []string{
+			"loaded: acceptance evidence for ac-1: met — diff adds tests\n",
+			"missing: acceptance evidence for ac-2: not_met — missing wrap on error path\n",
+			"missing: acceptance evidence for ac-3: cannot_tell — runtime check not in diff\n",
+			"- asserted: The Go review gate blocks this change because an acceptance criterion was not met.\n",
+		} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("expected exactly one %q in report:\n%s", want, got)
+			}
+		}
+	})
+}
+
+func TestStructuredReviewCriteria(t *testing.T) {
+	criteria := []ReviewCriterion{
+		{ID: "ac-1", Text: "Adds unit tests for the new behavior."},
+		{ID: "ac-2", Text: "Wraps errors with package and operation."},
+		{ID: "ac-3", Text: "Passes live integration checks."},
+	}
+
+	t.Run("prompt without criteria keeps v1 schema unchanged", func(t *testing.T) {
+		prompt, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x"}, "")
+		if err != nil {
+			t.Fatalf("BuildStructuredReviewPrompt: %v", err)
+		}
+		if strings.Contains(prompt, "ACCEPTANCE_CRITERIA") {
+			t.Fatalf("unexpected ACCEPTANCE_CRITERIA when Criteria is empty:\n%s", prompt)
+		}
+		if !strings.HasSuffix(prompt, StructuredReviewSchemaInstruction) {
+			t.Fatalf("expected unchanged StructuredReviewSchemaInstruction:\n%s", prompt)
+		}
+	})
+
+	t.Run("prompt with criteria fences ACCEPTANCE_CRITERIA and requires criteria schema", func(t *testing.T) {
+		// Existing callers can still use ReviewRequest as a map key.
+		var _ map[ReviewRequest]bool
+		input := slices.Clone(criteria)
+		opt := WithReviewCriteria(input)
+		input[0].ID = "changed"
+		prompt, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x"}, "", opt)
+		if err != nil {
+			t.Fatalf("BuildStructuredReviewPrompt: %v", err)
+		}
+		for _, want := range []string{
+			"<<<ACCEPTANCE_CRITERIA",
+			">>>ACCEPTANCE_CRITERIA",
+			"ac-1]",
+			"Adds unit tests for the new behavior.",
+			"ac-2]",
+			"ac-3]",
+			"findings[].evidence MUST be one of",
+			"criteria[].evidence MUST give a non-empty, free-text justification",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("prompt missing %q:\n%s", want, prompt)
+			}
+		}
+		if !strings.HasSuffix(prompt, StructuredReviewCriteriaSchemaInstruction) {
+			t.Fatalf("expected StructuredReviewCriteriaSchemaInstruction:\n%s", prompt)
+		}
+	})
+
+	t.Run("prompt and ReviewStructured reject invalid criteria without model calls", func(t *testing.T) {
+		invalidSets := [][]ReviewCriterion{
+			{{ID: "   ", Text: "ok"}},
+			{{ID: "ac\u202e1", Text: "ok"}},
+			{{ID: "a b", Text: "one"}, {ID: "a\u2028b", Text: "two"}},
+			{{ID: "a\u2029b", Text: "ok"}},
+			{{ID: "ac-1", Text: "one"}, {ID: "ac-1", Text: "two"}},
+			{{ID: "ac-1", Text: "   "}},
+		}
+		for _, set := range invalidSets {
+			if _, _, err := BuildStructuredReviewPrompt(ReviewRequest{Diff: "+x"}, "", WithReviewCriteria(set)); err == nil {
+				t.Errorf("BuildStructuredReviewPrompt(%+v) = nil, want error", set)
+			}
+			called := false
+			cr, _ := NewCodeReviewerWithChat(func(context.Context, string, provider.ChatRequest) (*provider.ChatResponse, error) {
+				called = true
+				return nil, nil
+			}, nil, "m")
+			if _, err := cr.ReviewStructured(context.Background(), ReviewRequest{Diff: "+x"}, WithReviewCriteria(set)); err == nil {
+				t.Errorf("ReviewStructured(%+v) = nil, want error", set)
+			}
+			if called {
+				t.Errorf("ReviewStructured(%+v) called model on invalid criteria", set)
+			}
+		}
+	})
+
+	t.Run("ParseReviewReport rejects criteria key when none requested", func(t *testing.T) {
+		raw := `{"findings":[],"missing_context":[],"criteria":[],"stated_verdict":"approve"}`
+		if _, err := ParseReviewReport(raw, nil); !errors.Is(err, ErrReviewMalformed) {
+			t.Fatalf("ParseReviewReport(unexpected criteria) error = %v, want ErrReviewMalformed", err)
+		}
+	})
+
+	t.Run("response IDs cannot hide line separators in trimmed whitespace", func(t *testing.T) {
+		raw := `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1\u2029","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`
+		if _, err := ParseReviewReportWithCriteria(raw, nil, criteria[:1]); !errors.Is(err, ErrReviewMalformed) {
+			t.Fatalf("response ID with line separator: %v", err)
+		}
+	})
+
+	t.Run("ParseReviewReportWithCriteria parses all three outcomes and preserves requested order", func(t *testing.T) {
+		raw := `{
+			"summary": "Mixed criteria.",
+			"findings": [],
+			"missing_context": [],
+			"criteria": [
+				{"id": "ac-3", "status": "cannot_tell", "evidence": "integration test not run"},
+				{"id": "ac-1", "status": "met", "evidence": "unit test added"},
+				{"id": "ac-2", "status": "not_met", "evidence": "bare return err at foo.go:9"}
+			],
+			"stated_verdict": "approve"
+		}`
+		rep, err := ParseReviewReportWithCriteria(raw, nil, criteria)
+		if err != nil {
+			t.Fatalf("ParseReviewReportWithCriteria: %v", err)
+		}
+		wantCriteria := []CriterionResult{
+			{ID: "ac-1", Status: CriterionMet, Evidence: "unit test added"},
+			{ID: "ac-2", Status: CriterionNotMet, Evidence: "bare return err at foo.go:9"},
+			{ID: "ac-3", Status: CriterionCannotTell, Evidence: "integration test not run"},
+		}
+		if !reflect.DeepEqual(rep.Criteria, wantCriteria) {
+			t.Fatalf("rep.Criteria = %#v, want %#v", rep.Criteria, wantCriteria)
+		}
+		if rep.Verdict != VerdictBlock || !rep.VerdictMismatch {
+			t.Fatalf("Verdict=%q VerdictMismatch=%v, want block / true", rep.Verdict, rep.VerdictMismatch)
+		}
+	})
+
+	t.Run("cannot_tell never folds into met or VerdictApprove", func(t *testing.T) {
+		raw := `{
+			"findings": [],
+			"missing_context": [],
+			"criteria": [
+				{"id": "ac-1", "status": "met", "evidence": "tests added"},
+				{"id": "ac-2", "status": "met", "evidence": "errors wrapped"},
+				{"id": "ac-3", "status": "cannot_tell", "evidence": "no live run in diff"}
+			],
+			"stated_verdict": "approve"
+		}`
+		rep, err := ParseReviewReportWithCriteria(raw, nil, criteria)
+		if err != nil {
+			t.Fatalf("ParseReviewReportWithCriteria: %v", err)
+		}
+		if rep.Verdict != VerdictNeedsHuman {
+			t.Fatalf("Verdict = %q, want needs_human (cannot_tell must never yield approve)", rep.Verdict)
+		}
+		if !rep.VerdictMismatch {
+			t.Fatal("VerdictMismatch = false, want true when model stated approve with cannot_tell")
+		}
+		if rep.Criteria[2].Status != CriterionCannotTell {
+			t.Fatalf("Criteria[2].Status = %q, want cannot_tell", rep.Criteria[2].Status)
+		}
+	})
+
+	t.Run("all met with no findings yields VerdictApprove", func(t *testing.T) {
+		raw := `{
+			"findings": [],
+			"missing_context": [],
+			"criteria": [
+				{"id": "ac-1", "status": "met", "evidence": "tests added"},
+				{"id": "ac-2", "status": "met", "evidence": "errors wrapped"},
+				{"id": "ac-3", "status": "met", "evidence": "verified in diff"}
+			],
+			"stated_verdict": "approve"
+		}`
+		rep, err := ParseReviewReportWithCriteria(raw, nil, criteria)
+		if err != nil {
+			t.Fatalf("ParseReviewReportWithCriteria: %v", err)
+		}
+		if rep.Verdict != VerdictApprove || rep.VerdictMismatch {
+			t.Fatalf("Verdict=%q VerdictMismatch=%v, want approve / false", rep.Verdict, rep.VerdictMismatch)
+		}
+	})
+
+	t.Run("malformed criteria responses fail loudly with ErrReviewMalformed", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{"missing criteria key", `{"findings":[],"missing_context":[],"stated_verdict":"approve"}`},
+			{"null criteria", `{"findings":[],"missing_context":[],"criteria":null,"stated_verdict":"approve"}`},
+			{"null element", `{"findings":[],"missing_context":[],"criteria":[null],"stated_verdict":"approve"}`},
+			{"missing expected id", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"met","evidence":"ok"},{"id":"ac-2","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+			{"unknown id", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"met","evidence":"ok"},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"},{"id":"ac-extra","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+			{"duplicate id", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"met","evidence":"ok"},{"id":"ac-1","status":"not_met","evidence":"bad"},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"}],"stated_verdict":"block"}`},
+			{"invalid status", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"pass","evidence":"ok"},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+			{"empty evidence", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"met","evidence":"   "},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+			{"unknown field in criterion", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"met","evidence":"ok","extra":1},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+			{"duplicate json key in criterion", `{"findings":[],"missing_context":[],"criteria":[{"id":"ac-1","status":"not_met","status":"met","evidence":"ok"},{"id":"ac-2","status":"met","evidence":"ok"},{"id":"ac-3","status":"met","evidence":"ok"}],"stated_verdict":"approve"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rep, err := ParseReviewReportWithCriteria(tc.raw, nil, criteria)
+				if !errors.Is(err, ErrReviewMalformed) {
+					t.Errorf("ParseReviewReportWithCriteria(%s) err = %v, want ErrReviewMalformed", tc.name, err)
+				}
+				if rep != nil {
+					t.Errorf("ParseReviewReportWithCriteria(%s) returned non-nil report on error: %+v", tc.name, rep)
+				}
+			})
+		}
+	})
+
+	t.Run("DeriveReviewVerdictWithCriteria truth table", func(t *testing.T) {
+		if got := DeriveReviewVerdictWithCriteria(nil, nil, []CriterionResult{{ID: "c1", Status: CriterionMet}}); got != VerdictApprove {
+			t.Errorf("all met = %q, want approve", got)
+		}
+		if got := DeriveReviewVerdictWithCriteria(nil, nil, []CriterionResult{{ID: "c1", Status: CriterionCannotTell}}); got != VerdictNeedsHuman {
+			t.Errorf("cannot_tell = %q, want needs_human", got)
+		}
+		if got := DeriveReviewVerdictWithCriteria(nil, nil, []CriterionResult{{ID: "c1", Status: CriterionNotMet}, {ID: "c2", Status: CriterionCannotTell}}); got != VerdictBlock {
+			t.Errorf("not_met + cannot_tell = %q, want block", got)
+		}
+		if got := DeriveReviewVerdictWithCriteria(nil, nil, []CriterionResult{{ID: "c1", Status: CriterionStatus("unexpected")}}); got != VerdictNeedsHuman {
+			t.Errorf("unknown status = %q, want needs_human (never approve)", got)
+		}
+	})
+
+	t.Run("ReviewStructured forwards criteria end-to-end", func(t *testing.T) {
+		var seenPrompt string
+		cr, _ := NewCodeReviewerWithChat(func(_ context.Context, _ string, req provider.ChatRequest) (*provider.ChatResponse, error) {
+			seenPrompt = req.Messages[1].Content
+			return &provider.ChatResponse{
+				Model:    "reviewer-m",
+				Provider: "local",
+				Content: `{
+					"findings": [],
+					"missing_context": [],
+					"criteria": [
+						{"id": "ac-1", "status": "met", "evidence": "ok"},
+						{"id": "ac-2", "status": "cannot_tell", "evidence": "not shown"},
+						{"id": "ac-3", "status": "met", "evidence": "ok"}
+					],
+					"stated_verdict": "needs_human"
+				}`,
+				Done: true,
+			}, nil
+		}, nil, "reviewer-m")
+		rep, err := cr.ReviewStructured(context.Background(), ReviewRequest{Diff: "+return nil"}, WithReviewCriteria(criteria))
+		if err != nil {
+			t.Fatalf("ReviewStructured: %v", err)
+		}
+		if !strings.Contains(seenPrompt, "<<<ACCEPTANCE_CRITERIA") {
+			t.Errorf("prompt missing ACCEPTANCE_CRITERIA:\n%s", seenPrompt)
+		}
+		if rep.Verdict != VerdictNeedsHuman || len(rep.Criteria) != 3 {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
 }

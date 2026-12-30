@@ -163,8 +163,9 @@ func readRegularRecipeFile(root *os.Root, filename string, linfo os.FileInfo) (r
 	return raw, nil, false
 }
 
-// projectRecipeMetadata strips Goal, Context, and Input.Default so only
-// command metadata crosses the Stage 1 read-only Workbench boundary.
+// projectRecipeMetadata strips Goal, Context, Input.Default, and Criteria
+// (template-bearing criterion Text) so only command metadata crosses the
+// Stage 1 read-only Workbench boundary.
 func projectRecipeMetadata(r recipe.Recipe) RecipeView {
 	inputs := make([]RecipeInputView, 0, len(r.Inputs))
 	usage := "/" + r.Name

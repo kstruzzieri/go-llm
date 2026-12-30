@@ -14,6 +14,8 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
+	"github.com/kstruzzieri/go-llm/analysis"
+	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 func consultJSONTranscript(t *testing.T, answer string) string {
@@ -238,6 +240,88 @@ func TestReviewWithConsultantComparison(t *testing.T) {
 		}
 		if h.sess.advisory != prior {
 			t.Fatalf("blocked consultant answer mutated prior advisory")
+		}
+	})
+
+	t.Run("withheld recipe IDs stop both reviewers", func(t *testing.T) {
+		reply := sampleValidReviewJSON(nil, nil, "approve")
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, reply, nil, "")
+		h.sess.interceptorsOn = true
+		h.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, reply))
+		h.sess.reviewCriteria = screenReviewCriteria(h.sess, []recipe.Criterion{{ID: "ghp_" + strings.Repeat("Q", 36), Text: "check"}})
+		prior := makePrior()
+		h.sess.advisory = prior
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review --with claude")
+		if !strings.Contains(out.String(), reviewCriteriaWithheld) || len(h.chatReqs) != 0 || h.sess.advisory != prior {
+			t.Fatal("refused comparison must preserve prior advice and avoid model calls")
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(h.sess.consultants["claude"].Command), "stdin")); !os.IsNotExist(err) {
+			t.Fatal("refused comparison should not reach the consultant")
+		}
+	})
+
+	t.Run("criteria reported per line in consultant comparison and malformed consultant criteria fail loudly", func(t *testing.T) {
+		criteria := []analysis.ReviewCriterion{
+			{ID: "ac-1", Text: "add returns a + b"},
+			{ID: "ac-2", Text: "live check verified"},
+		}
+		localJSON := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "not_met", "evidence": "subtracts at main.go:3"},
+			{"id": "ac-2", "status": "cannot_tell", "evidence": "no runtime output"},
+		}, "block")
+		consultJSON := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "not_met", "evidence": "wrong operator"},
+			{"id": "ac-2", "status": "met", "evidence": "verified statically"},
+		}, "block")
+
+		h := newReviewTestHarness(t, dir, []string{"chat", "stream"}, localJSON, nil, "")
+		h.sess.interceptorsOn = true
+		h.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
+			agent.WithInterceptors(interceptor.Defaults()...))
+		h.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, consultJSON))
+		h.sess.reviewCriteria.items = criteria
+
+		var out bytes.Buffer
+		dispatchSlash(t.Context(), &out, h.sess, "/review --with claude")
+		got := out.String()
+		for _, want := range []string{
+			"### Criteria\n",
+			"- ac-1: local=not_met (subtracts at main.go:3) | consultant=not_met (wrong operator)\n",
+			"- ac-2: local=cannot_tell (no runtime output) | consultant=met (verified statically)\n",
+			"missing: acceptance evidence for ac-1: not_met — subtracts at main.go:3\n",
+			"missing: acceptance evidence for ac-2: cannot_tell — no runtime output\n",
+			"staged for the next goal",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("comparison output missing %q:\n%s", want, got)
+			}
+		}
+		stdin := consultStdin(t, h.sess.consultants["claude"])
+		if !strings.Contains(stdin, "<<<ACCEPTANCE_CRITERIA") || !strings.Contains(stdin, "add returns a + b") {
+			t.Fatalf("consultant stdin missing fenced acceptance criteria:\n%s", stdin)
+		}
+
+		// Consultant omitting ac-2 must fail loudly and keep prior advisory.
+		badConsultJSON := sampleValidReviewJSONWithCriteria(nil, nil, []map[string]any{
+			{"id": "ac-1", "status": "not_met", "evidence": "wrong operator"},
+		}, "block")
+		h2 := newReviewTestHarness(t, dir, []string{"chat", "stream"}, localJSON, nil, "")
+		h2.sess.interceptorsOn = true
+		h2.sess.orch = agent.New(&captureCaller{answer: "ok"}, agent.ContextManager{},
+			agent.WithInterceptors(interceptor.Defaults()...))
+		h2.sess.consultants = fakeConsultants(t, "claude", consultJSONTranscript(t, badConsultJSON))
+		h2.sess.reviewCriteria.items = criteria
+		prior := makePrior()
+		h2.sess.advisory = prior
+
+		var out2 bytes.Buffer
+		dispatchSlash(t.Context(), &out2, h2.sess, "/review --with claude")
+		if !strings.Contains(out2.String(), "malformed structured output") {
+			t.Fatalf("expected malformed consultant criteria error, got:\n%s", out2.String())
+		}
+		if h2.sess.advisory != prior {
+			t.Fatal("malformed consultant criteria mutated prior advisory")
 		}
 	})
 }

@@ -109,6 +109,48 @@ type ObservedRun struct {
 	Summary string `json:"summary"`
 }
 
+// ReviewCriterion is one acceptance criterion evaluated during a structured
+// code review. Its id/text JSON shape matches recipe.Criterion and
+// agentflow.Criterion.
+type ReviewCriterion struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// CriterionStatus classifies the structured evaluation outcome of a
+// ReviewCriterion. CriterionCannotTell is never folded into CriterionMet.
+type CriterionStatus string
+
+const (
+	// CriterionMet means the reviewed change satisfies the criterion.
+	CriterionMet CriterionStatus = "met"
+	// CriterionNotMet means the reviewed change fails to satisfy the criterion
+	// and blocks the derived gate verdict.
+	CriterionNotMet CriterionStatus = "not_met"
+	// CriterionCannotTell means available diff or context is insufficient to
+	// determine whether the criterion is met; it is never folded into met and
+	// prevents VerdictApprove.
+	CriterionCannotTell CriterionStatus = "cannot_tell"
+)
+
+// Valid reports whether s is a recognized closed-enum criterion status.
+func (s CriterionStatus) Valid() bool {
+	switch s {
+	case CriterionMet, CriterionNotMet, CriterionCannotTell:
+		return true
+	default:
+		return false
+	}
+}
+
+// CriterionResult records the structured evaluation outcome for one requested
+// acceptance criterion.
+type CriterionResult struct {
+	ID       string          `json:"id"`
+	Status   CriterionStatus `json:"status"`
+	Evidence string          `json:"evidence"`
+}
+
 // ReviewRequest describes the change and optional intent to evaluate in a
 // structured code review. At least one of Code or Diff must contain
 // non-whitespace text.
@@ -148,6 +190,7 @@ type ReviewReport struct {
 	Summary         string                 `json:"summary,omitempty"`
 	Findings        []ReviewFinding        `json:"findings"`
 	MissingContext  []string               `json:"missing_context"`
+	Criteria        []CriterionResult      `json:"criteria,omitempty"`
 	ObservedRuns    []ObservedRun          `json:"observed_runs,omitempty"`
 	Model           string                 `json:"model,omitempty"`
 	Provider        string                 `json:"provider,omitempty"`
@@ -159,6 +202,20 @@ type wireReviewReport struct {
 	Findings       json.RawMessage `json:"findings"`
 	MissingContext json.RawMessage `json:"missing_context"`
 	StatedVerdict  json.RawMessage `json:"stated_verdict"`
+}
+
+type wireReviewReportWithCriteria struct {
+	Summary        string          `json:"summary"`
+	Findings       json.RawMessage `json:"findings"`
+	MissingContext json.RawMessage `json:"missing_context"`
+	Criteria       json.RawMessage `json:"criteria"`
+	StatedVerdict  json.RawMessage `json:"stated_verdict"`
+}
+
+type wireCriterionResult struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Evidence string `json:"evidence"`
 }
 
 type wireReviewFinding struct {
@@ -277,6 +334,40 @@ func parseReviewVerdict(raw string) (ReviewVerdict, error) {
 	return v, nil
 }
 
+func parseCriterionStatus(raw string) (CriterionStatus, error) {
+	s := CriterionStatus(strings.ToLower(strings.TrimSpace(raw)))
+	if !s.Valid() {
+		return "", fmt.Errorf("unknown criterion status %q", raw)
+	}
+	return s, nil
+}
+
+func normalizeReviewCriteria(criteria []ReviewCriterion) ([]ReviewCriterion, error) {
+	if len(criteria) == 0 {
+		return nil, nil
+	}
+	out := make([]ReviewCriterion, 0, len(criteria))
+	seen := make(map[string]bool, len(criteria))
+	for i, c := range criteria {
+		id := strings.TrimSpace(c.ID)
+		if !promptfence.ValidCriterionID(c.ID) {
+			return nil, fmt.Errorf("criteria[%d].id: must be nonblank and contain no control, format or line separator characters", i)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("criteria[%d].id: duplicate %q", i, id)
+		}
+		if strings.TrimSpace(c.Text) == "" {
+			return nil, fmt.Errorf("criteria[%d].text: must be nonblank", i)
+		}
+		seen[id] = true
+		out = append(out, ReviewCriterion{
+			ID:   id,
+			Text: c.Text,
+		})
+	}
+	return out, nil
+}
+
 func isValidFindingID(id string) bool {
 	if id == "" {
 		return false
@@ -322,12 +413,34 @@ func filterWitnessIDs(ids []*string, valid map[string]bool) []string {
 //   - otherwise any missingContext entry -> VerdictNeedsHuman
 //   - otherwise -> VerdictApprove
 func DeriveReviewVerdict(findings []ReviewFinding, missingContext []string) ReviewVerdict {
+	return DeriveReviewVerdictWithCriteria(findings, missingContext, nil)
+}
+
+// DeriveReviewVerdictWithCriteria computes the authoritative gate verdict from
+// findings, missingContext, and evaluated acceptance criteria:
+//   - any High or Critical finding, or any CriterionNotMet criterion -> VerdictBlock
+//   - otherwise any missingContext entry, or any non-CriterionMet criterion
+//     (including CriterionCannotTell) -> VerdictNeedsHuman
+//   - otherwise -> VerdictApprove
+func DeriveReviewVerdictWithCriteria(findings []ReviewFinding, missingContext []string, criteria []CriterionResult) ReviewVerdict {
 	for _, f := range findings {
 		if f.Severity == SeverityCritical || f.Severity == SeverityHigh {
 			return VerdictBlock
 		}
 	}
-	if len(missingContext) > 0 {
+	hasCannotTell := false
+	for _, c := range criteria {
+		switch c.Status {
+		case CriterionNotMet:
+			return VerdictBlock
+		case CriterionMet:
+			// satisfied
+		default:
+			// CriterionCannotTell (or any unrecognized status) never folds into met.
+			hasCannotTell = true
+		}
+	}
+	if len(missingContext) > 0 || hasCannotTell {
 		return VerdictNeedsHuman
 	}
 	return VerdictApprove
@@ -358,6 +471,21 @@ const StructuredReviewSchemaInstruction = "Return ONLY a single JSON object (no 
 	"- stated_verdict MUST be one of \"approve\", \"block\", or \"needs_human\".\n" +
 	"- severity MUST be one of \"critical\", \"high\", \"medium\", or \"low\".\n" +
 	"- evidence MUST be one of \"cited\", \"observed\", \"inferred\", or \"unresolved\". Use \"observed\" ONLY with valid witness_ids from OBSERVED_RUNS; otherwise omit witness_ids.\n" +
+	"- Every finding MUST include non-empty location, why_it_matters, and suggested_fix.\n" +
+	"- Do not include unknown keys or commentary outside the JSON object."
+
+// StructuredReviewCriteriaSchemaInstruction specifies the closed JSON wire
+// grammar parsed by ParseReviewReportWithCriteria when acceptance criteria are
+// supplied with WithReviewCriteria.
+const StructuredReviewCriteriaSchemaInstruction = "Return ONLY a single JSON object (no surrounding prose, no markdown fences, no trailing text) with this exact schema:\n" +
+	`{"summary":"optional 1-2 sentence overview","findings":[{"id":"F1","severity":"critical|high|medium|low","location":"path/to/file.go:42","why_it_matters":"plain-language consequence","suggested_fix":"concrete remediation","evidence":"cited|observed|inferred|unresolved","excerpt":"optional quoted source line(s)","witness_ids":["O1"]}],"missing_context":["concrete missing artifact or check that prevented evaluation"],"criteria":[{"id":"criterion-id","status":"met|not_met|cannot_tell","evidence":"concise justification grounded in the diff or missing context"}],"stated_verdict":"approve|block|needs_human"}` + "\n" +
+	"Rules:\n" +
+	"- findings, missing_context, and criteria MUST always be JSON arrays ([] when empty for findings/missing_context, never null or omitted).\n" +
+	"- criteria MUST include exactly one entry for every ID in ACCEPTANCE_CRITERIA, in the same order, with status one of \"met\", \"not_met\", or \"cannot_tell\". Use \"cannot_tell\" whenever available diff or context is insufficient.\n" +
+	"- criteria[].evidence MUST give a non-empty, free-text justification citing the change or explaining what evidence is missing.\n" +
+	"- stated_verdict MUST be one of \"approve\", \"block\", or \"needs_human\".\n" +
+	"- severity MUST be one of \"critical\", \"high\", \"medium\", or \"low\".\n" +
+	"- findings[].evidence MUST be one of \"cited\", \"observed\", \"inferred\", or \"unresolved\". Use \"observed\" ONLY with valid witness_ids from OBSERVED_RUNS; otherwise omit witness_ids.\n" +
 	"- Every finding MUST include non-empty location, why_it_matters, and suggested_fix.\n" +
 	"- Do not include unknown keys or commentary outside the JSON object."
 
@@ -401,22 +529,39 @@ func normalizeObservedRuns(runs []ObservedRun) []ObservedRun {
 	return out
 }
 
-// BuildStructuredReviewPrompt constructs the promptfenced user prompt for a
-// structured code review and returns the normalized ObservedRun witness table
-// (with auto-assigned O1..On IDs for any unlabeled entries) to pass into
-// ParseReviewReport.
-func BuildStructuredReviewPrompt(req ReviewRequest, ragContext string, opts ...ReviewOption) (string, []ObservedRun, error) {
+// Resolve options once before retrieval so the prompt and parser agree on IDs.
+func structuredReviewConfig(req ReviewRequest, opts []ReviewOption) (reviewConfig, error) {
 	if strings.TrimSpace(req.Code) == "" && strings.TrimSpace(req.Diff) == "" {
-		return "", nil, fmt.Errorf("analysis: build structured review prompt: code or diff is required")
+		return reviewConfig{}, errors.New("code or diff is required")
 	}
-
-	cfg := &reviewConfig{}
+	var cfg reviewConfig
 	for _, opt := range opts {
 		if opt != nil {
-			opt(cfg)
+			opt(&cfg)
 		}
 	}
+	criteria, err := normalizeReviewCriteria(cfg.criteria)
+	if err != nil {
+		return reviewConfig{}, err
+	}
+	cfg.criteria = criteria
+	return cfg, nil
+}
 
+// BuildStructuredReviewPrompt constructs a fenced prompt and returns the
+// normalized witness table for ParseReviewReport. When using WithReviewCriteria,
+// pass the same criteria and these witnesses to ParseReviewReportWithCriteria.
+func BuildStructuredReviewPrompt(req ReviewRequest, ragContext string, opts ...ReviewOption) (string, []ObservedRun, error) {
+	cfg, err := structuredReviewConfig(req, opts)
+	if err != nil {
+		return "", nil, fmt.Errorf("analysis: build structured review prompt: %w", err)
+	}
+	prompt, witnesses := buildStructuredReviewPrompt(req, ragContext, cfg)
+	return prompt, witnesses, nil
+}
+
+func buildStructuredReviewPrompt(req ReviewRequest, ragContext string, cfg reviewConfig) (string, []ObservedRun) {
+	criteria := cfg.criteria
 	witnesses := normalizeObservedRuns(cfg.observedRuns)
 	fence := promptfence.New()
 
@@ -450,6 +595,15 @@ func BuildStructuredReviewPrompt(req ReviewRequest, ragContext string, opts ...R
 		b.WriteString(fence.Close("CHANGE_INTENT") + "\n\n")
 	}
 
+	if len(criteria) > 0 {
+		b.WriteString("Acceptance criteria to evaluate (report one result per ID in order):\n")
+		b.WriteString(fence.Open("ACCEPTANCE_CRITERIA") + "\n")
+		for _, c := range criteria {
+			fmt.Fprintf(&b, "%s\n%s\n\n", fence.Lead(promptfence.FlattenLine(c.ID)), c.Text)
+		}
+		b.WriteString(fence.Close("ACCEPTANCE_CRITERIA") + "\n\n")
+	}
+
 	if len(witnesses) > 0 {
 		b.WriteString("Observed runs (valid witness_ids for \"observed\" evidence):\n")
 		b.WriteString(fence.Open("OBSERVED_RUNS") + "\n")
@@ -481,8 +635,12 @@ func BuildStructuredReviewPrompt(req ReviewRequest, ragContext string, opts ...R
 		b.WriteString(fence.Close("REVIEW_CODE") + "\n\n")
 	}
 
-	b.WriteString(StructuredReviewSchemaInstruction)
-	return b.String(), witnesses, nil
+	if len(criteria) > 0 {
+		b.WriteString(StructuredReviewCriteriaSchemaInstruction)
+	} else {
+		b.WriteString(StructuredReviewSchemaInstruction)
+	}
+	return b.String(), witnesses
 }
 
 // ReviewStructured evaluates req and returns typed findings alongside a
@@ -493,8 +651,9 @@ func (cr *CodeReviewer) ReviewStructured(ctx context.Context, req ReviewRequest,
 	if cr == nil || cr.chat == nil {
 		return nil, fmt.Errorf("analysis: review structured: chat is required")
 	}
-	if strings.TrimSpace(req.Code) == "" && strings.TrimSpace(req.Diff) == "" {
-		return nil, fmt.Errorf("analysis: review structured: code or diff is required")
+	cfg, err := structuredReviewConfig(req, opts)
+	if err != nil {
+		return nil, fmt.Errorf("analysis: review structured: %w", err)
 	}
 
 	var ragContext string
@@ -516,10 +675,7 @@ func (cr *CodeReviewer) ReviewStructured(ctx context.Context, req ReviewRequest,
 		}
 	}
 
-	prompt, witnesses, err := BuildStructuredReviewPrompt(req, ragContext, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("analysis: review structured: %w", err)
-	}
+	prompt, witnesses := buildStructuredReviewPrompt(req, ragContext, cfg)
 
 	zero := 0.0
 	resp, err := cr.chat(ctx, "code-review", provider.ChatRequest{
@@ -537,7 +693,7 @@ func (cr *CodeReviewer) ReviewStructured(ctx context.Context, req ReviewRequest,
 		return nil, fmt.Errorf("analysis: review structured: %w: empty provider response", ErrReviewMalformed)
 	}
 
-	report, err := ParseReviewReport(resp.Content, witnesses)
+	report, err := ParseReviewReportWithCriteria(resp.Content, witnesses, cfg.criteria)
 	if err != nil {
 		return nil, fmt.Errorf("analysis: review structured: %w", err)
 	}
@@ -553,16 +709,55 @@ func (cr *CodeReviewer) ReviewStructured(ctx context.Context, req ReviewRequest,
 // clamps any EvidenceObserved claims not backed by witnessed, and derives the
 // authoritative gate verdict in Go.
 func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, error) {
+	return ParseReviewReportWithCriteria(raw, witnessed, nil)
+}
+
+// ParseReviewReportWithCriteria strictly parses a structured code review JSON
+// response. When expected is empty, it enforces the standard schema without a
+// criteria field. When expected is non-empty, it requires a criteria array
+// covering every expected criterion ID with closed-enum status (met, not_met,
+// cannot_tell) and non-empty evidence, returning results in expected order and
+// folding them into the Go-derived gate verdict.
+func ParseReviewReportWithCriteria(raw string, witnessed []ObservedRun, expected []ReviewCriterion) (*ReviewReport, error) {
+	expectedCriteria, err := normalizeReviewCriteria(expected)
+	if err != nil {
+		return nil, fmt.Errorf("analysis: parse review report: %w", err)
+	}
+
 	unwrapped := unwrapReviewJSON(raw)
 	if unwrapped == "" || unwrapped[0] != '{' {
 		return nil, fmt.Errorf("%w: expected top-level JSON object", ErrReviewMalformed)
 	}
 
-	var wire wireReviewReport
+	var (
+		summary        string
+		rawFindingsMsg json.RawMessage
+		rawMissingMsg  json.RawMessage
+		rawCriteriaMsg json.RawMessage
+		rawStatedMsg   json.RawMessage
+	)
+
 	dec := json.NewDecoder(strings.NewReader(unwrapped))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&wire); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrReviewMalformed, err)
+	if len(expectedCriteria) > 0 {
+		var wire wireReviewReportWithCriteria
+		if err := dec.Decode(&wire); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrReviewMalformed, err)
+		}
+		summary = wire.Summary
+		rawFindingsMsg = wire.Findings
+		rawMissingMsg = wire.MissingContext
+		rawCriteriaMsg = wire.Criteria
+		rawStatedMsg = wire.StatedVerdict
+	} else {
+		var wire wireReviewReport
+		if err := dec.Decode(&wire); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrReviewMalformed, err)
+		}
+		summary = wire.Summary
+		rawFindingsMsg = wire.Findings
+		rawMissingMsg = wire.MissingContext
+		rawStatedMsg = wire.StatedVerdict
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
@@ -574,18 +769,18 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 		return nil, fmt.Errorf("%w: %v", ErrReviewMalformed, err)
 	}
 
-	if len(wire.Findings) == 0 || bytes.Equal(bytes.TrimSpace(wire.Findings), []byte("null")) {
+	if len(rawFindingsMsg) == 0 || bytes.Equal(bytes.TrimSpace(rawFindingsMsg), []byte("null")) {
 		return nil, fmt.Errorf("%w: findings array is required", ErrReviewMalformed)
 	}
-	if len(wire.MissingContext) == 0 || bytes.Equal(bytes.TrimSpace(wire.MissingContext), []byte("null")) {
+	if len(rawMissingMsg) == 0 || bytes.Equal(bytes.TrimSpace(rawMissingMsg), []byte("null")) {
 		return nil, fmt.Errorf("%w: missing_context array is required", ErrReviewMalformed)
 	}
-	if len(wire.StatedVerdict) == 0 || bytes.Equal(bytes.TrimSpace(wire.StatedVerdict), []byte("null")) {
+	if len(rawStatedMsg) == 0 || bytes.Equal(bytes.TrimSpace(rawStatedMsg), []byte("null")) {
 		return nil, fmt.Errorf("%w: stated_verdict is required", ErrReviewMalformed)
 	}
 
 	var rawStated string
-	if err := json.Unmarshal(wire.StatedVerdict, &rawStated); err != nil {
+	if err := json.Unmarshal(rawStatedMsg, &rawStated); err != nil {
 		return nil, fmt.Errorf("%w: stated_verdict must be a string: %v", ErrReviewMalformed, err)
 	}
 	statedVerdict, err := parseReviewVerdict(rawStated)
@@ -594,7 +789,7 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 	}
 
 	var rawMissing []*string
-	if err := json.Unmarshal(wire.MissingContext, &rawMissing); err != nil {
+	if err := json.Unmarshal(rawMissingMsg, &rawMissing); err != nil {
 		return nil, fmt.Errorf("%w: missing_context must be an array of strings: %v", ErrReviewMalformed, err)
 	}
 	missing := make([]string, 0, len(rawMissing))
@@ -610,10 +805,64 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 	}
 
 	var rawFindings []*wireReviewFinding
-	fdec := json.NewDecoder(bytes.NewReader(wire.Findings))
+	fdec := json.NewDecoder(bytes.NewReader(rawFindingsMsg))
 	fdec.DisallowUnknownFields()
 	if err := fdec.Decode(&rawFindings); err != nil {
 		return nil, fmt.Errorf("%w: findings must be an array of objects: %v", ErrReviewMalformed, err)
+	}
+
+	var criteriaResults []CriterionResult
+	if len(expectedCriteria) > 0 {
+		if len(rawCriteriaMsg) == 0 || bytes.Equal(bytes.TrimSpace(rawCriteriaMsg), []byte("null")) {
+			return nil, fmt.Errorf("%w: criteria array is required", ErrReviewMalformed)
+		}
+		var rawCriteria []*wireCriterionResult
+		cdec := json.NewDecoder(bytes.NewReader(rawCriteriaMsg))
+		cdec.DisallowUnknownFields()
+		if err := cdec.Decode(&rawCriteria); err != nil {
+			return nil, fmt.Errorf("%w: criteria must be an array of objects: %v", ErrReviewMalformed, err)
+		}
+		expectedSet := make(map[string]bool, len(expectedCriteria))
+		for _, c := range expectedCriteria {
+			expectedSet[c.ID] = true
+		}
+		byID := make(map[string]CriterionResult, len(expectedCriteria))
+		for i, wc := range rawCriteria {
+			if wc == nil {
+				return nil, fmt.Errorf("%w: criteria[%d] must not be null", ErrReviewMalformed, i)
+			}
+			id := strings.TrimSpace(wc.ID)
+			if !promptfence.ValidCriterionID(wc.ID) {
+				return nil, fmt.Errorf("%w: criteria[%d]: invalid id", ErrReviewMalformed, i)
+			}
+			if !expectedSet[id] {
+				return nil, fmt.Errorf("%w: criteria[%d]: unknown criterion id %q", ErrReviewMalformed, i, id)
+			}
+			if _, dup := byID[id]; dup {
+				return nil, fmt.Errorf("%w: criteria[%d]: duplicate criterion id %q", ErrReviewMalformed, i, id)
+			}
+			status, err := parseCriterionStatus(wc.Status)
+			if err != nil {
+				return nil, fmt.Errorf("%w: criteria[%d]: %v", ErrReviewMalformed, i, err)
+			}
+			evidence := strings.TrimSpace(wc.Evidence)
+			if evidence == "" {
+				return nil, fmt.Errorf("%w: criteria[%d]: evidence is required", ErrReviewMalformed, i)
+			}
+			byID[id] = CriterionResult{
+				ID:       id,
+				Status:   status,
+				Evidence: evidence,
+			}
+		}
+		criteriaResults = make([]CriterionResult, 0, len(expectedCriteria))
+		for _, exp := range expectedCriteria {
+			res, ok := byID[exp.ID]
+			if !ok {
+				return nil, fmt.Errorf("%w: criteria: missing required criterion id %q", ErrReviewMalformed, exp.ID)
+			}
+			criteriaResults = append(criteriaResults, res)
+		}
 	}
 
 	validWitness := make(map[string]bool, len(witnessed))
@@ -700,15 +949,16 @@ func ParseReviewReport(raw string, witnessed []ObservedRun) (*ReviewReport, erro
 		})
 	}
 
-	derived := DeriveReviewVerdict(findings, missing)
+	derived := DeriveReviewVerdictWithCriteria(findings, missing, criteriaResults)
 
 	return &ReviewReport{
 		Verdict:         derived,
 		StatedVerdict:   statedVerdict,
 		VerdictMismatch: derived != statedVerdict,
-		Summary:         strings.TrimSpace(wire.Summary),
+		Summary:         strings.TrimSpace(summary),
 		Findings:        findings,
 		MissingContext:  missing,
+		Criteria:        criteriaResults,
 		ObservedRuns:    keptWitnesses,
 	}, nil
 }
@@ -781,8 +1031,10 @@ func formatEvidenceLabel(f ReviewFinding) string {
 }
 
 // FormatReviewReport renders report as a deterministic, line-oriented report
-// record compatible with the ai-toolkit report grammar. Absent host metadata
-// is labeled "unknown". Returns "" for nil.
+// record compatible with the ai-toolkit report grammar. Unmet and undecided
+// criteria lack evidence of acceptance, so the toolkit requires human review
+// at minimum. ReviewReport.Verdict remains authoritative for the Go gate.
+// Absent host metadata is labeled "unknown". Returns "" for nil.
 func FormatReviewReport(report *ReviewReport) string {
 	if report == nil {
 		return ""
@@ -823,6 +1075,21 @@ func FormatReviewReport(report *ReviewReport) string {
 
 	b.WriteString("## Context\n\n")
 	b.WriteString("loaded: reviewed change\n")
+	// The toolkit has no criteria section. Missing acceptance evidence must
+	// stop its findings-only gate from approving an unmet or undecided check.
+	unmet := false
+	for _, c := range report.Criteria {
+		if c.Status == CriterionNotMet {
+			unmet = true
+		}
+		field := "loaded"
+		if c.Status != CriterionMet {
+			field = "missing"
+		}
+		fmt.Fprintf(&b, "%s: acceptance evidence for %s: %s — %s\n", field,
+			strings.TrimSpace(promptfence.FlattenLine(c.ID)), c.Status,
+			strings.TrimSpace(promptfence.FlattenLine(c.Evidence)))
+	}
 	for _, gap := range report.MissingContext {
 		fmt.Fprintf(&b, "missing: %s\n", formatRecordValue(gap))
 	}
@@ -860,6 +1127,9 @@ func FormatReviewReport(report *ReviewReport) string {
 	b.WriteString("- human: Read every finding against the actual code; confirm the location exists.\n\n")
 
 	b.WriteString("## Escalation\n\n")
+	if unmet {
+		b.WriteString("- asserted: The Go review gate blocks this change because an acceptance criterion was not met.\n\n")
+	}
 	if report.VerdictMismatch {
 		fmt.Fprintf(&b, "- asserted: Stated verdict (%s) differed from derived verdict (%s).\n\n",
 			report.StatedVerdict, report.Verdict)

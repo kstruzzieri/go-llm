@@ -191,7 +191,7 @@ type RecipeCatalog struct {
 	Problems         []RecipeProblemView `json:"problems"`
 }
 
-// RecipeView projects one valid recipe without goal, context, or defaults.
+// RecipeView projects one valid recipe without goal, context, defaults, or criteria text.
 type RecipeView struct {
 	Name        string               `json:"name"`
 	Usage       string               `json:"usage"`

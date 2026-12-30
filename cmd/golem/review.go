@@ -35,18 +35,22 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/hostgit"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 const (
 	reviewSlashUsage = "usage: /review [--with <consultant>] [--no-self-review] [target]"
 
-	reviewGitTimeout     = 10 * time.Second
-	reviewDiffMaxBytes   = 64 * 1024
-	reviewStatusMaxBytes = 8 * 1024
-	reviewIntentMaxBytes = 4 * 1024
-	reviewToolMaxSteps   = 8
-	reviewNoToolMaxSteps = 2
+	reviewGitTimeout            = 10 * time.Second
+	reviewDiffMaxBytes          = 64 * 1024
+	reviewStatusMaxBytes        = 8 * 1024
+	reviewIntentMaxBytes        = 4 * 1024
+	reviewCriterionMaxBytes     = reviewIntentMaxBytes
+	reviewCriteriaMaxTotalBytes = 16 * 1024
+	reviewToolMaxSteps          = 8
+	reviewNoToolMaxSteps        = 2
 
 	reviewAdvisoryMaxField = 128
 	reviewAdvisoryTruncMsg = "\n[review report truncated to fit advisory limit]"
@@ -564,10 +568,69 @@ func screenReviewIntent(sess *replSession, goal string) string {
 	return strings.TrimSpace(bounded)
 }
 
+// A refused set retains only a fixed diagnostic. Its zero value means the
+// last edit had no criteria, which is the only case that can omit them.
+type reviewCriteriaState struct {
+	items   []analysis.ReviewCriterion
+	refusal string
+}
+
+const reviewCriteriaWithheld = "recipe criteria could not be safely included"
+
+// resolveReviewCriteria rechecks the current profile without discarding a
+// refusal or mutating the snapshot if the operator switches profiles.
+func resolveReviewCriteria(sess *replSession) reviewCriteriaState {
+	if sess == nil {
+		return reviewCriteriaState{}
+	}
+	saved := sess.reviewCriteria
+	if len(saved.items) == 0 {
+		return saved
+	}
+	matcher := sessionBaseSecretMatcher(sess)
+	for _, c := range saved.items {
+		if matcher(c.ID) || matcher(c.Text) || len(secretscan.Scan(c.ID)) > 0 {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
+		}
+	}
+	return saved
+}
+
+// screenReviewCriteria never truncates a requirement or rewrites an ID.
+// Only complete, screened sets can be evaluated by a reviewer.
+func screenReviewCriteria(sess *replSession, criteria []recipe.Criterion) reviewCriteriaState {
+	if len(criteria) == 0 {
+		return reviewCriteriaState{}
+	}
+	matcher := sessionBaseSecretMatcher(sess)
+	remaining := reviewCriteriaMaxTotalBytes
+	out := make([]analysis.ReviewCriterion, 0, len(criteria))
+	for _, c := range criteria {
+		id := strings.TrimSpace(c.ID)
+		if !promptfence.ValidCriterionID(c.ID) || matcher(c.ID) || (id != c.ID && matcher(id)) || len(secretscan.Scan(id)) > 0 {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
+		}
+		screened, _, err := screenHandoffText("review criterion", c.Text, matcher, false)
+		text := strings.TrimSpace(screened)
+		if err != nil || text == "" || (text != c.Text && matcher(text)) {
+			return reviewCriteriaState{refusal: reviewCriteriaWithheld}
+		}
+		if len(text) > reviewCriterionMaxBytes || len(text) > remaining {
+			return reviewCriteriaState{refusal: "recipe criteria exceed the review limit (4 KiB each, 16 KiB total)"}
+		}
+		remaining -= len(text)
+		out = append(out, analysis.ReviewCriterion{
+			ID:   id,
+			Text: text,
+		})
+	}
+	return reviewCriteriaState{items: out}
+}
+
 // buildReviewRequest assembles the isolated agent.Request for a /review run:
 //   - Zero prior sess.state.Messages and empty HistorySummary.
-//   - Prompt built via analysis.BuildStructuredReviewPrompt (fenced diff and
-//     optional fenced intent; zero ObservedRuns).
+//   - Prompt built via analysis.BuildStructuredReviewPrompt (fenced diff,
+//     optional fenced intent, optional fenced acceptance criteria; zero ObservedRuns).
 //   - Approved PROJECT_CONTEXT included ONLY when /trust is currently approved
 //     (rendered under a fresh fence key isolated from sess.sysInputs).
 //   - Strict read-only tools (or nil when the code-review profile lacks
@@ -576,6 +639,7 @@ func buildReviewRequest(
 	sess *replSession,
 	collected collectedReviewDiff,
 	intent string,
+	criteria []analysis.ReviewCriterion,
 	tools []agent.Tool,
 	budget agent.Budget,
 ) (agent.Request, string, error) {
@@ -583,7 +647,7 @@ func buildReviewRequest(
 		Diff:   collected.diff,
 		Intent: intent,
 		Target: collected.target,
-	}, "")
+	}, "", analysis.WithReviewCriteria(criteria))
 	if err != nil {
 		return agent.Request{}, "", fmt.Errorf("golem: build review prompt: %w", err)
 	}
@@ -1184,6 +1248,26 @@ func formatComparisonReviewOutput(
 	}
 	b.WriteByte('\n')
 
+	if len(localReport.Criteria) > 0 || len(consultReport.Criteria) > 0 {
+		b.WriteString("### Criteria\n")
+		consultByID := make(map[string]analysis.CriterionResult, len(consultReport.Criteria))
+		for _, c := range consultReport.Criteria {
+			consultByID[c.ID] = c
+		}
+		for _, lc := range localReport.Criteria {
+			id := strings.TrimSpace(promptfence.FlattenLine(lc.ID))
+			localEv := strings.TrimSpace(promptfence.FlattenLine(lc.Evidence))
+			if cc, ok := consultByID[lc.ID]; ok {
+				consultEv := strings.TrimSpace(promptfence.FlattenLine(cc.Evidence))
+				fmt.Fprintf(&b, "- %s: local=%s (%s) | consultant=%s (%s)\n",
+					id, lc.Status, localEv, cc.Status, consultEv)
+			} else {
+				fmt.Fprintf(&b, "- %s: local=%s (%s)\n", id, lc.Status, localEv)
+			}
+		}
+		b.WriteByte('\n')
+	}
+
 	b.WriteString("## Local Report\n\n")
 	b.WriteString(analysis.FormatReviewReport(localReport))
 	b.WriteString("\n## Consultant Report\n\n")
@@ -1309,6 +1393,13 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 		}
 	}
 
+	saved := resolveReviewCriteria(sess)
+	if saved.refusal != "" {
+		_, _ = fmt.Fprintln(out, "review failed: "+saved.refusal)
+		return
+	}
+	criteria := saved.items
+
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), sess.interrupts)
 	defer cancel()
 
@@ -1388,7 +1479,7 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 	}
 
 	intent := resolveReviewIntent(sess)
-	req, structuredPrompt, err := buildReviewRequest(sess, collected, intent, reviewTools, budget)
+	req, structuredPrompt, err := buildReviewRequest(sess, collected, intent, criteria, reviewTools, budget)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "review failed: "+describeFailure(err).line("review request could not be constructed"))
 		return
@@ -1442,7 +1533,7 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 
 	// Parse local review strictly with witnessed = nil because /review never
 	// executes commands.
-	localReport, err := analysis.ParseReviewReport(res.Answer, nil)
+	localReport, err := analysis.ParseReviewReportWithCriteria(res.Answer, nil, criteria)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "review failed: "+describeFailure(err).line("local reviewer returned malformed structured output"))
 		return
@@ -1513,7 +1604,7 @@ func handleReview(ctx context.Context, out io.Writer, sess *replSession, line st
 		}
 		consultTrailer = consultAdv.Annotation
 
-		consultReport, perr := analysis.ParseReviewReport(consultAdv.Content, nil)
+		consultReport, perr := analysis.ParseReviewReportWithCriteria(consultAdv.Content, nil, criteria)
 		if perr != nil {
 			_, _ = fmt.Fprintf(out, "review failed: consultant %s returned malformed structured output\n", quotedField(args.consultant))
 			return
