@@ -182,8 +182,12 @@ The aggregate phase uses these exact commands (with `GOROOT` unset and
 
 ```bash
 go test -list '^TestHardeningContracts$' ./agent
-go test -count=1 -timeout 60s -v -run '^TestHardeningContracts$' ./agent -args -hardening-budget
+go test -count=1 -timeout 60s -v -exec "env GOTMPDIR=$ram_tmp" -run '^TestHardeningContracts$' ./agent -args -hardening-budget
 ```
+
+`$ram_tmp` is `/dev/shm` where that directory exists and is writable (Linux,
+including the Docker gate) and empty elsewhere (macOS), which selects the
+default temp directory. The run prints which one it used.
 
 The 60-second timeout bounds a hung contract well under Go's ten-minute
 default. `-hardening-budget` makes the aggregate assert its 500 ms wall-clock
@@ -191,12 +195,21 @@ budget, cleanup included. Only this isolated run passes it; the
 repository-wide race pass runs the same contracts without it, because there the
 aggregate competes with every other package's tests for disk and CPU.
 
-Isolation reduces that contention but does not remove it. Isolated outliers so
-far concentrate in one contract, ZT-603 (MCP catalog trust), which makes
-durable pin writes and opens loopback MCP sessions; a local experiment slowed
-it more under write-and-fsync load than under CPU load (measurements in PR
-#604). When a budget failure's `-v` output shows ZT-603 dominating, suspect
-machine load, especially disk, before a regression.
+Isolation alone did not remove that contention. Between October and December
+2026 the isolated run went over budget in 3 of 694 timed CI job attempts, each
+time in one contract, ZT-603 (MCP catalog trust). It is the only contract that
+calls `fsync`: 18 times, for durable pin and key writes. An `fsync` can wait for
+unrelated data the kernel is already flushing, such as a Go cache unpacked
+seconds earlier. A container experiment reproduced that stall; the CI runs did
+not time `fsync`, so there it is the likely cause, not a proven one. On Linux
+the budgeted run therefore keeps its temp files in RAM, where `fsync` does not
+wait for a disk. Sleeps, retries and timeouts still count against the budget;
+added disk syncs no longer do. The race and docs-tier test runs still exercise
+the contracts on the normal temp directory, without the budget.
+
+When a budget failure's `-v` output shows ZT-603 dominating, check the printed
+temp directory first. If it is `/dev/shm`, suspect a regression. If it is
+`default`, suspect machine load, especially disk (measurements in PR #604).
 
 The script also requires the run to log `budget enforced: true`. Renaming the
 flag in the test fails this run on an undefined flag; dropping it from the

@@ -455,11 +455,22 @@ if ! grep -Fxq 'TestHardeningContracts' <<<"$security_tests"; then
   exit 1
 fi
 security_status=0
+# Keep the budgeted run's temp files off the disk where the host has a
+# RAM-backed directory: an fsync there can wait for unrelated writes, such as a
+# just-unpacked Go cache (docs/local-ci.md). -exec sets it for the test process
+# only, since the go command would build in it too. An empty GOTMPDIR means the
+# default temp directory. CI_LOCAL_RAM_TMP lets scripts/test-ci-local supply
+# the directory.
+ram_tmp="${CI_LOCAL_RAM_TMP-/dev/shm}"
+if [ ! -d "$ram_tmp" ] || [ ! -w "$ram_tmp" ]; then
+  ram_tmp=""
+fi
+printf 'note: hardening contracts temp directory: %s\n' "${ram_tmp:-default}"
 # -hardening-budget enforces the aggregate's 500 ms budget in this run only;
 # docs/local-ci.md explains why and where outliers have come from. The timeout
 # bounds a hang at well under Go's 10-minute default so a stuck pre-push fails
 # quickly.
-security_output="$(go test -count=1 -timeout 60s -v -run '^TestHardeningContracts$' ./agent -args -hardening-budget)" || security_status=$?
+security_output="$(go test -count=1 -timeout 60s -v -exec "env GOTMPDIR=$ram_tmp" -run '^TestHardeningContracts$' ./agent -args -hardening-budget)" || security_status=$?
 printf '%s\n' "$security_output"
 if [ "$security_status" -ne 0 ]; then
   exit "$security_status"
