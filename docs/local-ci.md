@@ -530,6 +530,48 @@ and checks that an implicit lookup never calls `Unlock`. It skips if
 go test -tags keyring_integration -count=1 -v -run '^TestLinuxSecretServiceRead$' ./config
 ```
 
+### Vulnerability scan
+
+The `govulncheck` workflow runs `govulncheck ./...` for Linux, macOS and
+Windows and fails when go-llm can reach a known vulnerability in a dependency
+or the standard library, or when a scan cannot finish. The advisory database
+changes while the code stays the same, so it runs:
+
+- every Monday at 07:17 UTC on `develop`, and on demand through
+  `workflow_dispatch`;
+- on pull requests that change `go.mod` or `go.sum`;
+- on every pull request into `main`, through `govulncheck-release.yml`.
+
+Other pull requests are not scanned, because a new advisory would block work
+that has nothing to do with it. `scripts/ci-local` and the pre-push hook do not
+scan either, since they should not need the network. No branch rule requires
+the scan.
+
+A failed run is the alert; nothing opens an issue. GitHub emails a failed
+scheduled run to whoever last changed the workflow's `cron` line, if they have
+Actions notifications on. It also disables schedules in a public repository
+after 60 days without activity; re-enable the workflow in the Actions tab.
+
+To run the same scan locally, install the version pinned in
+`.github/workflows/govulncheck.yml`:
+
+```bash
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+```
+
+```bash
+PATH="$(go env GOROOT)/bin:$PATH" GOOS=linux govulncheck ./...
+```
+
+The `PATH` prefix matters when your installed Go is older than the one `go.mod`
+selects. govulncheck v1.10.0 and later otherwise take the older version for the
+standard library and stop with `requires go1.27 or later`. Repeat with
+`GOOS=darwin` and `GOOS=windows`, whose dependencies differ.
+
+To update the tool, change the version in the workflow and here. That alone does
+not start a scan, so run the workflow on the branch:
+`gh workflow run govulncheck.yml --ref <branch>`.
+
 ### Changed-path tiers
 
 A pull request that changes only documents does not need every check a code
@@ -638,12 +680,15 @@ filesystem still skip in the container; the native Darwin job covers those.
 ## Updating Go and golangci-lint
 
 The Docker runner uses `golang:1.27.5-alpine` and golangci-lint `v2.16.0`.
-CI and release workflows read the `toolchain` directive in `go.mod`. Keep
-the separate `go 1.27.0` minimum unless library consumers need to upgrade.
+CI and release workflows read the `toolchain` directive in `go.mod`, or the
+`go` directive when there is no `toolchain` line. Go rejects a `toolchain` line
+equal to the `go` line, so add one only to build with a newer Go than library
+consumers need. Raise `go` when they must upgrade too, as they did for the
+standard-library security fixes in Go 1.27.5 (#1030).
 A floating image tag once picked up a Go patch whose export data the pinned
 linter could not read (#669).
 
-1. Update `toolchain` in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
+1. Update the Go version in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
    together. Run `docker buildx imagetools inspect golang:<version>-alpine`
    and copy the top-level `Digest:` for the multi-platform index. Individual
    platform manifests have different digests.

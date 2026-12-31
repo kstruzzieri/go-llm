@@ -477,11 +477,12 @@ func admitCodeReviewRoute(ctx context.Context, sess *replSession, route provider
 
 // codeReviewOptions configures one routed code-review chat execution.
 type codeReviewOptions struct {
-	policy         provider.SelfReviewPolicy
-	modelOverride  string
-	chainOverride  []string
-	strictChain    bool
-	allowAdmission bool
+	policy            provider.SelfReviewPolicy
+	modelOverride     string
+	chainOverride     []string
+	strictChain       bool
+	allowAdmission    bool
+	suppressPreNotice bool
 }
 
 // codeReviewResult captures the model response, route outcome, authorship
@@ -587,11 +588,17 @@ func executeCodeReviewChat(
 		}
 	}
 
-	var planned providerbootstrap.PlannedRoute
+	var (
+		planned    providerbootstrap.PlannedRoute
+		baseChain  []string
+		baseStrict bool
+	)
 	switch {
 	case opts.modelOverride != "":
 		rr.Model = opts.modelOverride
 		if strings.Contains(opts.modelOverride, "/") {
+			baseChain = []string{opts.modelOverride}
+			baseStrict = true
 			planned = providerbootstrap.PlannedRoute{
 				UseCase: config.UseCaseCodeReview,
 				Chain:   []string{opts.modelOverride},
@@ -603,6 +610,8 @@ func executeCodeReviewChat(
 			}
 		}
 	case len(opts.chainOverride) > 0:
+		baseChain = slices.Clone(opts.chainOverride)
+		baseStrict = opts.strictChain
 		rr.PreferredChain = slices.Clone(opts.chainOverride)
 		rr.StrictChain = opts.strictChain
 		if opts.strictChain {
@@ -623,8 +632,35 @@ func executeCodeReviewChat(
 		}
 		planned = route
 		if len(route.Chain) > 0 {
+			baseChain = slices.Clone(route.Chain)
+			baseStrict = true
 			rr.PreferredChain = slices.Clone(route.Chain)
 			rr.StrictChain = true
+		}
+	}
+
+	if req.Provider != "" && req.Model != "" {
+		if strings.Contains(req.Provider, "/") {
+			return codeReviewResult{}, fmt.Errorf("golem: code-review: invalid pinned provider %q", req.Provider)
+		}
+		pinned := req.Provider + "/" + req.Model
+		switch {
+		case opts.modelOverride != "":
+			admitted := opts.modelOverride == pinned || (!strings.Contains(opts.modelOverride, "/") && opts.modelOverride == req.Model)
+			if !admitted {
+				return codeReviewResult{}, fmt.Errorf("golem: code-review: pinned model %q does not match model override %q", pinned, opts.modelOverride)
+			}
+		case len(baseChain) > 0 && baseStrict:
+			if !chainAdmitsPin(baseChain, req.Provider, req.Model) {
+				return codeReviewResult{}, fmt.Errorf("golem: code-review: pinned model %q is not in preferred chain", pinned)
+			}
+		}
+		rr.Model = ""
+		rr.PreferredChain = []string{pinned}
+		rr.StrictChain = true
+		planned = providerbootstrap.PlannedRoute{
+			UseCase: config.UseCaseCodeReview,
+			Chain:   []string{pinned},
 		}
 	}
 
@@ -649,7 +685,9 @@ func executeCodeReviewChat(
 	if plan.SelfReview {
 		plannedAuth = provider.AuthorshipSelfReview
 	}
-	writeCodeReviewPreCallNotice(out, plannedAuth, plannedID, externalDirty)
+	if !opts.suppressPreNotice {
+		writeCodeReviewPreCallNotice(out, plannedAuth, plannedID, externalDirty)
+	}
 	if out != nil {
 		plan.SetSelfReviewFallbackNotice(func(key provider.ModelKey) {
 			_, _ = fmt.Fprintf(out, "review: fallback switched to authoring model %s (self-review)\n", displayField(key.String()))
@@ -737,7 +775,17 @@ func (c *codeReviewModelCaller) Chat(
 	req provider.ChatRequest,
 	onToken func(provider.ChatResponse) error,
 ) (agent.ModelResult, error) {
-	res, err := executeCodeReviewChat(ctx, c.sess, c.out, req, onToken, c.opts)
+	opts := c.opts
+	isPinned := req.Provider != "" && req.Model != ""
+	if isPinned && c.lastResult.Reviewer.Key == (provider.ModelKey{Provider: req.Provider, Model: req.Model}) {
+		opts.suppressPreNotice = true
+	}
+	res, err := executeCodeReviewChat(ctx, c.sess, c.out, req, onToken, opts)
+	if isPinned && c.lastResult.FallbackSelf && res.Reviewer.Key == c.lastResult.Reviewer.Key {
+		res.FallbackSelf = true
+		res.PlannedSelf = c.lastResult.PlannedSelf
+		res.Label = codeReviewLabel(res.Authorship, res.Reviewer, true, res.ExternalDirty)
+	}
 	c.lastResult = res
 	return agent.ModelResult{
 		Response:     res.Response,
