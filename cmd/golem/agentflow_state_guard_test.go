@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -636,6 +638,425 @@ func TestRunAgentflowTask_ReviewRoundOverSameLockedPlan(t *testing.T) {
 			}
 		})
 	}
+
+	// #679: a same-plan -review-manifest round over retained execution history
+	// must verify the complete existing .agent/workflow.contract.json before
+	// any AgentFlow mutation, refuse missing/malformed/mismatched contracts
+	// fail-closed, skip rematerialization on match, and preserve
+	// -workflow-handoff.
+	t.Run("workflow contract preservation", func(t *testing.T) {
+		baseRec := defaultWorkflowRecommendation()
+		baseContractBytes, err := json.Marshal(baseRec.Contract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contractWith := func(mutate func(*agentflow.WorkflowContract)) string {
+			c := baseRec.Contract
+			c.RequiredCapabilities = append([]agentflow.WorkflowCapability(nil), c.RequiredCapabilities...)
+			c.ValidationPolicy.RequiredGates = append([]string(nil), c.ValidationPolicy.RequiredGates...)
+			mutate(&c)
+			b, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+
+		setupHistoryRoot := func(t *testing.T) (string, string, string) {
+			t.Helper()
+			root := t.TempDir()
+			planBytes, err := json.Marshal(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var locked map[string]any
+			if err := json.Unmarshal(planBytes, &locked); err != nil {
+				t.Fatal(err)
+			}
+			locked["locked"] = true
+			locked["locked_at"] = "2026-10-10T00:00:00+00:00"
+			lockBytes, err := json.Marshal(locked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeAgentFile(t, root, "plan.lock.json", string(lockBytes))
+			writeAgentFile(t, root, "execution.contract.json", v1Contract)
+			writeAgentFile(t, root, "step-runs.jsonl", v1Row+"\n")
+			planPath := filepath.Join(t.TempDir(), "plan.json")
+			if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := filepath.Join(t.TempDir(), "review-manifest.json")
+			if err := os.WriteFile(manifestPath, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return root, planPath, manifestPath
+		}
+
+		refusalCases := []struct {
+			name        string
+			contract    *string // nil means absent
+			contractDir bool
+			wantStderr  string
+		}{
+			{
+				name:       "missing workflow contract is refused before mutation",
+				wantStderr: "golem could not read the existing workflow contract .agent/workflow.contract.json before the -review-manifest round",
+			},
+			{
+				name:        "directory workflow contract is refused before mutation",
+				contractDir: true,
+				wantStderr:  "golem could not read the existing workflow contract .agent/workflow.contract.json before the -review-manifest round",
+			},
+			{
+				name:       "malformed JSON workflow contract is refused before mutation",
+				contract:   new(`{not valid json`),
+				wantStderr: "the existing workflow contract .agent/workflow.contract.json is malformed and cannot be preserved for this -review-manifest round",
+			},
+			{
+				name:       "schema-incomplete workflow contract is refused before mutation",
+				contract:   new(`{"schema_version":"0.1.0","workflow_profile":"medium-feature"}`),
+				wantStderr: "the existing workflow contract .agent/workflow.contract.json is malformed and cannot be preserved for this -review-manifest round",
+			},
+			{
+				name: "mismatched workflow profile is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.WorkflowProfile = "high-risk"
+					c.ReviewDepth = "deep"
+					c.ProofPolicy.RequireReviewRun = true
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+			{
+				name: "same profile with mismatched proof_policy is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.ProofPolicy.RequireReviewRun = !c.ProofPolicy.RequireReviewRun
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+			{
+				name: "same profile with mismatched hunk_attribution is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.ProofPolicy.HunkAttribution = "enforce"
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+			{
+				name: "same profile with mismatched review_depth is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.ReviewDepth = "deep"
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+			{
+				name: "same profile with mismatched required_capabilities is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.RequiredCapabilities = append(c.RequiredCapabilities, agentflow.WorkflowCapability{ID: "security-review", Required: true})
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+			{
+				name: "same profile with mismatched validation_policy is refused before mutation",
+				contract: new(contractWith(func(c *agentflow.WorkflowContract) {
+					c.ValidationPolicy.RequiredGates = append(c.ValidationPolicy.RequiredGates, "security")
+				})),
+				wantStderr: "the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			},
+		}
+
+		for _, tc := range refusalCases {
+			t.Run(tc.name, func(t *testing.T) {
+				root, planPath, manifestPath := setupHistoryRoot(t)
+				if tc.contractDir {
+					if err := os.MkdirAll(filepath.Join(root, ".agent", "workflow.contract.json"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.contract != nil {
+					writeAgentFile(t, root, "workflow.contract.json", *tc.contract)
+				}
+				before := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent"))
+				calls := fakeReviewAgentflowOnPath(t, baseRec)
+
+				sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{})}
+				var stdout, stderr bytes.Buffer
+				err := runAgentflowTask(context.Background(), &stdout, &stderr, nil, sess, flags{
+					planPath: planPath, reviewManifest: manifestPath,
+					approveEdits: true, approveGates: true,
+				}, root)
+				if !errors.Is(err, errAgentflowTaskFailed) {
+					t.Fatalf("err = %v, want errAgentflowTaskFailed\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantStderr) {
+					t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
+				}
+				assertOnlyReadOnlyAgentflowCalls(t, calls, true)
+				if after := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent")); !reflect.DeepEqual(after, before) {
+					t.Fatal("refusal mutated .agent/")
+				}
+			})
+		}
+
+		t.Run("same-contract review round skips rematerialization and ingests review", func(t *testing.T) {
+			root, planPath, manifestPath := setupHistoryRoot(t)
+			writeAgentFile(t, root, "workflow.contract.json", string(baseContractBytes))
+			calls := fakeReviewAgentflowOnPath(t, baseRec)
+
+			sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{})}
+			var stdout, stderr bytes.Buffer
+			err := runAgentflowTask(context.Background(), &stdout, &stderr, nil, sess, flags{
+				planPath: planPath, reviewManifest: manifestPath,
+				approveEdits: true, approveGates: true,
+			}, root)
+			if err != nil {
+				t.Fatalf("err = %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "review RR-20261010T120000Z-643a643b") || !strings.Contains(stdout.String(), "proof pack:") {
+				t.Fatalf("stdout did not record review and finish:\n%s", stdout.String())
+			}
+			cmds := recordedAgentflowSubcommands(t, calls)
+			if !slices.Contains(cmds, "recommend-workflow") {
+				t.Fatalf("expected read-only recommend-workflow call, got %v", cmds)
+			}
+			if slices.Contains(cmds, "workflow-contract") {
+				t.Fatalf("review round rematerialized workflow contract: %v", cmds)
+			}
+			if !slices.Contains(cmds, "record-review") || !slices.Contains(cmds, "finish-run") {
+				t.Fatalf("expected record-review and finish-run, got %v", cmds)
+			}
+			gotContract, err := os.ReadFile(filepath.Join(root, ".agent", "workflow.contract.json"))
+			if err != nil || !bytes.Equal(gotContract, baseContractBytes) {
+				t.Fatalf("workflow.contract.json changed: err=%v got=%q", err, gotContract)
+			}
+		})
+
+		t.Run("workflow-handoff path preserved on review round", func(t *testing.T) {
+			root, planPath, manifestPath := setupHistoryRoot(t)
+			writeAgentFile(t, root, "workflow.contract.json", string(baseContractBytes))
+			brief := agentflow.TaskBriefFromPlan(plan, "feature")
+			briefPath, err := saveApprovedTaskBrief(root, brief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handoffPath, err := saveApprovedWorkflowHandoff(root, plan, brief, baseRec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := fakeReviewAgentflowOnPath(t, baseRec)
+
+			sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{})}
+			var stdout, stderr bytes.Buffer
+			err = runAgentflowTask(context.Background(), &stdout, &stderr, nil, sess, flags{
+				planPath: planPath, reviewManifest: manifestPath,
+				taskBriefPath: briefPath, workflowHandoffPath: handoffPath,
+				approveEdits: true, approveGates: true,
+			}, root)
+			if err != nil {
+				t.Fatalf("err = %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+			}
+			cmds := recordedAgentflowSubcommands(t, calls)
+			if slices.Contains(cmds, "recommend-workflow") || slices.Contains(cmds, "workflow-contract") {
+				t.Fatalf("handoff review round must skip recommend-workflow and workflow-contract, got %v", cmds)
+			}
+			if !slices.Contains(cmds, "record-review") || !slices.Contains(cmds, "finish-run") {
+				t.Fatalf("expected record-review and finish-run, got %v", cmds)
+			}
+		})
+
+		t.Run("workflow-handoff still enforces stronger brief binding before any AgentFlow call", func(t *testing.T) {
+			root, planPath, manifestPath := setupHistoryRoot(t)
+			writeAgentFile(t, root, "workflow.contract.json", string(baseContractBytes))
+			brief := agentflow.TaskBriefFromPlan(plan, "feature")
+			handoffPath, err := saveApprovedWorkflowHandoff(root, plan, brief, baseRec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			differentBrief := agentflow.TaskBriefFromPlan(plan, "bugfix")
+			differentBriefPath, err := saveApprovedTaskBrief(root, differentBrief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent"))
+			calls := fakeReviewAgentflowOnPath(t, baseRec)
+
+			sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{})}
+			var stdout, stderr bytes.Buffer
+			err = runAgentflowTask(context.Background(), &stdout, &stderr, nil, sess, flags{
+				planPath: planPath, reviewManifest: manifestPath,
+				taskBriefPath: differentBriefPath, workflowHandoffPath: handoffPath,
+				approveEdits: true, approveGates: true,
+			}, root)
+			if err == nil || !strings.Contains(err.Error(), "task brief does not match approved workflow handoff") {
+				t.Fatalf("err = %v, want handoff brief mismatch", err)
+			}
+			if _, statErr := os.Stat(calls); !os.IsNotExist(statErr) {
+				got, _ := os.ReadFile(calls)
+				t.Fatalf("AgentFlow ran before handoff refusal: %q", got)
+			}
+			if after := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent")); !reflect.DeepEqual(after, before) {
+				t.Fatal("handoff refusal mutated .agent/")
+			}
+		})
+	})
+}
+
+// fakeReviewAgentflowOnPath puts an AgentFlow 1.3.0 script first on PATH that
+// satisfies all probes, returns rec for recommend-workflow, reports
+// steps_complete for next-step, records a clean review for record-review, and
+// finishes cleanly. Every invocation is appended to the returned call-log path.
+func fakeReviewAgentflowOnPath(t *testing.T, rec agentflow.WorkflowRecommendation) string {
+	t.Helper()
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	recPath := filepath.Join(dir, "recommend.json")
+	if err := os.WriteFile(recPath, recBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "calls")
+	helpText := "init init-execution lock-plan record-file-change run finish-step finish-run next-step next-action doctor status claim-step block-step recommend-workflow workflow-contract record-review amend-step --root --from-json --json --agent --step --attempt --path --gate --confirm-risk --stdin --selected-profile --reason --reason-code --finding --manifest --explain"
+	reviewJSON := `{"review_run_id":"RR-20261010T120000Z-643a643b","gate_status":"pass","active_blocking":[],"amendment_ready":true,"findings":{"index":[]}}`
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + shellQuote(logPath) + "\n" +
+		"if [ \"$1\" = --version ]; then printf 'agentflow 1.3.0\\n'; exit 0; fi\n" +
+		"if [ \"$1\" = --help ] || [ \"$2\" = --help ]; then printf '%s\\n' " + shellQuote(helpText) + "; exit 0; fi\n" +
+		"case \"$1\" in\n" +
+		"  recommend-workflow) cat " + shellQuote(recPath) + "; exit 0 ;;\n" +
+		"  next-step) printf '{\"diagnostics\":[],\"reason_code\":\"steps_complete\",\"step\":null}\\n'; exit 0 ;;\n" +
+		"  record-review) printf '%s\\n' " + shellQuote(reviewJSON) + "; exit 0 ;;\n" +
+		"  next-action) printf '{\"state\":\"run_unverified\"}\\n'; exit 0 ;;\n" +
+		"  finish-run) printf '{\"ok\":true}\\n'; exit 0 ;;\n" +
+		"  status) printf 'status ok\\n'; exit 0 ;;\n" +
+		"  *) printf '{}\\n'; exit 0 ;;\n" +
+		"esac\n"
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "agentflow"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func recordedAgentflowSubcommands(t *testing.T, logPath string) []string {
+	t.Helper()
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read AgentFlow call log: %v", err)
+	}
+	var cmds []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) > 1 && fields[1] == "--help" {
+			cmds = append(cmds, fields[0]+" --help")
+			continue
+		}
+		cmds = append(cmds, fields[0])
+	}
+	return cmds
+}
+
+func assertOnlyReadOnlyAgentflowCalls(t *testing.T, logPath string, wantRecommend bool) {
+	t.Helper()
+	cmds := recordedAgentflowSubcommands(t, logPath)
+	sawRecommend := false
+	for _, cmd := range cmds {
+		if cmd == "recommend-workflow" {
+			sawRecommend = true
+			continue
+		}
+		if cmd == "--version" || cmd == "--help" || strings.HasSuffix(cmd, " --help") ||
+			cmd == "next-action" || cmd == "status" || cmd == "doctor" || cmd == "verify-proof" {
+			continue
+		}
+		t.Fatalf("refusal executed mutating or unexpected AgentFlow command %q (all calls: %v)", cmd, cmds)
+	}
+	if wantRecommend && !sawRecommend {
+		t.Fatalf("expected read-only recommend-workflow before refusal, got %v", cmds)
+	}
+}
+
+func TestDriver_PreservesWorkflowContractOnReviewRound(t *testing.T) {
+	baseRec := defaultWorkflowRecommendation()
+	baseContractBytes, err := json.Marshal(baseRec.Contract)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("refuses mismatch before any mutating driver call including init and evidence", func(t *testing.T) {
+		root := t.TempDir()
+		different := baseRec.Contract
+		different.ProofPolicy.RequireReviewRun = true
+		b, err := json.Marshal(different)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeAgentFile(t, root, "workflow.contract.json", string(b))
+		before := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent"))
+
+		af := &fakeAF{recommendation: baseRec, review: reviewRun(false)}
+		d := &driver{
+			af: af, root: root, plan: reviewPlan(), planPath: "plan.json",
+			reviewManifest: "review.json", preserveWorkflowContract: true,
+			evidence: []agentflow.EvidenceEntry{{ID: "E1", Claim: "c", Source: "s"}},
+			runStep:  func(context.Context, agentflow.Step, string, string) error { return nil },
+		}
+		if _, err := d.run(context.Background()); err == nil || !strings.Contains(err.Error(), "does not match existing .agent/workflow.contract.json") {
+			t.Fatalf("err = %v", err)
+		}
+		wantSeq := []string{"probe", "probe-workflow", "recommend"}
+		if !equalSeq(af.seq, wantSeq) {
+			t.Fatalf("seq = %v, want %v", af.seq, wantSeq)
+		}
+		if after := snapshotAuditFixtureTree(t, filepath.Join(root, ".agent")); !reflect.DeepEqual(after, before) {
+			t.Fatal("refusal mutated .agent/")
+		}
+	})
+
+	t.Run("skips rematerialization when existing contract matches", func(t *testing.T) {
+		root := t.TempDir()
+		writeAgentFile(t, root, "workflow.contract.json", string(baseContractBytes))
+
+		af := &fakeAF{recommendation: baseRec, review: reviewRun(false)}
+		d := &driver{
+			af: af, root: root, plan: reviewPlan(), planPath: "plan.json",
+			reviewManifest: "review.json", preserveWorkflowContract: true,
+			runStep: func(context.Context, agentflow.Step, string, string) error { return nil },
+		}
+		if _, err := d.run(context.Background()); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		wantSeq := []string{
+			"probe", "probe-workflow", "recommend", "probe-review",
+			"init", "lock:plan.json", "init-exec", "doctor",
+			"next-step", "record-review:review.json", "next-action", "finish-run",
+		}
+		if !equalSeq(af.seq, wantSeq) {
+			t.Fatalf("seq = %v, want %v", af.seq, wantSeq)
+		}
+		if len(af.materializedRoutes) != 0 {
+			t.Fatalf("materialized routes = %v, want none", af.materializedRoutes)
+		}
+	})
+
+	t.Run("refuses empty root when preserving workflow contract", func(t *testing.T) {
+		af := &fakeAF{recommendation: baseRec, review: reviewRun(false)}
+		d := &driver{
+			af: af, plan: reviewPlan(), planPath: "plan.json",
+			reviewManifest: "review.json", preserveWorkflowContract: true,
+			runStep: func(context.Context, agentflow.Step, string, string) error { return nil },
+		}
+		if _, err := d.run(context.Background()); err == nil || !strings.Contains(err.Error(), "read existing Agentflow workflow contract") {
+			t.Fatalf("err = %v", err)
+		}
+		wantSeq := []string{"probe", "probe-workflow", "recommend"}
+		if !equalSeq(af.seq, wantSeq) {
+			t.Fatalf("seq = %v, want %v", af.seq, wantSeq)
+		}
+	})
 }
 
 // wantTimeoutReport is the #642 A9 report, written out so a test never derives

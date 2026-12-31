@@ -100,6 +100,10 @@ func refuseAgentflowExecutionHistory(root, prefix string) error {
 	if history == "" {
 		return nil
 	}
+	return executionHistoryRefusal(prefix, history)
+}
+
+func executionHistoryRefusal(prefix, history string) error {
 	// prefix is golem's literal and history names golem's own files and a
 	// count, so both are facts.
 	return newIndexRefusal([]string{
