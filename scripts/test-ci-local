@@ -201,11 +201,13 @@ fi
 # Compare the active pins without maintaining a second list of versions.
 # The digest's provenance still needs a registry check when upgrading.
 toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
+# Go drops a toolchain line that equals the go line.
+[[ -n "$toolchain" ]] || toolchain="$(sed -n 's/^go //p' "$repo_root/go.mod")"
 base="$(sed -n 's/^FROM //p' "$repo_root/Dockerfile.ci")"
 if [[ ! "$toolchain" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ||
       "${base%@*}" != "golang:$toolchain-alpine" ||
       ! "$base" =~ @sha256:[0-9a-f]{64}$ ]]; then
-  printf 'Dockerfile.ci must pin golang:<go.mod toolchain>-alpine by SHA-256 digest\n' >&2
+  printf 'Dockerfile.ci must pin golang:<go.mod Go version>-alpine by SHA-256 digest\n' >&2
   exit 1
 fi
 lint_version="$(sed -n 's/^ARG GOLANGCI_LINT_VERSION=//p' "$repo_root/Dockerfile.ci")"
@@ -245,7 +247,7 @@ check_setup_go() {
     END { finish(); exit (bad || !count) }
   ' "$1"
 }
-for workflow in ci.yml darwin-smoke.yml release.yml; do
+for workflow in ci.yml darwin-smoke.yml govulncheck.yml release.yml; do
   if ! check_setup_go "$repo_root/.github/workflows/$workflow"; then
     printf '%s: every setup-go step must select Go from go.mod without an override\n' "$workflow" >&2
     exit 1
@@ -264,6 +266,10 @@ unset CI_LOCAL_DOCKER
 tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
+# Stands in for /dev/shm, so the pinned commands do not depend on the host. The
+# ram-tmp cases cover the fallback and the real default.
+export CI_LOCAL_RAM_TMP="$tmp/ram"
+mkdir "$CI_LOCAL_RAM_TMP"
 # The changed-path classifier CI's jobs gate on (docs/local-ci.md).
 "$script_dir/test-ci-scope"
 # Changed-path tiers (docs/local-ci.md): every job classifies the PR right
@@ -672,7 +678,7 @@ case "$*" in
       exit "$CI_LOCAL_DISCOVERY_STATUS"
     fi
     ;;
-  'test -count=1 -timeout 60s -v -run ^TestHardeningContracts$ ./agent -args -hardening-budget')
+  'test -count=1 -timeout 60s -v -exec env GOTMPDIR='*' -run ^TestHardeningContracts$ ./agent -args -hardening-budget')
     printf 'stub: security execution\n' >&2
     printf '%s\n' "$CI_LOCAL_SECURITY_OUTPUT"
     exit "$CI_LOCAL_SECURITY_STATUS"
@@ -834,7 +840,7 @@ EOF
   fi
   cat >"$tmp/$1" <<EOF
 $module|test -list ^TestHardeningContracts$ ./agent
-$module|test -count=1 -timeout 60s -v -run ^TestHardeningContracts$ ./agent -args -hardening-budget
+$module|test -count=1 -timeout 60s -v -exec env GOTMPDIR=$tmp/ram -run ^TestHardeningContracts$ ./agent -args -hardening-budget
 $module|run ./internal/containmentinv/check -inventory docs/security/containment-inventory.json -profile linux-host -evidence-out <mktemp>
 EOF
   if [ "$2" = security ]; then
@@ -1016,6 +1022,37 @@ run_ci security --mode security
 assert_status security 0
 diff -u "$tmp/expected-security" "$tmp/security.log"
 assert_scope_notice security
+
+# The budgeted run's temp directory: RAM-backed when ci-local finds one, and an
+# empty GOTMPDIR (the platform's default temp directory) when it does not.
+assert_ram_tmp() {
+  assert_status "$1" 0
+  sed "s| GOTMPDIR=$tmp/ram | GOTMPDIR=$2 |" "$tmp/expected-security" >"$tmp/want-ram-tmp"
+  diff -u "$tmp/want-ram-tmp" "$tmp/$1.log"
+  grep -Fxq "note: hardening contracts temp directory: ${2:-default}" "$tmp/$1.out"
+}
+assert_ram_tmp security "$tmp/ram"
+CI_LOCAL_RAM_TMP="$tmp/no-such-dir" run_ci ram-tmp-missing --mode security
+assert_ram_tmp ram-tmp-missing ''
+CI_LOCAL_RAM_TMP=scripts run_ci ram-tmp-relative --mode security
+assert_ram_tmp ram-tmp-relative ''
+mkdir "$tmp/ram space"
+CI_LOCAL_RAM_TMP="$tmp/ram space" run_ci ram-tmp-space --mode security
+assert_ram_tmp ram-tmp-space ''
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir "$tmp/ram-no-exec"
+  chmod 0600 "$tmp/ram-no-exec"
+  CI_LOCAL_RAM_TMP="$tmp/ram-no-exec" run_ci ram-tmp-no-exec --mode security
+  chmod 0700 "$tmp/ram-no-exec"
+  assert_ram_tmp ram-tmp-no-exec ''
+fi
+want_ram_tmp=''
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ -x /dev/shm ]; then want_ram_tmp=/dev/shm; fi
+(
+  unset CI_LOCAL_RAM_TMP
+  run_ci ram-tmp-default --mode security
+  assert_ram_tmp ram-tmp-default "$want_ram_tmp"
+)
 
 run_ci docs --mode docs
 assert_status docs 0

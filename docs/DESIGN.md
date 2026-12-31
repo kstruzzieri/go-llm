@@ -576,7 +576,7 @@ Minimal external dependencies:
 // go.mod
 module github.com/kstruzzieri/go-llm
 
-go 1.27
+go 1.27.5
 
 require (
     modernc.org/sqlite                      // SQLite for vector store (pure Go, no CGo)
