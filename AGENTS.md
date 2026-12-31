@@ -38,7 +38,7 @@ The repository contains no production, personal or client data. No organization 
 ## Development
 
 - Build with `go build ./...`. [go.mod](go.mod) defines the Go toolchain and allowed direct dependencies. Prefer the standard library. Keep `CGO_ENABLED=0` release builds working.
-- Use `modernc.org/sqlite` for storage, `x/sync` for concurrency and `x/sys` for platform code. Keep `x/net` in `mcp`, `x/term` in `cmd/golem`, `x/text` in harness path normalization, Parquet in `rag/parquet` and JSON Schema in `cmd/llm-bench`. Limit MCP SDK use to `mcp`, `mcpclient`, `cmd/llm-bench` and MCP tests.
+- Use `modernc.org/sqlite` for storage, `x/sync` for concurrency and `x/sys` for platform code. Keep `x/term` in `cmd/golem`, `x/text` in harness path normalization, Parquet in `rag/parquet` and JSON Schema in `cmd/llm-bench`. Limit MCP SDK use to `mcp`, `mcpclient`, `cmd/llm-bench` and MCP tests.
 - Document exported types and functions. Validate inputs, avoid global state and preserve interfaces like `rag.VectorStore`. Accept and honor `context.Context` in cancellable public APIs. Keep synchronous APIs like `config.Document` context-free. Preserve chat and completion streaming callbacks and propagate their errors.
 - Wrap errors with package and operation (`%w`), retaining Ollama HTTP status. Use bounded codes at UI boundaries. Never fabricate missing data or expose raw provider errors there.
 

@@ -419,7 +419,7 @@ func (s *Server) Close() error
 **Key design decisions:**
 - Stateful `Server` struct wraps `ollama.Client` + optional `rag.VectorStore`/`rag.Indexer`/`rag.Retriever`
 - Model resolution: explicit model param > config defaults > error. Uses `config.ResolveAll` with cached results, refreshed on `list_models` / `pull_model`
-- Transport: stdio for client integration, HTTP/2 for network. h2c (cleartext HTTP/2) for local, TLS for remote — `isLoopback()` prevents accidental plaintext exposure on non-loopback addresses, but neither TLS nor `isLoopback()` authenticates the caller; `WithHTTPBearerToken` (the binary reads `GO_LLM_MCP_TOKEN`) adds one shared bearer token, with no per-user identity, on every request that reaches the MCP handler ([details](GETTING_STARTED.md#http-authentication-and-trusted-networks))
+- Transport: stdio for client integration, HTTP/1.1 and HTTP/2 for network via stdlib `http.Protocols`. Prior-knowledge cleartext HTTP/2 (h2c) + HTTP/1.1 for loopback, TLS for remote — `isLoopback()` prevents accidental plaintext exposure on non-loopback addresses, but neither TLS nor `isLoopback()` authenticates the caller; `WithHTTPBearerToken` (the binary reads `GO_LLM_MCP_TOKEN`) adds one shared bearer token, with no per-user identity, on every request that reaches the MCP handler ([details](GETTING_STARTED.md#http-authentication-and-trusted-networks))
 - Graceful shutdown: `Shutdown` stops HTTP listener, waits for in-flight requests, then closes RAG store and derived clients
 - RAG tools trust caller-provided paths (matches MCP trust model: server trusts its client)
 
@@ -581,7 +581,6 @@ go 1.27.5
 require (
     modernc.org/sqlite                      // SQLite for vector store (pure Go, no CGo)
     golang.org/x/sync                       // errgroup for bounded worker pools
-    golang.org/x/net                        // h2c HTTP/2 cleartext (mcp/ only)
     github.com/modelcontextprotocol/go-sdk  // Official MCP Go SDK (mcp/ only)
     github.com/parquet-go/parquet-go         // Parquet file writer (rag/parquet/ only)
     github.com/santhosh-tekuri/jsonschema/v6 // JSON Schema validator (cmd/llm-bench/ only)

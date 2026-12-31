@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -617,5 +620,202 @@ func TestLegacyKeyDirShowsSafeMigrationHint(t *testing.T) {
 	const want = "open agent memory store: move the signing-key directory from <original database argument>.keys to <resolved database file>.keys and reopen"
 	if !bytes.Contains(out, []byte(want)) || bytes.Contains(out, []byte("SYNTH_LEGACY_CANARY")) {
 		t.Fatalf("unexpected migration diagnostic: %s", out)
+	}
+}
+
+// TestBinaryGracefulShutdownDrainsCleartextHTTP2OnSIGTERM verifies the CLI
+// signal path end-to-end: when SIGTERM arrives while an MCP tool call over
+// prior-knowledge cleartext HTTP/2 is in flight, go-llm-mcp closes its listener
+// and waits for the active HTTP/2 stream to complete before exiting cleanly.
+func TestBinaryGracefulShutdownDrainsCleartextHTTP2OnSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM graceful shutdown test requires POSIX signals")
+	}
+
+	var (
+		armBlock    atomic.Bool
+		hitOnce     sync.Once
+		ollamaHit   = make(chan struct{})
+		releaseMock = make(chan struct{})
+	)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMock) }) }
+	defer release()
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" && armBlock.Load() {
+			hitOnce.Do(func() { close(ollamaHit) })
+			select {
+			case <-releaseMock:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"models":[{"name":"drained-model:latest"}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"models":[]}`)
+	}))
+	defer mock.Close()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := bearerHelperCommand(ctx, t, t.TempDir(), mock.URL, nil,
+		"-transport", "http", "-addr", addr, "-no-rag")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		waitErr error
+		done    = make(chan struct{})
+	)
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-done:
+		default:
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	})
+
+	client := h2cPriorKnowledgeClient()
+	client.Timeout = 10 * time.Second
+	t.Cleanup(client.CloseIdleConnections)
+	endpoint := "http://" + addr + "/mcp"
+
+	// Wait until the listener is serving prior-knowledge cleartext HTTP/2 and
+	// initialize an MCP session.
+	const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`
+	var sessionID string
+	for sessionID == "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(initBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := client.Do(req)
+		if err != nil {
+			select {
+			case <-done:
+				t.Fatalf("go-llm-mcp exited before listening: %v; output:\n%s", waitErr, out.String())
+			case <-ctx.Done():
+				t.Fatalf("listener at %s never answered: %v; output:\n%s", addr, err, out.String())
+			case <-time.After(25 * time.Millisecond):
+			}
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
+			t.Fatalf("initialize = (HTTP/%d, %d), want (HTTP/2, 200)", resp.ProtoMajor, resp.StatusCode)
+		}
+		sessionID = resp.Header.Get("Mcp-Session-Id")
+	}
+
+	// Arm blocking on /api/tags and invoke list_models over cleartext HTTP/2.
+	armBlock.Store(true)
+	type callOutcome struct {
+		status int
+		proto  int
+		body   string
+		err    error
+	}
+	callDone := make(chan callOutcome, 1)
+	go func() {
+		const callBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_models","arguments":{}}}`
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(callBody))
+		if err != nil {
+			callDone <- callOutcome{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, err := client.Do(req)
+		if err != nil {
+			callDone <- callOutcome{err: err}
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		callDone <- callOutcome{status: resp.StatusCode, proto: resp.ProtoMajor, body: string(body), err: readErr}
+	}()
+
+	select {
+	case <-ollamaHit:
+	case <-done:
+		t.Fatalf("go-llm-mcp exited before tool call hit provider: %v; output:\n%s", waitErr, out.String())
+	case <-time.After(5 * time.Second):
+		t.Fatalf("in-flight list_models call never reached mock Ollama; output:\n%s", out.String())
+	}
+
+	// Send SIGTERM while the cleartext HTTP/2 request is in flight.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("Signal(SIGTERM) error = %v", err)
+	}
+
+	// Wait until the listening socket stops accepting new connections, proving
+	// SIGTERM initiated graceful shutdown.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("listener at %s remained open after SIGTERM; output:\n%s", addr, out.String())
+		}
+	}
+
+	// The binary must stay alive waiting for the in-flight HTTP/2 stream to drain.
+	select {
+	case <-done:
+		t.Fatalf("go-llm-mcp exited early (%v) while cleartext HTTP/2 request was still in flight; output:\n%s", waitErr, out.String())
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Unblock the mock backend so the in-flight request completes and drains.
+	release()
+
+	outcome := <-callDone
+	if outcome.err != nil {
+		t.Fatalf("in-flight cleartext HTTP/2 request failed during SIGTERM drain: %v", outcome.err)
+	}
+	if outcome.proto != 2 {
+		t.Errorf("in-flight response ProtoMajor = %d, want 2", outcome.proto)
+	}
+	if outcome.status != http.StatusOK {
+		t.Errorf("in-flight response status = %d, want 200; body = %q", outcome.status, outcome.body)
+	}
+	if !strings.Contains(outcome.body, "drained-model:latest") {
+		t.Errorf("in-flight response body = %q, want drained-model:latest", outcome.body)
+	}
+
+	select {
+	case <-done:
+		if waitErr != nil {
+			t.Fatalf("go-llm-mcp exit error after clean drain = %v; output:\n%s", waitErr, out.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("go-llm-mcp did not exit after in-flight request drained; output:\n%s", out.String())
 	}
 }
