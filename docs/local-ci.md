@@ -544,8 +544,9 @@ changes while the code stays the same, so it runs:
 
 Other pull requests are not scanned, because a new advisory would block work
 that has nothing to do with it. `scripts/ci-local` and the pre-push hook do not
-scan either, since they should not need the network. No branch rule requires
-the scan.
+scan either, since they should not need the network. Branch protection on
+`main` requires the release scan (`Release scan / Reachable vulnerabilities`);
+`develop` leaves it non-required.
 
 A failed run is the alert; nothing opens an issue. GitHub emails a failed
 scheduled run to whoever last changed the workflow's `cron` line, if they have
