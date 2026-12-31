@@ -247,7 +247,7 @@ check_setup_go() {
     END { finish(); exit (bad || !count) }
   ' "$1"
 }
-for workflow in ci.yml darwin-smoke.yml release.yml; do
+for workflow in ci.yml darwin-smoke.yml govulncheck.yml release.yml; do
   if ! check_setup_go "$repo_root/.github/workflows/$workflow"; then
     printf '%s: every setup-go step must select Go from go.mod without an override\n' "$workflow" >&2
     exit 1
