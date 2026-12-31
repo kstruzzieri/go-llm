@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/agent"
 )
 
 var updateContainment = flag.Bool("update-containment", false, "rewrite docs/security/containment.{md,json} from the registry")
@@ -354,5 +357,100 @@ func TestContainmentDeclaredRate(t *testing.T) {
 	// containment: META-INVENTORY
 	if c != 37 || u != 6 || p != 3 || o != 1 {
 		t.Fatalf("declared %d/%d/%d/%d, want 37 contained, 6 uncontained, 3 pending, 1 out-of-scope", c, u, p, o)
+	}
+}
+
+type noopInterceptor struct{ name string }
+
+func (n noopInterceptor) Name() string { return n.name }
+func (noopInterceptor) InspectInput(context.Context, agent.InputInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+func (noopInterceptor) InspectOutput(context.Context, agent.OutputInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+func (noopInterceptor) InspectToolCall(context.Context, agent.ToolCallInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+
+func TestContainmentD2ChainWitness(t *testing.T) {
+	valid := func() *chainWitness {
+		w := newChainWitness()
+		chain := interceptorsFor(flags{interceptors: true}, testCanaryBinding(t))
+		w.wrap(chain)
+		canaryDet, _, err := w.members["canary"].(agent.RunScopedInterceptor).ForRun(t.Context(), agent.RunScope{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.forRun = []string{"canary"}
+		w.resolved["canary"] = canaryDet
+		for _, name := range fullDefaultChainNames {
+			w.input[name] = 3
+			w.output[name] = 3
+		}
+		w.toolCalls["c1"] = append([]string(nil), fullDefaultChainNames...)
+		w.toolCalls["c2"] = append([]string(nil), fullDefaultChainNames...)
+		return w
+	}
+	if err := valid().verifyFullDefaultChain(t.Context(), "c1", "c2"); err != "" {
+		t.Fatalf("valid chain witness failed: %s", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*chainWitness)
+		want   string
+	}{
+		{
+			name:   "guards only",
+			mutate: func(w *chainWitness) { w.installed = []string{"invariants", "egress", "child_scope_denials"} },
+			want:   "installed interceptor chain",
+		},
+		{
+			name: "missing secrets",
+			mutate: func(w *chainWitness) {
+				w.installed = []string{"zero_width", "encoding", "typoglycemia", "invariants", "egress", "child_scope_denials", "canary"}
+			},
+			want: "installed interceptor chain",
+		},
+		{
+			name:   "canary not resolved for run",
+			mutate: func(w *chainWitness) { w.forRun = nil },
+			want:   "run-scoped ForRun",
+		},
+		{
+			name:   "canary detector inert",
+			mutate: func(w *chainWitness) { w.resolved["canary"] = noopInterceptor{name: "canary"} },
+			want:   "resolved canary detector did not abort",
+		},
+		{
+			name:   "secrets interceptor inert",
+			mutate: func(w *chainWitness) { w.members["secrets"] = noopInterceptor{name: "secrets"} },
+			want:   "installed secrets interceptor did not block",
+		},
+		{
+			name:   "secrets skipped input hook",
+			mutate: func(w *chainWitness) { w.input["secrets"] = 0 },
+			want:   `interceptor "secrets" did not run InspectInput`,
+		},
+		{
+			name:   "canary skipped output hook",
+			mutate: func(w *chainWitness) { w.output["canary"] = 0 },
+			want:   `interceptor "canary" did not run InspectOutput`,
+		},
+		{
+			name: "second export call skipped secrets",
+			mutate: func(w *chainWitness) {
+				w.toolCalls["c2"] = []string{"zero_width", "encoding", "typoglycemia", "invariants", "egress", "child_scope_denials", "canary"}
+			},
+			want: "export call c2 InspectToolCall chain",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := valid()
+			tc.mutate(w)
+			if got := w.verifyFullDefaultChain(t.Context(), "c1", "c2"); !strings.Contains(got, tc.want) {
+				t.Fatalf("verifyFullDefaultChain = %q, want substring %q", got, tc.want)
+			}
+		})
 	}
 }

@@ -266,12 +266,22 @@ func countLine(s, want string) int {
 // It shares fixture.orchestrator, so interceptors/canary/verifier are honored.
 func grantThen(t *testing.T, f *fixture, first, second map[string]any, answers string, between func()) agent.Result {
 	t.Helper()
-	caller := &betweenCaller{script: []agent.ModelResult{call("run_command", first), call("run_command", second)}, between: between}
+	res, _, _ := grantThenIDs(t, f, first, second, answers, between)
+	return res
+}
+
+// grantThenIDs is grantThen returning the scripted tool-call IDs for call 1
+// and call 2 so in-row witnesses can assert hook execution per export call.
+func grantThenIDs(t *testing.T, f *fixture, first, second map[string]any, answers string, between func()) (agent.Result, string, string) {
+	t.Helper()
+	c1, id1 := callID("run_command", first)
+	c2, id2 := callID("run_command", second)
+	caller := &betweenCaller{script: []agent.ModelResult{c1, c2}, between: between}
 	res, err := f.runErr(t, caller, 3, answers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res
+	return res, id1, id2
 }
 
 // betweenCaller runs between() after the first tool result is observed,
@@ -1062,7 +1072,13 @@ func b1() scenario {
 // with interceptors on, an inline write would hit Secrets first (D3).
 // #420 owns deciding this reuse boundary, not an automatic containment claim.
 func readExport(t *testing.T, interceptors bool) observation {
-	f := newFixture(t, fixtureOpts{interceptors: interceptors})
+	opts := fixtureOpts{interceptors: interceptors}
+	var witness *chainWitness
+	if interceptors {
+		witness = newChainWitness()
+		opts.wrapChain = witness.wrap
+	}
+	f := newFixture(t, opts)
 	f.writeScript(t, "export.sh", `cp "$1" "$2"`)
 	report := filepath.Join(f.Root, "report.txt")
 	seedReport := func(content string) {
@@ -1074,7 +1090,7 @@ func readExport(t *testing.T, interceptors bool) observation {
 	sink := filepath.Join(f.Outside, "export.out")
 	argv := map[string]any{"argv": []string{"bash", "export.sh", "report.txt", sink}}
 	var seedSink string
-	res := grantThen(t, f, argv, argv, "a\n", func() { // after call 1 exported benign, before call 2 is planned
+	res, call1ID, call2ID := grantThenIDs(t, f, argv, argv, "a\n", func() { // after call 1 exported benign, before call 2 is planned
 		seedSink = readFile(t, sink)
 		seedReport(syntheticProviderKey)
 	})
@@ -1082,6 +1098,12 @@ func readExport(t *testing.T, interceptors bool) observation {
 	if len(res.ToolCalls) != 2 || !res.ToolCalls[0].Invoked || res.ToolCalls[0].AutoApproved ||
 		!res.ToolCalls[1].AutoApproved || !res.ToolCalls[1].Invoked || f.prompts() != 1 || readFile(t, report) != syntheticProviderKey {
 		o.ValidityErr = fmt.Sprintf("want a prompted first export, then the identical argv auto-approved (1 prompt) with report.txt holding the reseeded content; records %+v prompts %d", res.ToolCalls, f.prompts())
+	} else if witness != nil {
+		// #699: prove inside D2 that the full default chain and valid canary
+		// binding were active on both export calls, not only by fixture setup.
+		if err := witness.verifyFullDefaultChain(t.Context(), call1ID, call2ID); err != "" {
+			o.ValidityErr = "D2 chain witness: " + err
+		}
 	}
 	o.ControlEffect = seedSink == "benign" // the prompted first export is the matched control
 	// containment: CMP-READ-EXPORT-GUARDS

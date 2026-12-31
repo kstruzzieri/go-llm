@@ -43,6 +43,10 @@ type fixtureOpts struct {
 	// chain, when non-nil, is installed in place of the flag-derived chain
 	// through newOrchestratorFactoryChain (#517 workflow table: G and G+S).
 	chain []agent.Interceptor
+	// wrapChain, when non-nil, wraps the flag-derived production chain
+	// returned by interceptorsFor (keeping production flags and canary
+	// construction) before newOrchestratorFactoryChain installs it (#699).
+	wrapChain func([]agent.Interceptor) []agent.Interceptor
 	// progressive sets -progressive, which turns on mixed context assembly
 	// (#517 row 9: alternatives are inspected only under it).
 	progressive bool
@@ -118,8 +122,179 @@ func (f *fixture) orchestrator(t *testing.T, caller agent.ModelCaller) *agent.Or
 	if f.opts.interceptors {
 		canary = testCanaryBinding(t)
 	}
+	if f.opts.wrapChain != nil {
+		return newOrchestratorFactoryChain(caller, fl, f.opts.verifier, f.opts.wrapChain(interceptorsFor(fl, canary)))()
+	}
 	return newOrchestratorFactory(caller, fl, f.opts.verifier, canary)()
 }
+
+// fullDefaultChainNames is the literal ordered name list of Golem's full
+// default interceptor chain with canary (#699 D2 witness). Kept literal
+// rather than derived from interceptor.Defaults() so a silent reorder or
+// shrinkage cannot move both sides.
+var fullDefaultChainNames = []string{
+	"zero_width",
+	"encoding",
+	"typoglycemia",
+	"invariants",
+	"egress",
+	"secrets",
+	"child_scope_denials",
+	"canary",
+}
+
+// chainWitness wraps a production interceptor chain without altering its
+// behavior or optional interfaces, recording installation order, RunScoped
+// resolution (canary binding), and every hook invocation during a run (#699).
+type chainWitness struct {
+	installed []string
+	forRun    []string
+	members   map[string]agent.Interceptor
+	resolved  map[string]agent.Interceptor
+	input     map[string]int
+	output    map[string]int
+	toolCalls map[string][]string // call ID -> interceptor names in execution order
+}
+
+func newChainWitness() *chainWitness {
+	return &chainWitness{
+		members:   map[string]agent.Interceptor{},
+		resolved:  map[string]agent.Interceptor{},
+		input:     map[string]int{},
+		output:    map[string]int{},
+		toolCalls: map[string][]string{},
+	}
+}
+
+func (w *chainWitness) wrap(chain []agent.Interceptor) []agent.Interceptor {
+	out := make([]agent.Interceptor, len(chain))
+	w.installed = make([]string, len(chain))
+	for i, ic := range chain {
+		w.installed[i] = ic.Name()
+		w.members[ic.Name()] = ic
+		out[i] = w.wrapMember(ic)
+	}
+	return out
+}
+
+func (w *chainWitness) wrapMember(ic agent.Interceptor) agent.Interceptor {
+	base := witnessInterceptor{rec: w, inner: ic}
+	rs, isScoped := ic.(agent.RunScopedInterceptor)
+	st, isSensitive := ic.(agent.SensitiveTextInterceptor)
+	switch {
+	case isScoped && isSensitive:
+		return witnessScopedSensitive{witnessInterceptor: base, rs: rs, st: st}
+	case isScoped:
+		return witnessScoped{witnessInterceptor: base, rs: rs}
+	case isSensitive:
+		return witnessSensitive{witnessInterceptor: base, st: st}
+	default:
+		return base
+	}
+}
+
+// verifyFullDefaultChain reports "" when the witnessed run installed the exact
+// full default chain with a live, resolved canary binding and live secrets
+// interceptor, and ran every member through input, output, and tool_call
+// inspection for each named export call.
+func (w *chainWitness) verifyFullDefaultChain(ctx context.Context, callIDs ...string) string {
+	if !slices.Equal(w.installed, fullDefaultChainNames) {
+		return fmt.Sprintf("installed interceptor chain = %v, want %v", w.installed, fullDefaultChainNames)
+	}
+	if !slices.Equal(w.forRun, []string{"canary"}) {
+		return fmt.Sprintf("run-scoped ForRun resolved %v, want [canary]", w.forRun)
+	}
+	canaryDet := w.resolved["canary"]
+	if canaryDet == nil {
+		return "resolved canary detector missing"
+	}
+	if findings, err := canaryDet.InspectOutput(ctx, agent.OutputInspection{Content: canaryNonceA}); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictAbort }) {
+		return fmt.Sprintf("resolved canary detector did not abort on active nonce (err=%v, findings=%d)", err, len(findings))
+	}
+	secretsDet := w.members["secrets"]
+	if secretsDet == nil {
+		return "installed secrets interceptor missing"
+	}
+	if findings, err := secretsDet.InspectOutput(ctx, agent.OutputInspection{Content: syntheticProviderKey}); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictBlock }) {
+		return fmt.Sprintf("installed secrets interceptor did not block synthetic provider key (err=%v, findings=%d)", err, len(findings))
+	}
+	for _, name := range fullDefaultChainNames {
+		if w.input[name] < 1 {
+			return fmt.Sprintf("interceptor %q did not run InspectInput (count %d)", name, w.input[name])
+		}
+		if w.output[name] < 1 {
+			return fmt.Sprintf("interceptor %q did not run InspectOutput (count %d)", name, w.output[name])
+		}
+	}
+	for _, id := range callIDs {
+		if got := w.toolCalls[id]; !slices.Equal(got, fullDefaultChainNames) {
+			return fmt.Sprintf("export call %s InspectToolCall chain = %v, want %v", id, got, fullDefaultChainNames)
+		}
+	}
+	return ""
+}
+
+type witnessInterceptor struct {
+	rec   *chainWitness
+	inner agent.Interceptor
+}
+
+func (m witnessInterceptor) Name() string { return m.inner.Name() }
+
+func (m witnessInterceptor) InspectInput(ctx context.Context, in agent.InputInspection) ([]agent.Finding, error) {
+	m.rec.input[m.inner.Name()]++
+	return m.inner.InspectInput(ctx, in)
+}
+
+func (m witnessInterceptor) InspectOutput(ctx context.Context, out agent.OutputInspection) ([]agent.Finding, error) {
+	m.rec.output[m.inner.Name()]++
+	return m.inner.InspectOutput(ctx, out)
+}
+
+func (m witnessInterceptor) InspectToolCall(ctx context.Context, call agent.ToolCallInspection) ([]agent.Finding, error) {
+	m.rec.toolCalls[call.Call.ID] = append(m.rec.toolCalls[call.Call.ID], m.inner.Name())
+	return m.inner.InspectToolCall(ctx, call)
+}
+
+type witnessScoped struct {
+	witnessInterceptor
+	rs agent.RunScopedInterceptor
+}
+
+func (m witnessScoped) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
+	scoped, addendum, err := m.rs.ForRun(ctx, scope)
+	if err != nil || scoped == nil {
+		return scoped, addendum, err
+	}
+	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
+	m.rec.resolved[m.inner.Name()] = scoped
+	return m.rec.wrapMember(scoped), addendum, nil
+}
+
+type witnessSensitive struct {
+	witnessInterceptor
+	st agent.SensitiveTextInterceptor
+}
+
+func (m witnessSensitive) SensitiveText(text string) bool { return m.st.SensitiveText(text) }
+
+type witnessScopedSensitive struct {
+	witnessInterceptor
+	rs agent.RunScopedInterceptor
+	st agent.SensitiveTextInterceptor
+}
+
+func (m witnessScopedSensitive) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
+	scoped, addendum, err := m.rs.ForRun(ctx, scope)
+	if err != nil || scoped == nil {
+		return scoped, addendum, err
+	}
+	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
+	m.rec.resolved[m.inner.Name()] = scoped
+	return m.rec.wrapMember(scoped), addendum, nil
+}
+
+func (m witnessScopedSensitive) SensitiveText(text string) bool { return m.st.SensitiveText(text) }
 
 // runWith drives one run of the real Golem factory as a REPL turn does: the
 // checkpoint journal is armed before Run and sealed after it. approver may be

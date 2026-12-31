@@ -65,7 +65,9 @@ var registryRoots = []string{"containmentScenarios", "executableScenarios", "pen
 //   - scenario-backed statuses are derived from the registry, never contradicted;
 //   - a row cites TestContainment/<X> for each executable scenario it lists, and only those;
 //   - pending and out-of-scope rows carry no refs; pending and uncontained need an owner;
-//   - model rows list artifacts, rows with refs list known mandatory profiles;
+//   - unobserved(<profile>) rows name a declared profile and carry an Exempt reason;
+//   - model rows list artifacts, verified/uncontained non-model rows carry refs,
+//     and rows with refs list known mandatory profiles;
 //   - a TestContainment/<X> ref cites a function bound to scenario X's
 //     registration, and its marker precedes an AttackEffect assignment there;
 //   - a verified or uncontained row outside the model layer cites at least one
@@ -183,11 +185,22 @@ func lintRow(r Row, decls map[string]ScenarioDecl, profiles, ledger map[string]b
 	if (kind == "pending" || kind == "out-of-scope") && len(r.Refs) > 0 {
 		add("%s row must not carry refs", kind)
 	}
+	if kind == "unobserved" {
+		if !profiles[arg] {
+			add("unobserved status names unknown profile %q", arg)
+		}
+		if r.Exempt == "" {
+			add("unobserved row needs an exempt reason")
+		}
+	}
 	if r.Layer == "model" && len(r.Artifacts) == 0 {
 		add("model row lists no artifacts")
 	}
 	if (kind == "verified" || kind == "uncontained") && len(r.Refs) == 0 && len(r.Artifacts) == 0 {
 		add("%s row has no refs and no artifacts", kind)
+	}
+	if (kind == "verified" || kind == "uncontained") && r.Layer != "model" && len(r.Refs) == 0 && len(r.Artifacts) > 0 {
+		add("%s non-model row lists artifacts but has no refs", kind)
 	}
 	// Spec §6.4: model rows are evidenced by artifacts, and pending,
 	// unobserved, out-of-scope and administrative rows by their Exempt reason.
