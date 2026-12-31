@@ -460,9 +460,18 @@ security_status=0
 # just-unpacked Go cache (docs/local-ci.md). -exec sets it for the test process
 # only, since the go command would build in it too. An empty GOTMPDIR means the
 # default temp directory. CI_LOCAL_RAM_TMP lets scripts/test-ci-local supply
-# the directory.
+# the directory; reject relative paths, whitespace (go test -exec word-splits
+# its argument), and inaccessible directories so overrides fall back cleanly.
 ram_tmp="${CI_LOCAL_RAM_TMP-/dev/shm}"
-if [ ! -d "$ram_tmp" ] || [ ! -w "$ram_tmp" ]; then
+case "$ram_tmp" in
+  /*)
+    case "$ram_tmp" in
+      *[[:space:]]*) ram_tmp="" ;;
+    esac
+    ;;
+  *) ram_tmp="" ;;
+esac
+if [ -z "$ram_tmp" ] || [ ! -d "$ram_tmp" ] || [ ! -w "$ram_tmp" ] || [ ! -x "$ram_tmp" ]; then
   ram_tmp=""
 fi
 printf 'note: hardening contracts temp directory: %s\n' "${ram_tmp:-default}"

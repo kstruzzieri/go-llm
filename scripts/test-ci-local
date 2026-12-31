@@ -1034,8 +1034,20 @@ assert_ram_tmp() {
 assert_ram_tmp security "$tmp/ram"
 CI_LOCAL_RAM_TMP="$tmp/no-such-dir" run_ci ram-tmp-missing --mode security
 assert_ram_tmp ram-tmp-missing ''
+CI_LOCAL_RAM_TMP=scripts run_ci ram-tmp-relative --mode security
+assert_ram_tmp ram-tmp-relative ''
+mkdir "$tmp/ram space"
+CI_LOCAL_RAM_TMP="$tmp/ram space" run_ci ram-tmp-space --mode security
+assert_ram_tmp ram-tmp-space ''
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir "$tmp/ram-no-exec"
+  chmod 0600 "$tmp/ram-no-exec"
+  CI_LOCAL_RAM_TMP="$tmp/ram-no-exec" run_ci ram-tmp-no-exec --mode security
+  chmod 0700 "$tmp/ram-no-exec"
+  assert_ram_tmp ram-tmp-no-exec ''
+fi
 want_ram_tmp=''
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then want_ram_tmp=/dev/shm; fi
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ -x /dev/shm ]; then want_ram_tmp=/dev/shm; fi
 (
   unset CI_LOCAL_RAM_TMP
   run_ci ram-tmp-default --mode security
