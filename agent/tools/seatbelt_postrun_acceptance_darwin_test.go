@@ -1504,14 +1504,12 @@ func TestDarwinSeatbeltACLlessImage(t *testing.T) {
 	}
 	// -owners off: a FAT volume has no owners to honor, and with them on
 	// the mount refuses its own user.
-	if out, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "off", "-mountpoint", mnt, img).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil attach: %v\n%s", err, out)
+	attached, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "off", "-mountpoint", mnt, img).CombinedOutput()
+	if err != nil {
+		t.Skipf("hdiutil attach: %v\n%s", err, attached)
 	}
-	t.Cleanup(func() {
-		if out, err := exec.Command("hdiutil", "detach", "-force", mnt).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach %s: %v\n%s", mnt, err, out)
-		}
-	})
+	// By device: a busy eject leaves nothing at the mount point to retry.
+	t.Cleanup(func() { detachImage(t, imageDevice(attached, mnt)) })
 	var rootSt, mntSt unix.Stat_t
 	if err := unix.Lstat(root, &rootSt); err != nil {
 		t.Fatal(err)

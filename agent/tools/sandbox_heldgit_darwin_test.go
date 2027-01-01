@@ -95,52 +95,118 @@ func foldingWorkspace(t *testing.T) string {
 }
 
 // On macOS runners hdiutil can report a busy device while creating a fresh
-// image. Retry only that setup failure, before any attachment or assertions.
-func retryAPFSCreate(create func() ([]byte, error)) ([]byte, error) {
-	const busy = "hdiutil: create failed - Resource busy"
+// image or ejecting an attached one. retryHdiutilBusy runs one hdiutil call
+// up to three times, waiting 1 s then 2 s, for as long as busy reports that
+// failure. Any other result, and the last busy one, is returned unchanged.
+func retryHdiutilBusy(busy func(out []byte, err error) bool, run func() ([]byte, error)) ([]byte, error) {
 	for attempt := 1; ; attempt++ {
-		out, err := create()
-		if err == nil || attempt >= 3 || !strings.HasSuffix(strings.TrimSpace(string(out)), busy) {
+		out, err := run()
+		if err == nil || attempt >= 3 || !busy(out, err) {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * time.Second)
 	}
 }
 
-func TestRetryAPFSCreate(t *testing.T) {
-	const busy = "hdiutil: create failed - Resource busy\n"
+// hdiutilCreateBusy reports create's busy failure, a setup failure before
+// any attachment or assertions.
+func hdiutilCreateBusy(out []byte, _ error) bool {
+	return strings.HasSuffix(strings.TrimSpace(string(out)), "hdiutil: create failed - Resource busy")
+}
+
+// hdiutilDetachBusy reports detach's busy failure: status 16 (EBUSY) with
+// "couldn't eject ... - Resource busy".
+func hdiutilDetachBusy(out []byte, err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 16 && bytes.Contains(out, []byte("Resource busy"))
+}
+
+// imageDevice returns the whole-image device hdiutil attach prints first, or
+// fallback when the output does not start with one.
+func imageDevice(attachOut []byte, fallback string) string {
+	if f := strings.Fields(string(attachOut)); len(f) > 0 && strings.HasPrefix(f[0], "/dev/disk") {
+		return f[0]
+	}
+	return fallback
+}
+
+// detachImage force-detaches a test image, retrying a busy eject, and fails
+// the test with hdiutil's status and output otherwise. A busy eject has
+// already unmounted the volume, so only a device target can succeed on a
+// retry: a mount point then fails at once as not found.
+func detachImage(t *testing.T, target string) {
+	t.Helper()
+	out, err := retryHdiutilBusy(hdiutilDetachBusy, func() ([]byte, error) {
+		return exec.Command("hdiutil", "detach", "-force", target).CombinedOutput()
+	})
+	if err != nil {
+		t.Errorf("hdiutil detach %s: %v\n%s", target, err, out)
+	}
+}
+
+// exitStatus returns a real *exec.ExitError carrying code.
+func exitStatus(t *testing.T, code int) error {
+	t.Helper()
+	err := exec.Command("/bin/sh", "-c", "exit "+strconv.Itoa(code)).Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != code {
+		t.Fatalf("sh exit %d: %v", code, err)
+	}
+	return err
+}
+
+func TestRetryAPFSImageBusy(t *testing.T) {
+	// Made outside the bubble: the detach rule reads the status from the
+	// error type CombinedOutput returns.
+	status1, status16 := exitStatus(t, 1), exitStatus(t, 16)
+	const (
+		createBusy = "hdiutil: create failed - Resource busy\n"
+		detachBusy = "hdiutil: couldn't eject \"disk7\" - Resource busy\n"
+	)
 	for _, tc := range []struct {
 		name      string
+		busy      func([]byte, error) bool
 		failure   string
+		status    error
 		failures  int
 		wantCalls int
+		wantWait  time.Duration
 		wantErr   bool
 	}{
-		{"ready", "", 0, 1, false},
-		{"busy then ready", busy, 2, 3, false},
-		{"still busy", busy, 3, 3, true},
-		{"other failure", "hdiutil: create failed - Permission denied\n", 1, 1, true},
+		{"create ready", hdiutilCreateBusy, "", status1, 0, 1, 0, false},
+		{"create busy then ready", hdiutilCreateBusy, createBusy, status1, 2, 3, 3 * time.Second, false},
+		{"create still busy", hdiutilCreateBusy, createBusy, status1, 3, 3, 3 * time.Second, true},
+		{"create other failure", hdiutilCreateBusy, "hdiutil: create failed - Permission denied\n", status1, 1, 1, 0, true},
+		{"detach ready", hdiutilDetachBusy, "", status16, 0, 1, 0, false},
+		{"detach busy once then ready", hdiutilDetachBusy, detachBusy, status16, 1, 2, time.Second, false},
+		{"detach busy then ready", hdiutilDetachBusy, detachBusy, status16, 2, 3, 3 * time.Second, false},
+		{"detach still busy", hdiutilDetachBusy, detachBusy, status16, 3, 3, 3 * time.Second, true},
+		{"detach other failure", hdiutilDetachBusy, "hdiutil: detach failed - No such file or directory\n", status1, 1, 1, 0, true},
+		{"detach busy text with another status", hdiutilDetachBusy, detachBusy, status1, 1, 1, 0, true},
+		{"detach status 16 with other text", hdiutilDetachBusy, "hdiutil: detach failed - Operation not permitted\n", status16, 1, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				failure := errors.New("exit status 1")
-				calls := 0
-				out, err := retryAPFSCreate(func() ([]byte, error) {
+				calls, start := 0, time.Now()
+				out, err := retryHdiutilBusy(tc.busy, func() ([]byte, error) {
 					calls++
 					if calls <= tc.failures {
-						return []byte(tc.failure), failure
+						return []byte(tc.failure), tc.status
 					}
-					return []byte("created"), nil
+					return []byte("done"), nil
 				})
 				if calls != tc.wantCalls {
-					t.Fatalf("create called %d times, want %d", calls, tc.wantCalls)
+					t.Fatalf("hdiutil called %d times, want %d", calls, tc.wantCalls)
+				}
+				if waited := time.Since(start); waited != tc.wantWait {
+					t.Fatalf("waited %v, want %v", waited, tc.wantWait)
 				}
 				if tc.wantErr {
-					if !errors.Is(err, failure) || string(out) != tc.failure {
+					if !errors.Is(err, tc.status) || string(out) != tc.failure {
 						t.Fatalf("lost hdiutil failure: %q, %v", out, err)
 					}
-				} else if err != nil || string(out) != "created" {
-					t.Fatalf("create = %q, %v, want success", out, err)
+				} else if err != nil || string(out) != "done" {
+					t.Fatalf("hdiutil = %q, %v, want success", out, err)
 				}
 			})
 		})
@@ -159,7 +225,7 @@ func apfsVolume(t *testing.T, parent string, sensitive bool) string {
 		fsName = "Case-sensitive APFS"
 	}
 	img := filepath.Join(t.TempDir(), "v.dmg")
-	out, err := retryAPFSCreate(func() ([]byte, error) {
+	out, err := retryHdiutilBusy(hdiutilCreateBusy, func() ([]byte, error) {
 		return exec.Command("hdiutil", "create", "-size", "16m", "-fs", fsName, "-volname", "t885", "-ov", img).CombinedOutput()
 	})
 	if err != nil {
@@ -170,18 +236,12 @@ func apfsVolume(t *testing.T, parent string, sensitive bool) string {
 		t.Fatal(err)
 	}
 	target := mnt
-	t.Cleanup(func() {
-		if out, err := exec.Command("hdiutil", "detach", "-force", target).CombinedOutput(); err != nil {
-			t.Errorf("hdiutil detach %s: %v\n%s", target, err, out)
-		}
-	})
+	t.Cleanup(func() { detachImage(t, target) })
 	out, err = exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "on", "-mountpoint", mnt, img).CombinedOutput()
 	if err != nil {
 		t.Fatalf("hdiutil attach: %v\n%s", err, out)
 	}
-	if f := strings.Fields(string(out)); len(f) > 0 && strings.HasPrefix(f[0], "/dev/disk") {
-		target = f[0] // the whole image, once known
-	}
+	target = imageDevice(out, mnt) // the whole image, once known
 	var m, p unix.Stat_t
 	if err := unix.Lstat(mnt, &m); err != nil {
 		t.Fatal(err)
