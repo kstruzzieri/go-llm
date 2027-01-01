@@ -3,9 +3,14 @@ package agenttrace
 import (
 	"context"
 	"fmt"
+	"math"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
 
 var (
@@ -13,27 +18,40 @@ var (
 	_ agent.ToolResultObserver      = (*TelemetrySink)(nil)
 	_ agent.PressureObserver        = (*TelemetrySink)(nil)
 	_ agent.ContextAssemblyObserver = (*TelemetrySink)(nil)
+	_ agent.InterceptionObserver    = (*TelemetrySink)(nil)
+)
+
+const (
+	maxInterceptionNameBytes = 64
+	maxInterceptionRuleBytes = 64
+	maxToolCallIDBytes       = 128
 )
 
 // TelemetrySink is a content-light agent.Observer (+ ToolResultObserver +
-// PressureObserver). It emits a model_step span per OnStep, a tool_call span per
-// OnToolResult, a runtime_stage span per OnPressure, then a root run span on
-// Finish (callbacks do not know final status/duration). It is best-effort:
-// write/encode errors are retained on the sink and every callback returns nil so
-// telemetry never aborts a run or changes observer semantics.
+// PressureObserver + ContextAssemblyObserver + InterceptionObserver). It emits
+// a model_step span per OnStep, a tool_call span per OnToolResult, a
+// runtime_stage span per OnPressure, a context_assembly span per
+// OnContextAssembly, an interception span per OnInterception hook invocation
+// with findings, then a root run span on Finish (callbacks do not know final
+// status/duration). It is best-effort: write/encode errors are retained on the
+// sink and every callback returns nil so telemetry never aborts a run or
+// changes observer semantics.
 //
 // It serializes only content-light fields: identity, counts, sizes, durations,
-// and the denied/error/truncated/invoked bools. It never reads or writes prompt,
-// assistant, tool-argument, tool-output, or raw-error text.
+// interception metadata, and the denied/error/truncated/invoked bools. It never
+// reads or writes prompt, assistant, tool-argument, tool-output, finding-detail,
+// or raw-error text.
 type TelemetrySink struct {
 	w       *jsonlWriter
 	runID   string
 	started time.Time
 	now     func() time.Time
 
-	lastErr  error
-	lastStep int
-	toolSeq  int
+	lastErr           error
+	lastStep          int
+	toolSeq           int
+	lastInterceptStep int
+	interceptSeq      int
 
 	prevUsedPct float64
 	havePrev    bool
@@ -51,7 +69,7 @@ func NewTelemetrySink(path, runID string, started time.Time, now func() time.Tim
 	if now == nil {
 		now = time.Now
 	}
-	return &TelemetrySink{w: w, runID: runID, started: started, now: now, lastStep: -1}, nil
+	return &TelemetrySink{w: w, runID: runID, started: started, now: now, lastStep: -1, lastInterceptStep: -1}, nil
 }
 
 func (s *TelemetrySink) record(v any) {
@@ -227,6 +245,169 @@ func (s *TelemetrySink) OnContextAssembly(_ context.Context, e agent.ContextAsse
 	}
 	s.record(span)
 	return nil
+}
+
+// OnInterception writes one content-light interception span per hook invocation
+// that produced findings (#519). Runs with no findings never call this method
+// (and an empty Findings slice is a no-op), so existing telemetry remains
+// byte-identical.
+//
+// It records only bounded metadata (step, hook, verdict, risk contribution,
+// sanitized tool-call id, and per-finding interceptor, rule, verdict, risk,
+// target, and tool-call id), never Finding.Detail or any inspected text. When a
+// configured_secrets block occurred in the hook invocation, tool-call IDs are
+// omitted wholesale alongside agent's sensitive-block text suppression, and any
+// identifier or tool-call ID matching secretscan is scrubbed/omitted.
+// Best-effort like every other callback: write errors are retained and nil is
+// returned so telemetry never aborts a run.
+func (s *TelemetrySink) OnInterception(_ context.Context, e agent.InterceptionEvent) error {
+	if len(e.Findings) == 0 {
+		return nil
+	}
+	if e.Step != s.lastInterceptStep {
+		s.lastInterceptStep, s.interceptSeq = e.Step, 0
+	}
+	suppressCallIDs := false
+	for _, f := range e.Findings {
+		if f.Verdict >= agent.VerdictBlock && flattenAndCap(f.Interceptor, maxInterceptionNameBytes) == "configured_secrets" {
+			suppressCallIDs = true
+			break
+		}
+	}
+	findings := make([]interceptionFindingLite, 0, len(e.Findings))
+	riskContribution := 0
+	for _, f := range e.Findings {
+		risk := clampRisk(f.Risk)
+		riskContribution = addSaturating(riskContribution, risk)
+		var callID string
+		if !suppressCallIDs {
+			callID = sanitizeToolCallID(f.ToolCallID)
+		}
+		findings = append(findings, interceptionFindingLite{
+			Interceptor: sanitizeInterceptionID(f.Interceptor, maxInterceptionNameBytes, "unknown"),
+			Rule:        sanitizeInterceptionID(f.Rule, maxInterceptionRuleBytes, "unspecified"),
+			Verdict:     f.Verdict.String(),
+			Risk:        risk,
+			Target:      f.Target.String(),
+			ToolCallID:  callID,
+		})
+	}
+	var spanCallID string
+	if !suppressCallIDs {
+		spanCallID = sanitizeToolCallID(e.ToolCallID)
+	}
+	span := interceptionSpan{
+		SchemaVersion:    SchemaVersion,
+		RunID:            s.runID,
+		SpanID:           fmt.Sprintf("%s-interception-%d-%d", s.runID, e.Step, s.interceptSeq),
+		ParentID:         s.runID + "-run",
+		Kind:             "interception",
+		Step:             e.Step,
+		StartedAt:        formatStartedAt(s.now()),
+		Hook:             e.Hook.String(),
+		Verdict:          e.Verdict.String(),
+		RiskContribution: riskContribution,
+		ToolCallID:       spanCallID,
+		Findings:         findings,
+	}
+	s.interceptSeq++
+	s.record(span)
+	return nil
+}
+
+func clampRisk(r int) int {
+	if r < 0 {
+		return 0
+	}
+	if r > 100 {
+		return 100
+	}
+	return r
+}
+
+func addSaturating(a, b int) int {
+	if b > math.MaxInt-a {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+func flattenAndCap(s string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	lastSpace := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+		lastSpace = r == ' '
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func containsSecret(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(secretscan.Scan(s)) > 0 {
+		return true
+	}
+	if strings.ContainsRune(s, '_') {
+		// secretscan requires a word boundary before prefixes like sk-; scan
+		// with '_' replaced by space in linear time, and on bounded strings
+		// also scan suffixes after '_' so underscore-bearing tokens such as
+		// "prefix_ghp_..." or "prefix_npm_..." cannot hide behind a prefix.
+		if len(secretscan.Scan(strings.ReplaceAll(s, "_", " "))) > 0 {
+			return true
+		}
+		if len(s) <= maxToolCallIDBytes {
+			for i := 0; i < len(s); i++ {
+				if s[i] == '_' && i+1 < len(s) {
+					if len(secretscan.Scan(s[i+1:])) > 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeInterceptionID(s string, maxBytes int, fallback string) string {
+	if containsSecret(s) {
+		return "redacted"
+	}
+	clean := flattenAndCap(s, maxBytes)
+	if clean == "" {
+		return fallback
+	}
+	if containsSecret(clean) {
+		return "redacted"
+	}
+	return clean
+}
+
+func sanitizeToolCallID(id string) string {
+	if id == "" || len(id) > maxToolCallIDBytes {
+		return ""
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	if containsSecret(id) {
+		return ""
+	}
+	return id
 }
 
 // OnToolCall is a no-op: tool spans are emitted from OnToolResult, which carries
