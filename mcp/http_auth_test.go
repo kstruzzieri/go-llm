@@ -475,9 +475,6 @@ func TestHTTPBearerComparatorIsConstantTime(t *testing.T) {
 	}
 	t.Run("hasHTTPBearer", func(t *testing.T) { wantOnlyIn(t, "hasHTTPBearer", "digestEqual") })
 	t.Run("requireHTTPBearer", func(t *testing.T) { wantOnlyIn(t, "requireHTTPBearer", "hasHTTPBearer") })
-	t.Run("requireHTTPBearerBeforeH2C", func(t *testing.T) {
-		wantOnlyIn(t, "requireHTTPBearerBeforeH2C", "hasHTTPBearer")
-	})
 }
 
 func TestStreamableHTTPHandlerRequiresBearerWhenConfigured(t *testing.T) {
@@ -536,8 +533,8 @@ func TestStreamableHTTPHandlerBodyLimitPrecedesBearer(t *testing.T) {
 
 // TestHTTPBearerRequestsLogNothing is not parallel: it swaps the process
 // logger. Nothing logs on the request path today; the test pins that a later
-// log line cannot carry the configured or presented credential, both in the
-// inner gate and in the check newHTTPServer puts in front of h2c.
+// log line cannot carry the configured or presented credential, both through
+// streamableHTTPHandler and through newHTTPServer's cleartext handler.
 func TestHTTPBearerRequestsLogNothing(t *testing.T) {
 	const (
 		tok   = "Az09-._~+/abc=="
@@ -558,7 +555,7 @@ func TestHTTPBearerRequestsLogNothing(t *testing.T) {
 		handler http.Handler
 	}{
 		{"inner gate", streamableHTTPHandler(srv)},
-		{"h2c front", srv.newHTTPServer("", false).Handler},
+		{"cleartext server", srv.newHTTPServer("", false).Handler},
 	} {
 		for _, tt := range []struct {
 			name string

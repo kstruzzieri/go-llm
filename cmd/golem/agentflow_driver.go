@@ -172,6 +172,7 @@ type beforeRunFunc func(ctx context.Context, step agentflow.Step, attempt string
 
 type driver struct {
 	af              afClient
+	root            string
 	plan            *agentflow.Plan
 	planPath        string
 	reviewManifest  string
@@ -183,12 +184,18 @@ type driver struct {
 	// planning mode. When present, task mode verifies it before constructing the
 	// client and must neither recommend nor materialize a replacement.
 	approvedRecommendation *agentflow.WorkflowRecommendation
-	evidence               []agentflow.EvidenceEntry
-	runStep                runStepFunc
-	beforeRun              beforeRunFunc
-	beforeGates            beforeGatesFunc
-	parallelCohort         func(context.Context) error
-	out                    io.Writer
+	// preserveWorkflowContract is true for a same-plan -review-manifest round
+	// over retained execution history (#679). When set and no planning handoff
+	// binds the route, run verifies the complete existing
+	// .agent/workflow.contract.json against the candidate recommendation before
+	// any AgentFlow mutation and skips re-materialization.
+	preserveWorkflowContract bool
+	evidence                 []agentflow.EvidenceEntry
+	runStep                  runStepFunc
+	beforeRun                beforeRunFunc
+	beforeGates              beforeGatesFunc
+	parallelCohort           func(context.Context) error
+	out                      io.Writer
 }
 
 // validateFreshWorkerProjection rejects copied worktrees that have begun or
@@ -257,6 +264,11 @@ func (d *driver) run(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("recommend Agentflow workflow: %w", err)
 		}
+		if d.preserveWorkflowContract {
+			if err := verifyPreservedWorkflowContract(d.root, recommendation); err != nil {
+				return "", err
+			}
+		}
 	}
 	d.recommendation = recommendation
 	if d.out != nil {
@@ -279,7 +291,7 @@ func (d *driver) run(ctx context.Context) (string, error) {
 	if err := d.af.LockPlan(ctx, d.planPath); err != nil {
 		return "", err // *CommandError carries the structured validation errors
 	}
-	if d.approvedRecommendation == nil {
+	if d.approvedRecommendation == nil && !d.preserveWorkflowContract {
 		if err := d.af.MaterializeWorkflowContract(ctx, recommendation); err != nil {
 			return "", fmt.Errorf("materialize Agentflow workflow contract: %w", err)
 		}
@@ -750,17 +762,26 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	// the same plan as the locked one, which is how review is ingested over
 	// existing work (resume rejects review manifests): its relock rewrites an
 	// identical plan, so the ledgers and the execution contract stay
-	// consistent. It does not hold the workflow contract fixed; that follows
-	// the run's routing flags or -workflow-handoff, as on any run.
+	// consistent. #679: when that round runs over retained execution history,
+	// Golem verifies that the candidate route matches the existing
+	// .agent/workflow.contract.json in full before any AgentFlow mutation and
+	// skips re-materializing it.
 	reviewOfLockedPlan := f.reviewManifest != "" && lockedPlanMatches(root, planBytes)
-	if !f.agentflowResume && !reviewOfLockedPlan {
-		if err := refuseAgentflowExecutionHistory(root, "refusing a fresh -plan run"); err != nil {
+	preserveWorkflowContract := false
+	if !f.agentflowResume {
+		history, err := agentflowExecutionHistory(root)
+		if err != nil {
+			return err
+		}
+		if history != "" && !reviewOfLockedPlan {
+			err := executionHistoryRefusal("refusing a fresh -plan run", history)
 			if f.reviewManifest != "" {
 				return newIndexRefusal(slices.Concat(firstHumanFacts(err), []string{"a -review-manifest round over this history needs the same plan as .agent/plan.lock.json"}),
 					"%w; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json", err)
 			}
 			return err
 		}
+		preserveWorkflowContract = history != "" && reviewOfLockedPlan
 	}
 	if !f.agentflowResume && reviewOfLockedPlan {
 		// #642 A9: the same-plan review exception above skips the history
@@ -830,10 +851,11 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 
 	// 6. Drive.
 	d := &driver{
-		af: client, plan: &plan, planPath: planPath, reviewManifest: reviewManifest,
+		af: client, root: root, plan: &plan, planPath: planPath, reviewManifest: reviewManifest,
 		taskBrief: taskBrief, workflowProfile: f.workflowProfile, workflowReason: f.workflowReason,
-		approvedRecommendation: approvedRecommendation,
-		evidence:               evidence, runStep: runStep, out: stdout,
+		approvedRecommendation:   approvedRecommendation,
+		preserveWorkflowContract: preserveWorkflowContract,
+		evidence:                 evidence, runStep: runStep, out: stdout,
 	}
 	if f.agentflowResume {
 		final, err := d.resume(runCtx, root, planBytes, approvedRecommendation)
@@ -974,6 +996,58 @@ func readApprovedWorkflowHandoff(path, root string, planJSON []byte, brief agent
 			"verify approved workflow handoff: %w", err)
 	}
 	return &handoff.Recommendation, nil
+}
+
+// verifyPreservedWorkflowContract verifies that a workspace's existing
+// .agent/workflow.contract.json exists, is a valid regular-file workflow
+// contract, and matches candidate in full before a same-plan -review-manifest
+// round over retained execution history mutates any AgentFlow state (#679).
+func verifyPreservedWorkflowContract(root string, candidate agentflow.WorkflowRecommendation) error {
+	materialized, err := readPreservedWorkflowContract(root)
+	if err != nil {
+		return newIndexRefusal([]string{
+			withErrno("golem could not read the existing workflow contract .agent/workflow.contract.json before the -review-manifest round", err),
+			"a -review-manifest round over retained execution history requires a valid existing workflow contract; move .agent/ aside to start a new run",
+		}, "read existing Agentflow workflow contract for -review-manifest round: %w", err)
+	}
+	if err := agentflow.ValidateMaterializedWorkflowContract(materialized); err != nil {
+		return newIndexRefusal([]string{
+			"the existing workflow contract .agent/workflow.contract.json is malformed and cannot be preserved for this -review-manifest round",
+			"inspect .agent/workflow.contract.json or move .agent/ aside to start a new run",
+		}, "existing Agentflow workflow contract is malformed for -review-manifest round: %w", err)
+	}
+	if err := candidate.VerifyMaterializedWorkflowContract(materialized); err != nil {
+		return newIndexRefusal([]string{
+			"the requested workflow route does not match the existing workflow contract .agent/workflow.contract.json",
+			"repeat the original -task-brief, -workflow-profile and -workflow-reason, or -workflow-handoff flags so the -review-manifest round preserves the existing proof policy",
+		}, "requested workflow route does not match existing .agent/workflow.contract.json for -review-manifest round; repeat the original -task-brief, -workflow-profile and -workflow-reason, or -workflow-handoff flags")
+	}
+	return nil
+}
+
+// readPreservedWorkflowContract reads .agent/workflow.contract.json as a
+// regular file without blocking on a FIFO.
+func readPreservedWorkflowContract(root string) ([]byte, error) {
+	if strings.TrimSpace(root) == "" {
+		return nil, errors.New("workspace root is empty")
+	}
+	path := filepath.Join(root, ".agent", "workflow.contract.json")
+	f, err := openAgentflowStateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 // readExternalTaskBrief resolves and strictly decodes an optional caller brief.

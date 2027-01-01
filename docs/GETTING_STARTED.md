@@ -526,6 +526,8 @@ GO_LLM_MCP_TOKEN="$(cat mcp-token)" ./go-llm-mcp --transport http --addr 0.0.0.0
 
 Without `GO_LLM_MCP_TOKEN` the HTTP transport is unauthenticated, TLS included. See [HTTP authentication and trusted networks](#http-authentication-and-trusted-networks).
 
+The HTTP transport serves HTTP/1.1 and HTTP/2. A connection has 10 seconds to send its HTTP/1.1 request headers and is closed after 90 seconds with no request in progress. Request bodies and responses have no time limit, so SSE streams and slow generations are not cut off. On `SIGINT` or `SIGTERM` the server stops accepting connections, ends clients' idle listen streams (the standalone SSE `GET`) and waits up to 30 seconds for requests in flight. If some are still running after that, it closes their connections and exits with status 1.
+
 #### Claude Desktop Configuration
 
 Add to `claude_desktop_config.json`:
@@ -576,7 +578,7 @@ The token must be 1-4096 bytes of RFC 6750 token characters: letters, digits, `-
 
 Keep the value in a file only you can read and set it on the server process alone, as in the example above, rather than `export`ing it into a shell where every later command inherits it. Give clients the same value from that file. Under systemd, use `EnvironmentFile=` pointing at a 0600 file that holds `GO_LLM_MCP_TOKEN=<value>`, not `Environment=`, whose value `systemctl show` displays.
 
-Clients must send a preconfigured `Authorization: Bearer <token>` header; this is not an OAuth implementation. Golem's MCP client cannot add that header, so a token-protected `go-llm-mcp` answers Golem with 401; use stdio for Golem or leave the token unset on loopback. The request must carry exactly one `Authorization` header: the scheme is matched case-insensitively, one or more spaces follow, and the token is matched case-sensitively. Query parameters, cookies, request bodies and session IDs never substitute for the header. Any other request gets HTTP 401 with the body `unauthorized` and `WWW-Authenticate: Bearer realm="go-llm-mcp"`, the same response for every credential failure. That covers every request that reaches the MCP handler: initialize, discovery, tool calls, GET/SSE, DELETE, and requests that carry an existing session ID. A request the body limit rejects first keeps the limit's status. With a token set, the server also stops answering `OPTIONS *` itself, so that request gets the 401 too. On h2c, an HTTP/1.1 `Upgrade: h2c` request must itself carry the token: one without it gets the 401 before h2c reads or buffers its body or replies `101 Switching Protocols`. The upgraded request and every later stream are checked again.
+Clients must send a preconfigured `Authorization: Bearer <token>` header; this is not an OAuth implementation. Golem's MCP client cannot add that header, so a token-protected `go-llm-mcp` answers Golem with 401; use stdio for Golem or leave the token unset on loopback. The request must carry exactly one `Authorization` header: the scheme is matched case-insensitively, one or more spaces follow, and the token is matched case-sensitively. Query parameters, cookies, request bodies and session IDs never substitute for the header. Any other request gets HTTP 401 with the body `unauthorized` and `WWW-Authenticate: Bearer realm="go-llm-mcp"`, the same response for every credential failure. That covers every request that reaches the MCP handler: initialize, discovery, tool calls, GET/SSE, DELETE, and requests that carry an existing session ID. A request the body limit rejects first keeps the limit's status. With a token set, the server also stops answering `OPTIONS *` itself, so that request gets the 401 too. The cleartext listener does not upgrade connections: an HTTP/1.1 request carrying `Upgrade: h2c` is answered over HTTP/1.1 and needs the token like any other request. A cleartext HTTP/2 client must start with prior knowledge, and each of its streams is checked.
 
 | Configuration | Behavior |
 |---|---|
@@ -623,6 +625,8 @@ srv.ListenStdio(ctx)
 // Or HTTP/2 (network)
 srv.ListenHTTP(ctx, "127.0.0.1:8080")
 ```
+
+`mcp.WithHTTPTimeouts(readHeader, idle)` changes the header and idle timeouts. Zero keeps a default, and a negative value makes `mcp.NewServer` return an error wrapping `mcp.ErrInvalidHTTPTimeout`. After `ctx` is canceled, `ListenHTTP` returns `nil` once requests in flight have finished, or an error wrapping `context.DeadlineExceeded` if some are still running 30 seconds later.
 
 The server provides 19 tools (chat, generate, code completion, embeddings, RAG, model management, analysis), 4 prompt templates, and 5 resources. Chat, generate, completion, embedding, and analysis tools accept an optional `model` parameter; when omitted, the configured default for that use-case is used.
 

@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -17,8 +16,6 @@ import (
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 )
 
 // listenerToken is the bearer token the listener tests configure.
@@ -51,18 +48,15 @@ func startMCPListener(t *testing.T, srv *Server, useTLS bool) *httptest.Server {
 }
 
 // h2cPriorKnowledgeClient speaks HTTP/2 over cleartext TCP from the first
-// byte, without an HTTP/1.1 upgrade. Callers release its connections with
-// CloseIdleConnections.
+// byte, without an HTTP/1.1 upgrade. Only UnencryptedHTTP2 is enabled so the
+// client cannot silently fall back to HTTP/1.1. Callers release its
+// connections with CloseIdleConnections.
 func h2cPriorKnowledgeClient() *http.Client {
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
 	return &http.Client{
-		Timeout: listenerTimeout,
-		Transport: &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, network, addr)
-			},
-		},
+		Timeout:   listenerTimeout,
+		Transport: &http.Transport{Protocols: &protocols},
 	}
 }
 
@@ -116,9 +110,9 @@ func sendRequest(t *testing.T, c *http.Client, req *http.Request) *http.Response
 	return resp
 }
 
-// rawHTTP1Status writes request verbatim to ts over HTTP/1.1 (negotiated by
-// ALPN on a TLS server) and returns the response status.
-func rawHTTP1Status(t *testing.T, ts *httptest.Server, request string) int {
+// rawHTTP1Response writes request verbatim to ts over HTTP/1.1 (negotiated by
+// ALPN on a TLS server) and returns the parsed response (with body closed).
+func rawHTTP1Response(t *testing.T, ts *httptest.Server, request string) *http.Response {
 	t.Helper()
 
 	addr := ts.Listener.Addr().String()
@@ -149,130 +143,16 @@ func rawHTTP1Status(t *testing.T, ts *httptest.Server, request string) int {
 	if err != nil {
 		t.Fatalf("ReadResponse() error = %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	return resp.StatusCode
+	return resp
 }
 
-// h2cUpgradeStatuses sends an initialize POST carrying upgrade to addr as an
-// HTTP/1.1 "Upgrade: h2c" request and requires 101. Over the upgraded
-// connection it reads stream 1's :status (the upgraded request itself), then
-// opens stream 3, an initialize POST carrying next, and reads its :status.
-// Both requests also carry mcpHeaders.
-func h2cUpgradeStatuses(t *testing.T, addr string, upgrade, next http.Header) (stream1, stream3 int) {
+// rawHTTP1Status writes request verbatim to ts over HTTP/1.1 (negotiated by
+// ALPN on a TLS server) and returns the response status.
+func rawHTTP1Status(t *testing.T, ts *httptest.Server, request string) int {
 	t.Helper()
-
-	conn, err := net.DialTimeout("tcp", addr, listenerTimeout)
-	if err != nil {
-		t.Fatalf("dial %s error = %v", addr, err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(listenerTimeout)); err != nil {
-		t.Fatalf("SetDeadline() error = %v", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(initializeBody))
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	mcpHeaders(req.Header)
-	for k, vs := range upgrade {
-		req.Header[k] = vs
-	}
-	req.Header.Set("Connection", "Upgrade, HTTP2-Settings")
-	req.Header.Set("Upgrade", "h2c")
-	req.Header.Set("HTTP2-Settings", h2cUpgradeSettings)
-	if err := req.Write(conn); err != nil {
-		t.Fatalf("write upgrade request error = %v", err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		t.Fatalf("read upgrade response error = %v", err)
-	}
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("upgrade status = %d, want %d", resp.StatusCode, http.StatusSwitchingProtocols)
-	}
-
-	// The framer reads through br, which may already hold the server's
-	// first frames.
-	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
-		t.Fatalf("write client preface error = %v", err)
-	}
-	fr := http2.NewFramer(conn, br)
-	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
-	if err := fr.WriteSettings(); err != nil {
-		t.Fatalf("write SETTINGS error = %v", err)
-	}
-	status := func(streamID uint32) int {
-		for {
-			f, err := fr.ReadFrame()
-			if err != nil {
-				t.Fatalf("waiting for stream %d status: %v", streamID, err)
-			}
-			switch f := f.(type) {
-			case *http2.SettingsFrame:
-				if !f.IsAck() {
-					if err := fr.WriteSettingsAck(); err != nil {
-						t.Fatalf("write SETTINGS ack error = %v", err)
-					}
-				}
-			case *http2.PingFrame:
-				if !f.IsAck() {
-					if err := fr.WritePing(true, f.Data); err != nil {
-						t.Fatalf("write PING ack error = %v", err)
-					}
-				}
-			case *http2.GoAwayFrame:
-				t.Fatalf("GOAWAY %v before stream %d answered", f.ErrCode, streamID)
-			case *http2.RSTStreamFrame:
-				if f.StreamID == streamID {
-					t.Fatalf("RST_STREAM %v on stream %d before its status", f.ErrCode, streamID)
-				}
-			case *http2.MetaHeadersFrame:
-				if f.StreamID == streamID {
-					code, err := strconv.Atoi(f.PseudoValue("status"))
-					if err != nil {
-						t.Fatalf("stream %d :status %q: %v", streamID, f.PseudoValue("status"), err)
-					}
-					return code
-				}
-			}
-		}
-	}
-	stream1 = status(1)
-
-	h := http.Header{}
-	mcpHeaders(h)
-	for k, vs := range next {
-		h[k] = vs
-	}
-	h.Set("Content-Length", strconv.Itoa(len(initializeBody)))
-	var block bytes.Buffer
-	enc := hpack.NewEncoder(&block)
-	fields := []hpack.HeaderField{
-		{Name: ":method", Value: http.MethodPost},
-		{Name: ":scheme", Value: "http"},
-		{Name: ":authority", Value: addr},
-		{Name: ":path", Value: "/mcp"},
-	}
-	for k, vs := range h {
-		for _, v := range vs {
-			fields = append(fields, hpack.HeaderField{Name: strings.ToLower(k), Value: v})
-		}
-	}
-	for _, f := range fields {
-		if err := enc.WriteField(f); err != nil {
-			t.Fatalf("hpack encode %s error = %v", f.Name, err)
-		}
-	}
-	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 3, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
-		t.Fatalf("write stream 3 HEADERS error = %v", err)
-	}
-	if err := fr.WriteData(3, true, []byte(initializeBody)); err != nil {
-		t.Fatalf("write stream 3 DATA error = %v", err)
-	}
-	stream3 = status(3)
-	return stream1, stream3
+	return rawHTTP1Response(t, ts, request).StatusCode
 }
 
 // countMCPRequests counts every JSON-RPC request srv's SDK server
@@ -308,25 +188,35 @@ func paddedInitialize(size int64) io.Reader {
 }
 
 // TestListenerOptionsStar pins DisableGeneralOptionsHandler: with a token,
-// "OPTIONS *" reaches the gate instead of Go's built-in 200.
+// unauthenticated "OPTIONS *" reaches the gate and receives 401 instead of
+// Go's built-in 200, while an authenticated "OPTIONS *" passes the gate into
+// the MCP handler (returning 400 Bad Request without WWW-Authenticate).
 func TestListenerOptionsStar(t *testing.T) {
 	tests := []struct {
-		name   string
-		token  string
-		useTLS bool
-		want   int
+		name     string
+		token    string
+		auth     string
+		useTLS   bool
+		want     int
+		wantAuth string
 	}{
-		{"h2c, token", listenerToken, false, http.StatusUnauthorized},
-		{"h2c, no token", "", false, http.StatusOK},
-		{"TLS, token", listenerToken, true, http.StatusUnauthorized},
-		{"TLS, no token", "", true, http.StatusOK},
+		{"cleartext, token, unauthenticated", listenerToken, "", false, http.StatusUnauthorized, `Bearer realm="go-llm-mcp"`},
+		{"cleartext, token, authenticated", listenerToken, "Authorization: Bearer " + listenerToken + "\r\n", false, http.StatusBadRequest, ""},
+		{"cleartext, no token", "", "", false, http.StatusOK, ""},
+		{"TLS, token, unauthenticated", listenerToken, "", true, http.StatusUnauthorized, `Bearer realm="go-llm-mcp"`},
+		{"TLS, token, authenticated", listenerToken, "Authorization: Bearer " + listenerToken + "\r\n", true, http.StatusBadRequest, ""},
+		{"TLS, no token", "", "", true, http.StatusOK, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ts := startMCPListener(t, newTestMCPServer(t, tt.token), tt.useTLS)
-			request := "OPTIONS * HTTP/1.1\r\nHost: " + ts.Listener.Addr().String() + "\r\nContent-Length: 0\r\n\r\n"
-			if got := rawHTTP1Status(t, ts, request); got != tt.want {
-				t.Fatalf("OPTIONS * status = %d, want %d", got, tt.want)
+			request := "OPTIONS * HTTP/1.1\r\nHost: " + ts.Listener.Addr().String() + "\r\n" + tt.auth + "Content-Length: 0\r\n\r\n"
+			resp := rawHTTP1Response(t, ts, request)
+			if resp.StatusCode != tt.want {
+				t.Fatalf("OPTIONS * status = %d, want %d", resp.StatusCode, tt.want)
+			}
+			if got := resp.Header.Get("WWW-Authenticate"); got != tt.wantAuth {
+				t.Fatalf("OPTIONS * WWW-Authenticate = %q, want %q", got, tt.wantAuth)
 			}
 		})
 	}
@@ -393,59 +283,55 @@ func TestH2CStreamsRequireBearer(t *testing.T) {
 	}
 }
 
-// TestH2CUpgradeStreamsRequireBearer checks the upgraded request (stream 1)
-// and a later stream on the same upgraded connection (stream 3) separately:
-// a bearer on the upgrade does not carry over. An upgrade without the bearer
-// never switches protocols; TestH2CUpgradeWithoutBearerIsRefused covers it.
-func TestH2CUpgradeStreamsRequireBearer(t *testing.T) {
-	bearer := http.Header{"Authorization": {"Bearer " + listenerToken}}
+// TestObsoleteH2CUpgradeServedOverHTTP1 pins RFC 9113 behavior under stdlib
+// http.Protocols: HTTP/1.1 requests carrying "Upgrade: h2c" are never upgraded
+// via 101 Switching Protocols. They are served over HTTP/1.1 behind the same
+// bearer gate and body limits as ordinary HTTP/1.1 requests.
+func TestObsoleteH2CUpgradeServedOverHTTP1(t *testing.T) {
 	tests := []struct {
-		name          string
-		upgrade, next http.Header
-		want1, want3  int
+		name        string
+		token       string
+		authHeader  string
+		wantStatus  int
+		wantDisptch int64
 	}{
-		{"bearer on upgrade only", bearer, nil, http.StatusOK, http.StatusUnauthorized},
-		{"bearer on both", bearer, bearer, http.StatusOK, http.StatusOK},
+		{"token set, no bearer", listenerToken, "", http.StatusUnauthorized, 0},
+		{"token set, wrong bearer", listenerToken, "Authorization: Bearer wrong-token\r\n", http.StatusUnauthorized, 0},
+		{"token set, valid bearer", listenerToken, "Authorization: Bearer " + listenerToken + "\r\n", http.StatusOK, 1},
+		{"no token configured", "", "", http.StatusOK, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ts := startMCPListener(t, newTestMCPServer(t, listenerToken), false)
-			s1, s3 := h2cUpgradeStatuses(t, ts.Listener.Addr().String(), tt.upgrade, tt.next)
-			if s1 != tt.want1 {
-				t.Errorf("stream 1 status = %d, want %d", s1, tt.want1)
+			srv := newTestMCPServer(t, tt.token)
+			dispatched := countMCPRequests(srv)
+			ts := startMCPListener(t, srv, false)
+			request := "POST /mcp HTTP/1.1\r\nHost: " + ts.Listener.Addr().String() + "\r\n" +
+				"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n" +
+				tt.authHeader +
+				"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: " + h2cUpgradeSettings + "\r\n" +
+				"Content-Length: " + strconv.Itoa(len(initializeBody)) + "\r\n\r\n" + initializeBody
+			resp := rawHTTP1Response(t, ts, request)
+			if resp.ProtoMajor != 1 {
+				t.Errorf("ProtoMajor = %d, want 1", resp.ProtoMajor)
 			}
-			if s3 != tt.want3 {
-				t.Errorf("stream 3 status = %d, want %d", s3, tt.want3)
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				t.Fatalf("status = 101 Switching Protocols, want RFC 9113 HTTP/1.1 handling (%d)", tt.wantStatus)
+			}
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if got := dispatched.Load(); got != tt.wantDisptch {
+				t.Errorf("SDK dispatched %d requests, want %d", got, tt.wantDisptch)
 			}
 		})
 	}
 }
 
-// TestH2CUpgradeWithoutBearerIsRefused pins the check in front of h2c on a
-// real listener: an HTTP/1.1 upgrade without the right bearer gets the
-// gate's 401 instead of 101. (Without the check the inner gate would still
-// refuse stream 1, so only the HTTP/1.1 status tells the two apart.)
-func TestH2CUpgradeWithoutBearerIsRefused(t *testing.T) {
-	for _, auth := range []string{"", "Authorization: Bearer wrong-token\r\n"} {
-		srv := newTestMCPServer(t, listenerToken)
-		ts := startMCPListener(t, srv, false)
-		request := "POST /mcp HTTP/1.1\r\nHost: " + ts.Listener.Addr().String() + "\r\n" +
-			"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n" +
-			auth +
-			"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: " + h2cUpgradeSettings + "\r\n" +
-			"Content-Length: " + strconv.Itoa(len(initializeBody)) + "\r\n\r\n" + initializeBody
-		if got := rawHTTP1Status(t, ts, request); got != http.StatusUnauthorized {
-			t.Errorf("auth %q: upgrade status = %d, want %d", auth, got, http.StatusUnauthorized)
-		}
-	}
-}
-
-// TestH2CUpgradeWithoutBearerIsNotBuffered pins the order on the h2c handler
-// newHTTPServer builds: an upgrade without the right bearer gets the gate's
-// own 401 before h2c reads any of its body, and a declared oversize body
-// still gets the limit's 413 first. Under a ResponseRecorder h2c cannot
-// hijack, so a missing check shows as a 500 after h2c reads to the limit.
-func TestH2CUpgradeWithoutBearerIsNotBuffered(t *testing.T) {
+// TestObsoleteH2CUpgradeWithoutBearerIsNotBuffered pins handler ordering for
+// requests carrying Upgrade: h2c: missing/wrong bearer gets 401 with zero body
+// bytes read and no credential echo, while a declared oversize body gets 413
+// first with zero body bytes read.
+func TestObsoleteH2CUpgradeWithoutBearerIsNotBuffered(t *testing.T) {
 	tests := []struct {
 		name, method, target, proto, auth string
 		declared                          bool // Content-Length above the limit
@@ -454,8 +340,7 @@ func TestH2CUpgradeWithoutBearerIsNotBuffered(t *testing.T) {
 		{"no bearer", http.MethodPost, "/mcp", "", "", false, http.StatusUnauthorized},
 		{"wrong bearer", http.MethodPost, "/mcp", "", "Bearer wrong-token", false, http.StatusUnauthorized},
 		{"GET without bearer", http.MethodGet, "/mcp", "", "", false, http.StatusUnauthorized},
-		// Only the header-less preface skips the check, as in h2c itself.
-		{"PRI preface with headers", "PRI", "*", "HTTP/2.0", "", false, http.StatusUnauthorized},
+		{"PRI preface without bearer", "PRI", "*", "HTTP/2.0", "", false, http.StatusUnauthorized},
 		{"declared oversize body without bearer", http.MethodPost, "/mcp", "", "", true, http.StatusRequestEntityTooLarge},
 	}
 	for _, tt := range tests {
@@ -496,8 +381,6 @@ func TestH2CUpgradeWithoutBearerIsNotBuffered(t *testing.T) {
 			if got := rec.Body.String(); got != wantBody {
 				t.Errorf("body = %q, want %q", got, wantBody)
 			}
-			// This refusal answers every HTTP/1.1 request on the default
-			// listener, so it must echo neither credential either.
 			text := rec.Body.String()
 			for k, vs := range rec.Header() {
 				text += "\n" + k + ": " + strings.Join(vs, "\n")
@@ -566,13 +449,16 @@ func TestAuthenticatedStackKeepsCrossOriginAndBodyLimits(t *testing.T) {
 	}
 
 	runs := []struct {
-		name   string
-		direct bool
-		useTLS bool
+		name      string
+		direct    bool
+		useTLS    bool
+		wantProto int
+		h2cClient bool
 	}{
-		{"direct", true, false},
-		{"TLS listener", false, true},
-		{"h2c listener, prior knowledge", false, false},
+		{"direct", true, false, 0, false},
+		{"cleartext listener, HTTP/1.1", false, false, 1, false},
+		{"cleartext listener, prior knowledge", false, false, 2, true},
+		{"TLS listener", false, true, 2, false},
 	}
 
 	for _, run := range runs {
@@ -611,7 +497,7 @@ func TestAuthenticatedStackKeepsCrossOriginAndBodyLimits(t *testing.T) {
 					status = rec.Code
 				} else {
 					c := ts.Client()
-					if !run.useTLS {
+					if run.h2cClient {
 						c = h2cPriorKnowledgeClient()
 						t.Cleanup(c.CloseIdleConnections)
 					}
@@ -626,8 +512,8 @@ func TestAuthenticatedStackKeepsCrossOriginAndBodyLimits(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read response error = %v", err)
 					}
-					if resp.ProtoMajor != 2 {
-						t.Errorf("ProtoMajor = %d, want 2", resp.ProtoMajor)
+					if resp.ProtoMajor != run.wantProto {
+						t.Errorf("ProtoMajor = %d, want %d", resp.ProtoMajor, run.wantProto)
 					}
 					status = resp.StatusCode
 				}
@@ -646,25 +532,33 @@ func TestAuthenticatedStackKeepsCrossOriginAndBodyLimits(t *testing.T) {
 	}
 }
 
-// TestAuthenticatedH2CUpgradeBodyStaysBounded pins the outer limiter on the
-// h2c handler newHTTPServer builds: an authenticated upgrade with an
-// unknown-length body is cut at the limit before h2c buffers it.
-func TestAuthenticatedH2CUpgradeBodyStaysBounded(t *testing.T) {
+// TestAuthenticatedObsoleteH2CUpgradeBodyStaysBounded pins the body limiter
+// on requests carrying Upgrade: h2c with an unknown-length oversized body:
+// the request is bounded at maxMCPHTTPBodyBytes+1, rejected with 400 by the
+// SDK, and never dispatched to MCP.
+func TestAuthenticatedObsoleteH2CUpgradeBodyStaysBounded(t *testing.T) {
 	srv := newTestMCPServer(t, listenerToken)
+	dispatched := countMCPRequests(srv)
 	body := &countingReader{reader: paddedInitialize(4 * maxMCPHTTPBodyBytes)}
 	req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", body)
+	req.ContentLength = -1
 	mcpHeaders(req.Header)
 	req.Header.Set("Authorization", "Bearer "+listenerToken)
 	req.Header.Set("Connection", "Upgrade, HTTP2-Settings")
 	req.Header.Set("Upgrade", "h2c")
 	req.Header.Set("HTTP2-Settings", h2cUpgradeSettings)
 
-	srv.newHTTPServer("", false).Handler.ServeHTTP(httptest.NewRecorder(), req)
+	rec := httptest.NewRecorder()
+	srv.newHTTPServer("", false).Handler.ServeHTTP(rec, req)
 
-	// h2c needs a hijackable connection, so the inner handler cannot run under
-	// a ResponseRecorder; the exact read count is the check.
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if got := dispatched.Load(); got != 0 {
+		t.Errorf("SDK dispatched %d requests, want 0", got)
+	}
 	if want := maxMCPHTTPBodyBytes + 1; int64(body.read) != want {
-		t.Fatalf("h2c upgrade read %d body bytes, want bounded probe of %d", body.read, want)
+		t.Fatalf("Upgrade: h2c read %d body bytes, want bounded probe of %d", body.read, want)
 	}
 }
 
@@ -699,9 +593,9 @@ func TestListenHTTPRefusesNonLoopbackWithoutTLS(t *testing.T) {
 }
 
 // TestListenHTTPBuildsGatedServer checks the server ListenHTTP itself builds
-// on loopback h2c, which the listener tests above reach only through
-// newHTTPServer: its bind address, its "OPTIONS *" setting, and a handler
-// that speaks h2c and applies the gate.
+// on loopback cleartext HTTP/2: its bind address, http.Protocols, default
+// timeouts, "OPTIONS *" setting, and live prior-knowledge HTTP/2 serving with
+// bearer enforcement.
 func TestListenHTTPBuildsGatedServer(t *testing.T) {
 	const addr = "127.0.0.1:0"
 	for _, tt := range []struct {
@@ -728,13 +622,17 @@ func TestListenHTTPBuildsGatedServer(t *testing.T) {
 				}
 			})
 
-			var hs *http.Server
-			for deadline := time.Now().Add(listenerTimeout); hs == nil; time.Sleep(time.Millisecond) {
+			var (
+				hs         *http.Server
+				listenAddr string
+			)
+			for deadline := time.Now().Add(listenerTimeout); hs == nil || listenAddr == ""; time.Sleep(time.Millisecond) {
 				if time.Now().After(deadline) {
 					t.Fatal("ListenHTTP never built its http.Server")
 				}
 				srv.mu.RLock()
 				hs = srv.httpServer
+				listenAddr = srv.httpAddr
 				srv.mu.RUnlock()
 			}
 			if hs.Addr != addr {
@@ -743,12 +641,16 @@ func TestListenHTTPBuildsGatedServer(t *testing.T) {
 			if got, want := hs.DisableGeneralOptionsHandler, tt.token != ""; got != want {
 				t.Errorf("DisableGeneralOptionsHandler = %v, want %v", got, want)
 			}
+			if hs.Protocols == nil || !hs.Protocols.HTTP1() || !hs.Protocols.UnencryptedHTTP2() {
+				t.Errorf("Protocols = %v, want HTTP1 + UnencryptedHTTP2", hs.Protocols)
+			}
+			if hs.ReadHeaderTimeout <= 0 || hs.IdleTimeout <= 0 {
+				t.Errorf("timeouts = (ReadHeader:%v, Idle:%v), want both > 0", hs.ReadHeaderTimeout, hs.IdleTimeout)
+			}
 
-			ts := httptest.NewServer(hs.Handler)
-			t.Cleanup(ts.Close)
 			c := h2cPriorKnowledgeClient()
 			t.Cleanup(c.CloseIdleConnections)
-			resp := sendRequest(t, c, mcpRequest(t, http.MethodPost, ts.URL+"/mcp", ""))
+			resp := sendRequest(t, c, mcpRequest(t, http.MethodPost, "http://"+listenAddr+"/mcp", ""))
 			if resp.ProtoMajor != 2 {
 				t.Errorf("ProtoMajor = %d, want 2", resp.ProtoMajor)
 			}
