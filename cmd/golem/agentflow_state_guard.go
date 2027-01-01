@@ -90,8 +90,10 @@ func agentflowExecutionHistory(root string) (string, error) {
 	return "", nil
 }
 
-// refuseAgentflowExecutionHistory is the one check both fresh entries run, so
-// task mode and -goal cannot drift (#643 S2, S4).
+// refuseAgentflowExecutionHistory is -goal's fresh-entry check. Task mode
+// runs the same two halves (agentflowExecutionHistory, then
+// executionHistoryRefusal) so it can keep the history verdict for #679; the
+// two entries cannot drift (#643 S2, S4).
 func refuseAgentflowExecutionHistory(root, prefix string) error {
 	history, err := agentflowExecutionHistory(root)
 	if err != nil {

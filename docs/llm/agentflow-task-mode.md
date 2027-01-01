@@ -746,7 +746,11 @@ For an external plan, the task driver order is:
    other `.agent` mutation.
 3. When a review manifest is present, probe review ingestion; then initialize,
    record evidence, lock the plan, and materialize that exact
-   recommendation once through AgentFlow.
+   recommendation once through AgentFlow. A same-plan `-review-manifest`
+   round over retained execution history differs: in step 2 it checks the
+   route against the existing `.agent/workflow.contract.json` before printing
+   it, and it does not materialize the route again (see
+   [Re-running a plan](#re-running-a-plan)).
 4. Initialize execution, run plan steps and declared gates, and print the same
    route again immediately before review-manifest ingestion.
 5. Golem picks each step with `next-step --explain`. When AgentFlow reports

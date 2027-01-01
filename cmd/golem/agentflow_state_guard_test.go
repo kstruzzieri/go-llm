@@ -829,6 +829,32 @@ func TestRunAgentflowTask_ReviewRoundOverSameLockedPlan(t *testing.T) {
 			}
 		})
 
+		// The guard is for retained execution history only: a same-plan review
+		// round over a locked plan that never executed has no finished work to
+		// protect, so it still materializes the route and needs no contract.
+		t.Run("same-plan review round without execution history still materializes the route", func(t *testing.T) {
+			root, planPath, manifestPath := setupHistoryRoot(t)
+			for _, name := range []string{"execution.contract.json", "step-runs.jsonl"} {
+				if err := os.Remove(filepath.Join(root, ".agent", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := fakeReviewAgentflowOnPath(t, baseRec)
+
+			sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{})}
+			var stdout, stderr bytes.Buffer
+			err := runAgentflowTask(context.Background(), &stdout, &stderr, nil, sess, flags{
+				planPath: planPath, reviewManifest: manifestPath,
+				approveEdits: true, approveGates: true,
+			}, root)
+			if err != nil {
+				t.Fatalf("err = %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+			}
+			if cmds := recordedAgentflowSubcommands(t, calls); !slices.Contains(cmds, "workflow-contract") {
+				t.Fatalf("review round without execution history did not materialize the route: %v", cmds)
+			}
+		})
+
 		t.Run("workflow-handoff path preserved on review round", func(t *testing.T) {
 			root, planPath, manifestPath := setupHistoryRoot(t)
 			writeAgentFile(t, root, "workflow.contract.json", string(baseContractBytes))

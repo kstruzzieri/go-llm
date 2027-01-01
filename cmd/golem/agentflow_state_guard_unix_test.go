@@ -15,6 +15,30 @@ import (
 	"time"
 )
 
+// #679: a FIFO standing in for the workflow contract is refused by its file
+// type. Without that check the nonblocking read returns no bytes and the
+// refusal would blame a malformed contract.
+func TestVerifyPreservedWorkflowContract_RejectsFIFO(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".agent"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, ".agent", "workflow.contract.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A regression that blocks in open or read must fail here, not hang.
+	done := make(chan error, 1)
+	go func() { done <- verifyPreservedWorkflowContract(root, defaultWorkflowRecommendation()) }()
+	select {
+	case err := <-done:
+		if want := "read existing Agentflow workflow contract for -review-manifest round: not a regular file"; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("workflow contract FIFO blocked the -review-manifest check")
+	}
+}
+
 // A subprocess bounds regressions that block in open even after cancellation.
 func TestRunAgentflowAuthor_RejectsFIFOStateWithoutBlocking(t *testing.T) {
 	const childEnv = "GOLEM_AGENTFLOW_FIFO_CHILD"
