@@ -72,6 +72,14 @@ type narrowingExecutor interface {
 
 var _ narrowingExecutor = (*VerifyCommand)(nil)
 
+// snapshotExecutor builds one immutable per-invocation authorization snapshot
+// after backend narrowing and before Preview, ApprovalKey, and Run (ADR 0006 §1c).
+type snapshotExecutor interface {
+	snapshot(ctx context.Context, gen *WorkspaceGeneration) (verifyExecutor, error)
+}
+
+var _ snapshotExecutor = (*VerifyCommand)(nil)
+
 // VerifierSlot is the session's post-write verification hook (#372, #576): an
 // agent.Verifier bound at construction to one canonical workspace root and
 // one normalized sandbox policy. It starts absent and is armed only with a
@@ -91,6 +99,7 @@ type VerifierSlot struct {
 	exec      verifyExecutor
 	disabled  string
 	onOutcome func(VerifyOutcome)
+	gen       *WorkspaceGeneration
 }
 
 var _ agent.Verifier = (*VerifierSlot)(nil)
@@ -149,6 +158,18 @@ func (s *VerifierSlot) Disable(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exec, s.disabled = nil, reason
+}
+
+// SetGeneration registers an optional session WorkspaceGeneration counter used
+// when snapshotting armed verifiers before approval and launch (ADR 0006 §1c).
+// Safe on a nil receiver.
+func (s *VerifierSlot) SetGeneration(gen *WorkspaceGeneration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen = gen
 }
 
 // SetOnOutcome registers an optional host-side callback invoked after every
@@ -218,6 +239,7 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 	}
 	s.mu.Lock()
 	e := s.exec
+	gen := s.gen
 	s.mu.Unlock()
 	if e == nil {
 		return "", nil
@@ -238,9 +260,10 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 			Arguments: json.RawMessage(`{}`),
 		},
 	}
-	// Select the backend before the preview (#584), so what the approver is
-	// shown, the grant key and the run name one policy. A variant that
-	// cannot be built is an observation, never a run on the original.
+	// Select the backend before the snapshot and preview (#584, ADR 0006 §1c),
+	// so what the approver is shown, the key, and the run name one policy. A
+	// variant that cannot be built is an observation, never a run on the
+	// original.
 	var variant *networkVariant
 	narrowed := false
 	if n, ok := e.(narrowingExecutor); ok {
@@ -250,6 +273,21 @@ func (s *VerifierSlot) Verify(ctx context.Context, approver agent.Approver) (str
 			return verifyRender(e, "error", "reason: "+sanitizeVerifyLine(err.Error())+"\n"), nil
 		}
 		variant, e, narrowed = n.variant(), selected, isNarrowed
+	}
+	// Build one immutable per-invocation authorization snapshot after
+	// narrowing and before Preview/ApprovalKey/Run (ADR 0006 §1c). A
+	// preparation failure reports a failed verification observation without
+	// prompting or running.
+	if se, ok := e.(snapshotExecutor); ok {
+		snap, err := se.snapshot(ctx, gen)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return "", err
+			}
+			s.reportOutcome(VerifyOutcomeFailed)
+			return verifyRender(e, "error", "reason: "+sanitizeVerifyLine(err.Error())+"\n"), nil
+		}
+		e = snap
 	}
 	d, err := approveVerify(ctx, approver, call, e.Preview(), e.ApprovalKey())
 	if err != nil {

@@ -250,7 +250,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 			fail(turnLine{"", "the checkpoint store could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
 			return false
 		}
-		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
+		writeTools = agenttools.NewMutatingToolsWithGeneration(journal.ws, journal, sess.generation)
 	} else {
 		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
 		if err != nil {
@@ -258,7 +258,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 			return false
 		}
 		ownedStore = store
-		writeTools, journal, err = buildWriteTools(sess.root, store, sess.env(), receipt)
+		writeTools, journal, err = buildWriteToolsWithGeneration(sess.root, store, sess.env(), receipt, sess.generation)
 		if err != nil {
 			fail(turnLine{"", "the write tools could not be built"}, err, ownedStore)
 			return false
@@ -415,7 +415,10 @@ func mountExecTools(ctx context.Context, out io.Writer, sess *replSession) bool 
 		return false
 	}
 	// The session's frozen policy, the one startup used (#576).
-	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{CredentialScreenBudget: sess.screenBudget})
+	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{
+		CredentialScreenBudget: sess.screenBudget,
+		Generation:             sess.generation,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "exec not enabled: "+describeFailure(err).line("the command tools could not be built"))
 		return false
@@ -455,7 +458,10 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 		_, _ = fmt.Fprintln(out, "/mode auto requires an interactive terminal to mount writes and commands; for scripted input, start with -allow-write -allow-exec")
 		return false
 	}
-	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{CredentialScreenBudget: sess.screenBudget})
+	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{
+		CredentialScreenBudget: sess.screenBudget,
+		Generation:             sess.generation,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "exec not enabled: "+describeFailure(err).line("the command tools could not be built"))
 		return false
@@ -497,7 +503,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 			fail(turnLine{"", "the checkpoint store could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
 			return false
 		}
-		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
+		writeTools = agenttools.NewMutatingToolsWithGeneration(journal.ws, journal, sess.generation)
 	} else {
 		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
 		if err != nil {
@@ -505,7 +511,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 			return false
 		}
 		ownedStore = store
-		writeTools, journal, err = buildWriteTools(sess.root, store, sess.env(), receipt)
+		writeTools, journal, err = buildWriteToolsWithGeneration(sess.root, store, sess.env(), receipt, sess.generation)
 		if err != nil {
 			fail(turnLine{"", "the write tools could not be built"}, err, ownedStore)
 			return false

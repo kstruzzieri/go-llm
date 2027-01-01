@@ -63,6 +63,7 @@ type checkpointJournal struct {
 	requireApproval bool              // armed on host-approved turns so missing provenance fails closed
 	onCommitted     func(mutationID, path, approvalMode, undoOf string, at time.Time)
 	onUndoApplied   func(out io.Writer, checkpointID int64, paths, receiptIDs []string)
+	gen             *agenttools.WorkspaceGeneration
 
 	// crashAfterRestore, when non-nil, runs after a file's content is
 	// restored but before its progress flag persists. Test seam for the
@@ -157,6 +158,24 @@ func (j *checkpointJournal) notifyCommitted(mutationID, path, approvalMode, undo
 	if fn != nil {
 		fn(mutationID, path, approvalMode, undoOf, at)
 	}
+}
+
+func (j *checkpointJournal) setGeneration(gen *agenttools.WorkspaceGeneration) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.gen = gen
+}
+
+func (j *checkpointJournal) currentGeneration() *agenttools.WorkspaceGeneration {
+	if j == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.gen
 }
 
 func (j *checkpointJournal) setOnUndoApplied(fn func(out io.Writer, checkpointID int64, paths, receiptIDs []string)) {
@@ -1231,6 +1250,11 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	if f.trackedMode {
 		expected.CheckMode, expected.Mode = true, f.afterMode
 	}
+	// Preparation and validation succeeded: advance the session's workspace
+	// mutation generation BEFORE the first mutating restore/removal syscall
+	// (ADR 0006 §1b). Any subsequent write/remove or commit failure leaves it
+	// advanced.
+	j.currentGeneration().Advance()
 	if f.existed {
 		err = j.ws.WriteFileAtomicIfMatch(f.path, f.priorContent, expected)
 	} else {

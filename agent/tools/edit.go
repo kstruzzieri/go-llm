@@ -20,8 +20,9 @@ import (
 // harness configuration file or an unverified spelling (#725). A host with a
 // plain agent.Approver never receives the key, so the rule does not cover it.
 type EditFile struct {
-	ws *Workspace
-	j  Journal
+	ws  *Workspace
+	j   Journal
+	gen *WorkspaceGeneration
 	mutatingBase
 }
 
@@ -29,6 +30,14 @@ type EditFile struct {
 // journal (may be nil).
 func NewEditFile(ws *Workspace, journal Journal) *EditFile {
 	return &EditFile{ws: ws, j: journal}
+}
+
+// SetGeneration attaches an optional session WorkspaceGeneration counter that
+// advances before each mutating edit (ADR 0006 §1b). Nil disables tracking.
+func (t *EditFile) SetGeneration(gen *WorkspaceGeneration) {
+	if t != nil {
+		t.gen = gen
+	}
 }
 
 type editFileArgs struct {
@@ -158,7 +167,7 @@ func (t *EditFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolR
 		Path: pp.path, PriorContent: pp.priorContent, Existed: true,
 		AfterHash: pp.afterHash, Summary: pp.summary, At: time.Now(),
 	}
-	toolErr, internalErr := runJournaledWrite(ctx, t.j, rec, func() error {
+	toolErr, internalErr := runJournaledWrite(ctx, t.j, t.gen, rec, func() error {
 		return t.ws.WriteFileAtomicIfMatch(pp.path, pp.afterContent, FilePrecondition{Exists: true, Hash: pp.beforeHash})
 	})
 	if internalErr != nil {

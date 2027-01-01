@@ -2907,7 +2907,8 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-019"
+        "M-019",
+        "M-565"
       ],
       "artifacts": []
     },
@@ -2935,7 +2936,9 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-020"
+        "M-020",
+        "M-566",
+        "M-567"
       ],
       "artifacts": []
     },
@@ -4464,7 +4467,9 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-020"
+        "M-020",
+        "M-566",
+        "M-567"
       ],
       "artifacts": []
     },
@@ -4492,7 +4497,9 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-046"
+        "M-046",
+        "M-566",
+        "M-567"
       ],
       "artifacts": []
     },
@@ -4520,7 +4527,8 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-047"
+        "M-047",
+        "M-568"
       ],
       "artifacts": []
     },

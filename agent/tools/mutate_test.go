@@ -128,7 +128,7 @@ func TestMutationRecordTrackedModeValidation(t *testing.T) {
 			rec := base
 			tc.mut(&rec)
 			wrote := false
-			toolErr, internalErr := runJournaledWrite(context.Background(), nil, rec, func() error {
+			toolErr, internalErr := runJournaledWrite(context.Background(), nil, nil, rec, func() error {
 				wrote = true
 				return nil
 			})

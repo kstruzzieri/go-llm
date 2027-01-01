@@ -545,7 +545,7 @@ func secretsWorkflowRows() []secretsRow {
 				}
 				f := rowFixture(t, root, fixtureOpts{chain: chain, verifier: slot}, nil)
 				const render = "package render\n\nfunc Render() string { return \"ok\" }\n"
-				res, _, err := f.script(t, "fix the renderer", "a\n", call("write_file", map[string]string{"path": "render.go", "content": render}), done())
+				res, _, err := f.script(t, "fix the renderer", "y\n", call("write_file", map[string]string{"path": "render.go", "content": render}), done())
 				r := observeRun(t, res, err)
 				r.ContinuationSucceeds = readFile(t, filepath.Join(f.Root, "render.go")) == render && f.continued(t)
 				return r

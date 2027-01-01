@@ -16,13 +16,14 @@ import (
 )
 
 // execPrefixApprovalKeyPrefix namespaces bounded session-only command-prefix
-// approval keys (ADR 0004). The v1 tag names the strict allowlisted grammar
-// recipe (currently validated workspace-local unit-test `go test` invocations
-// against an external go toolchain executable, bound to canonical workspace
-// root, cwd, resolved executable path/real-path/OS-file-identity, sanitized
-// env pairs, effective and requested timeouts, and sandbox/network/scratch
-// policy). Unexported: the key is opaque to consumers.
-const execPrefixApprovalKeyPrefix = "exec-prefix:v1:"
+// approval keys (ADR 0004, ADR 0006). The v2 tag names the strict allowlisted
+// grammar recipe (currently validated workspace-local unit-test `go test`
+// invocations against an external go toolchain executable, bound to canonical
+// workspace root, cwd, resolved executable path/real-path/OS-file-identity/
+// SHA-256 content digest, sanitized env pairs, effective and requested
+// timeouts, and sandbox/network/scratch policy). Unexported: the key is opaque
+// to consumers.
+const execPrefixApprovalKeyPrefix = "exec-prefix:v2:"
 
 // buildExecPrefixGrant evaluates whether a prepared foreground run_command plan
 // satisfies the strict allowlisted command-prefix grammar and, if so, returns
@@ -35,22 +36,17 @@ const execPrefixApprovalKeyPrefix = "exec-prefix:v1:"
 // strict-mode network narrowing, and scratch stamping. Never called by
 // StartCommand, StopCommand, VerifyCommand, PromoteArtifact, or MCP adapters.
 func buildExecPrefixGrant(ws *Workspace, p execPending) (*agent.ApprovalCandidate, string) {
-	if ws == nil || len(p.argv) < 2 || p.identity == nil || p.workspaceIdentity == nil {
+	if ws == nil || len(p.argv) < 2 || p.identity == nil || p.workspaceIdentity == nil || !p.measured {
 		return nil, ""
 	}
-	if !scratchIdentitySupported {
+	if !scratchIdentitySupported || !p.measurement.hasIdentity || p.measurement.ino == 0 {
 		return nil, ""
 	}
 	if p.argv[1] != "test" {
 		return nil, ""
 	}
 	realExe, ok := validateExternalGoExecutable(p)
-	if !ok {
-		return nil, ""
-	}
-	dev, ino, _, _ := statIdentity(p.identity)
-	if dev == 0 && ino == 0 {
-		// Fail closed if OS file identity cannot be established (e.g. non-Stat_t FileInfo).
+	if !ok || realExe != p.measurement.canonicalPath {
 		return nil, ""
 	}
 	if !validateExecDirNotProtected(ws, p.dir) {
@@ -66,10 +62,7 @@ func buildExecPrefixGrant(ws *Workspace, p execPending) (*agent.ApprovalCandidat
 		p.env,
 		p.timeout,
 		p.requestedTO,
-		p.path,
-		realExe,
-		dev,
-		ino,
+		p.measurement,
 	)
 	return &agent.ApprovalCandidate{
 		Key:   execPrefixApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + fp,
@@ -174,7 +167,7 @@ func validateExecDirNotProtected(ws *Workspace, cwd string) bool {
 }
 
 // goTestBoolFlags is the strict allowlist of boolean unit-test flags permitted
-// in exec-prefix:v1: `go test` invocations.
+// in exec-prefix:v2: `go test` invocations.
 var goTestBoolFlags = map[string]bool{
 	"-v":        true,
 	"-race":     true,
@@ -347,9 +340,10 @@ func validateGoTestPackagePattern(ws *Workspace, cwd, arg string) bool {
 }
 
 // execPrefixFingerprint computes the full SHA-256 digest over all
-// execution-policy inputs bound to a bounded prefix approval key (ADR 0004).
-// Uses NUL separators so field boundaries cannot be forged by embedded content.
-func execPrefixFingerprint(grammar, cwd, workspaceRoot string, env []string, timeout time.Duration, requestedTimeout int, exePath, realExe string, exeDev, exeIno uint64) string {
+// execution-policy inputs bound to a bounded prefix approval key (ADR 0004,
+// ADR 0006 v2 recipe). Uses NUL separators so field boundaries cannot be forged
+// by embedded content.
+func execPrefixFingerprint(grammar, cwd, workspaceRoot string, env []string, timeout time.Duration, requestedTimeout int, m execMeasurement) string {
 	h := sha256.New()
 	write := func(s string) { _, _ = h.Write([]byte(s)); _, _ = h.Write([]byte{0}) }
 	write("grammar")
@@ -367,12 +361,14 @@ func execPrefixFingerprint(grammar, cwd, workspaceRoot string, env []string, tim
 	write("requested_timeout")
 	write(strconv.Itoa(requestedTimeout))
 	write("exe_path")
-	write(exePath)
+	write(m.resolvedPath)
 	write("exe_real")
-	write(realExe)
+	write(m.canonicalPath)
 	write("exe_dev")
-	write(strconv.FormatUint(exeDev, 10))
+	write(strconv.FormatUint(m.dev, 10))
 	write("exe_ino")
-	write(strconv.FormatUint(exeIno, 10))
+	write(strconv.FormatUint(m.ino, 10))
+	write("exe_sha256")
+	write(m.digest)
 	return hex.EncodeToString(h.Sum(nil))
 }

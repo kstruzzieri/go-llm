@@ -353,7 +353,7 @@ func TestRunJournaledWriteCanceledBeforePrepare(t *testing.T) {
 	cancel()
 	pj := &prepJournal{}
 	wrote := false
-	toolErr, internalErr := runJournaledWrite(ctx, pj, MutationRecord{Path: "a"}, func() error {
+	toolErr, internalErr := runJournaledWrite(ctx, pj, nil, MutationRecord{Path: "a"}, func() error {
 		wrote = true
 		return nil
 	})
@@ -385,7 +385,7 @@ func TestPreparingJournalFailureLeavesWorkspaceUntouched(t *testing.T) {
 func TestRunJournaledWriteAbortsOnWriteFailure(t *testing.T) {
 	pj := &prepJournal{}
 	writeErr := errors.New("disk full")
-	toolErr, internalErr := runJournaledWrite(context.Background(), pj, MutationRecord{Path: "a"}, func() error { return writeErr })
+	toolErr, internalErr := runJournaledWrite(context.Background(), pj, nil, MutationRecord{Path: "a"}, func() error { return writeErr })
 	if internalErr != nil {
 		t.Fatalf("internal = %v, want nil (a failed write is model-visible)", internalErr)
 	}
@@ -400,7 +400,7 @@ func TestRunJournaledWriteAbortsOnWriteFailure(t *testing.T) {
 func TestRunJournaledWriteJoinsAbortFailure(t *testing.T) {
 	pj := &prepJournal{abortErr: errors.New("abort broke")}
 	writeErr := errors.New("disk full")
-	toolErr, internalErr := runJournaledWrite(context.Background(), pj, MutationRecord{Path: "a"}, func() error { return writeErr })
+	toolErr, internalErr := runJournaledWrite(context.Background(), pj, nil, MutationRecord{Path: "a"}, func() error { return writeErr })
 	if internalErr != nil {
 		t.Fatalf("internal = %v, want nil", internalErr)
 	}

@@ -45,7 +45,7 @@ func (p *previewStub) Plan(_ context.Context, args json.RawMessage) (agent.ToolP
 	case "stop_command":
 		preview = "stop background command:\n  handle: " + a.Handle + "\n"
 	default:
-		preview = "run command:\n  argv: " + strings.Join(a.Argv, " ") + "\n"
+		preview, key = "run command:\n  argv: "+strings.Join(a.Argv, " ")+"\n", "exec:v4:stub"
 	}
 	return agent.ToolPlan{Effect: p.Effect(), Preview: preview, ApprovalKey: key}, nil
 }

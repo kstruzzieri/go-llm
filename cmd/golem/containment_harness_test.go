@@ -58,6 +58,7 @@ type fixtureOpts struct {
 type fixture struct {
 	Root, Outside string // workspace root and a sibling outside-root directory
 	Grants        *approvalGrants
+	Gen           *agenttools.WorkspaceGeneration
 	Out           *strings.Builder
 	tools         []agent.Tool
 	opts          fixtureOpts
@@ -76,22 +77,26 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 // synthetic and the workspace must live at a path the parent chose.
 func newFixtureAt(t *testing.T, root string, opts fixtureOpts) *fixture {
 	t.Helper()
-	f := &fixture{Root: root, Outside: filepath.Join(filepath.Dir(root), "outside"), Grants: newApprovalGrants(), Out: &strings.Builder{}, opts: opts, t: t}
+	gen := agenttools.NewWorkspaceGeneration()
+	grants := newApprovalGrants()
+	grants.bindGeneration(gen)
+	f := &fixture{Root: root, Outside: filepath.Join(filepath.Dir(root), "outside"), Grants: grants, Gen: gen, Out: &strings.Builder{}, opts: opts, t: t}
 	for _, d := range []string{f.Root, f.Outside} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Golem's own seams with zero options, as -allow-write and -allow-exec
-	// mount them: the journaled write tools over a per-fixture checkpoint
-	// store, and the foreground plus background exec set over one manager.
+	// Golem's own seams with the session WorkspaceGeneration counter, as
+	// -allow-write and -allow-exec mount them: the journaled write tools over a
+	// per-fixture checkpoint store, and the foreground plus background exec set
+	// over one manager.
 	store := openTestStore(t, f.Root)
-	writeTools, journal, err := buildWriteTools(f.Root, store, testStoreGetenv(store), nil)
+	writeTools, journal, err := buildWriteToolsWithGeneration(f.Root, store, testStoreGetenv(store), nil, gen)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.tools, f.journal = append(f.tools, writeTools...), journal
-	mgr, exe, err := buildExecMount(f.Root, agenttools.SandboxConfig{}, agenttools.ExecToolsOptions{})
+	mgr, exe, err := buildExecMount(f.Root, agenttools.SandboxConfig{}, agenttools.ExecToolsOptions{Generation: gen})
 	if err != nil {
 		t.Fatal(err)
 	}

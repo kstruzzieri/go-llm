@@ -119,8 +119,8 @@ func TestApproveFreshNeverConsultsGrants(t *testing.T) {
 			t.Fatalf("%s: a held grant answered for the person:\n%s", name, out)
 		}
 	}
-	if grants.count() != 3 {
-		t.Fatalf("grants = %d, want the three held ones untouched", grants.count())
+	if grants.count() != 2 {
+		t.Fatalf("grants = %d, want the two held ones untouched (verify grants are never stored)", grants.count())
 	}
 }
 
@@ -1144,14 +1144,13 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 		seedAllScopes(sess)
 
 		got := slashOutput(t, sess, "/grants")
-		want := "session grants: 5\n" +
+		want := "session grants: 4\n" +
 			cleanExposure + "\n" +
 			"auto-edits: on\n" +
 			"  g1  all-edits    active  workspace edits\n" +
 			"  g2  exact        active  run_command: go test ./agent\n" +
 			"  g3  exec-prefix  active  go test\n" +
-			"  g4  exact        active  verification command\n" +
-			"  g5  exact        active  project context\n"
+			"  g4  exact        active  project context\n"
 		if got != want {
 			t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
 		}
@@ -1164,14 +1163,13 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 		seedAllScopes(sess)
 
 		got := slashOutput(t, sess, "/grants")
-		want := "session grants: 5\n" +
+		want := "session grants: 4\n" +
 			"exposure: clean (--no-session: each turn starts fresh)\n" +
 			"auto-edits: on\n" +
 			"  g1  all-edits    active  workspace edits\n" +
 			"  g2  exact        active  run_command: go test ./agent\n" +
 			"  g3  exec-prefix  active  go test\n" +
-			"  g4  exact        active  verification command\n" +
-			"  g5  exact        active  project context\n"
+			"  g4  exact        active  project context\n"
 		if got != want {
 			t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
 		}
@@ -1245,14 +1243,13 @@ func TestGrantsStrictPerGrantStateAndReason(t *testing.T) {
 				t.Fatal("/grants exposed the synthetic credential")
 			}
 			susp := "suspended (" + tc.wantReason + ")"
-			want := "session grants: 5\n" +
+			want := "session grants: 4\n" +
 				tc.wantExposure + "\n" +
 				suspendedEdits + "\n" +
 				"  g1  all-edits    " + susp + "  workspace edits\n" +
 				"  g2  exact        " + susp + "  run_command: go test ./agent\n" +
 				"  g3  exec-prefix  " + susp + "  go test\n" +
-				"  g4  exact        " + susp + "  verification command\n" +
-				"  g5  exact        active  project context\n"
+				"  g4  exact        active  project context\n"
 			if got != want {
 				t.Fatalf("/grants =\n%s\nwant:\n%s", got, want)
 			}

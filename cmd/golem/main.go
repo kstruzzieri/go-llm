@@ -1456,6 +1456,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 	}()
 	grants := newApprovalGrants()
+	generation := agenttools.NewWorkspaceGeneration()
+	grants.bindGeneration(generation)
 
 	// #352: config load/resolution failures are caller errors (exit 2) on the
 	// headless surface; the classification stops at these pure-config sites —
@@ -2352,7 +2354,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 					return err
 				}
 			}
-			wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
+			wt, j, werr := buildWriteToolsWithGeneration(root, cpStore, os.Getenv, receipt, generation)
 			if werr != nil {
 				return werr
 			}
@@ -2396,8 +2398,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				receipt(line)
 			}
 			j := newLazyCheckpointJournal(writeWS, root, os.Getenv, lazyEmit)
+			j.setGeneration(generation)
 			defer func() { runErr = errors.Join(runErr, checkpointClosed(j.Close())) }()
-			wt := agenttools.NewMutatingTools(writeWS, j)
+			wt := agenttools.NewMutatingToolsWithGeneration(writeWS, j, generation)
 			tools = append(tools, wt...)
 			writeToolCount = len(wt)
 			journal = j
@@ -2443,6 +2446,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// promote_artifact is absent.
 		execOpts, line := scratchExecOptions(f.scratch, journal)
 		execOpts.CredentialScreenBudget = f.screenBudget
+		execOpts.Generation = generation
 		scratchLine = line
 		// #372: the same seam /allow-exec uses; a build failure has already
 		// shut the unpublished manager down.
@@ -2666,6 +2670,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
 		}
+		slot.SetGeneration(generation)
 		if verifyNotice.text != "" {
 			disableVerifierFn(slot, verifyNotice.text)
 		}
@@ -2799,6 +2804,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		changes:                 newSessionChangeTracker(),
 		bgManager:               bgManager,
 		grants:                  grants,
+		generation:              generation,
 		destAdmission:           adm,
 		tofuStore:               tofuStore,
 		tofuSuppressed:          tofuSuppressed,

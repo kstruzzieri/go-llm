@@ -514,14 +514,14 @@ func TestVerifyKeyV2Matrix(t *testing.T) {
 		const hostDigest = "a396771a1742ed98ad837e2ba6ff902e5d725bf811708e3c3f9646e9fa4ed454"
 		v := build(t, SandboxConfig{})
 		sum := sha256.Sum256([]byte("sandbox\x00" + hostDigest + "\x00command\x00" + v.pending.fingerprint + "\x00"))
-		if got, want := key(v), "verify:v2:"+hex.EncodeToString(sum[:]); got != want {
+		if got, want := key(v), "verify:v3:"+hex.EncodeToString(sum[:]); got != want {
 			t.Fatalf("host key = %q, want %q", got, want)
 		}
 	})
 
 	for _, k := range keys {
-		if !strings.HasPrefix(k, "verify:v2:") {
-			t.Errorf("key %q lacks the verify:v2: namespace", k)
+		if !strings.HasPrefix(k, "verify:v3:") {
+			t.Errorf("key %q lacks the verify:v3: namespace", k)
 		}
 	}
 }
@@ -539,7 +539,7 @@ func TestVerifyKeyNeverEqualsExecKey(t *testing.T) {
 	}
 	v := newTestVerifyCommand(t, ws, &stubRunner{}, argv, "", 60*time.Second)
 	ek, vk := plan.ApprovalKey, v.ApprovalKey()
-	if !strings.HasPrefix(ek, "exec:v3:") || !strings.HasPrefix(vk, "verify:v2:") {
+	if !strings.HasPrefix(ek, "exec:v4:") || !strings.HasPrefix(vk, "verify:v3:") {
 		t.Fatalf("namespaces: exec %q, verify %q", ek, vk)
 	}
 	if ek == vk {
@@ -548,11 +548,11 @@ func TestVerifyKeyNeverEqualsExecKey(t *testing.T) {
 	// Same argv, cwd, root, env, timeout and executable: the exec key's
 	// digest is the bare command fingerprint, and the verify key must not
 	// reuse it.
-	cmdFP := strings.TrimPrefix(ek, "exec:v3:")
+	cmdFP := strings.TrimPrefix(ek, "exec:v4:")
 	if cmdFP != v.pending.fingerprint {
 		t.Fatalf("fixture must give both tools one command fingerprint: %s vs %s", cmdFP, v.pending.fingerprint)
 	}
-	if strings.TrimPrefix(vk, "verify:v2:") == cmdFP {
+	if strings.TrimPrefix(vk, "verify:v3:") == cmdFP {
 		t.Fatalf("verify key %q reuses the bare command fingerprint", vk)
 	}
 	for _, other := range []string{execApprovalKeyPrefix, bgExecApprovalKeyPrefix} {
