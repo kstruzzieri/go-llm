@@ -387,6 +387,7 @@ func WithRAGPath(path string) Option   // SQLite vector store
 func WithRAGDisabled() Option
 func WithTLS(cert, key string) Option
 func WithHTTPBearerToken(token string) Option // optional shared bearer token for HTTP
+func WithHTTPTimeouts(readHeader, idle time.Duration) Option // zero keeps the 10s / 90s defaults
 
 // Transports
 func (s *Server) ListenStdio(ctx context.Context) error

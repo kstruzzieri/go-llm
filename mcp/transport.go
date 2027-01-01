@@ -156,8 +156,12 @@ func (s *Server) ListenStdio(ctx context.Context) error {
 // including "OPTIONS *", must present the bearer token. TLS encrypts traffic
 // but does not authenticate the caller.
 //
-// Canceling ctx or calling Server.Shutdown gracefully drains active
-// connections (up to the shutdown deadline) before ListenHTTP returns.
+// Canceling ctx or calling Server.Shutdown stops accepting connections, ends
+// idle listen streams (a client's standalone SSE GET) and waits for in-flight
+// requests before ListenHTTP returns nil. If requests are still running at
+// the shutdown deadline (30s after ctx is canceled, or the deadline of the
+// ctx given to Server.Shutdown), their connections are closed and ListenHTTP
+// returns an error wrapping context.DeadlineExceeded.
 func (s *Server) ListenHTTP(ctx context.Context, addr string) error {
 	if s.tlsCert == "" && !isLoopback(addr) {
 		return fmt.Errorf("mcp: non-loopback address %q requires TLS (use WithTLS)", addr)
@@ -242,8 +246,9 @@ func (s *Server) ListenHTTP(ctx context.Context, addr string) error {
 
 // newHTTPServer builds the http.Server ListenHTTP serves. Both cleartext and
 // TLS listeners use standard-library http.Protocols and serve
-// streamableHTTPHandler directly. With a token, Go's built-in "OPTIONS *"
-// reply is disabled so that request reaches the bearer gate as well.
+// streamableHTTPHandler, wrapped only so that shutdown ends idle listen
+// streams. With a token, Go's built-in "OPTIONS *" reply is disabled so that
+// request reaches the bearer gate as well.
 func (s *Server) newHTTPServer(addr string, useTLS bool) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
@@ -252,14 +257,40 @@ func (s *Server) newHTTPServer(addr string, useTLS bool) *http.Server {
 	} else {
 		protocols.SetUnencryptedHTTP2(true)
 	}
-	return &http.Server{
+	draining, beginDrain := context.WithCancel(context.Background())
+	hs := &http.Server{
 		Addr:                         addr,
-		Handler:                      streamableHTTPHandler(s),
+		Handler:                      endListenStreamsOnShutdown(draining, streamableHTTPHandler(s)),
 		Protocols:                    protocols,
 		ReadHeaderTimeout:            s.effectiveHTTPReadHeaderTimeout(),
 		IdleTimeout:                  s.effectiveHTTPIdleTimeout(),
 		DisableGeneralOptionsHandler: s.httpBearerDigest != nil,
 	}
+	hs.RegisterOnShutdown(beginDrain)
+	return hs
+}
+
+// endListenStreamsOnShutdown ends MCP listen streams when draining is done,
+// which newHTTPServer arranges for the start of http.Server.Shutdown. A
+// client's standalone SSE stream (GET) stays open for the whole session and
+// carries no request of its own, but Shutdown counts it as in-flight work:
+// one attached client would hold every shutdown for the full deadline and
+// turn it into an error. POST requests, which carry tool calls, keep their
+// context and drain.
+//
+// Every GET is a listen stream only while streamableHTTPHandler configures no
+// EventStore. With one, a GET can resume a tool call's response stream, and
+// this would have to tell the two apart.
+func endListenStreamsOnShutdown(draining context.Context, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			defer context.AfterFunc(draining, cancel)()
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func streamableHTTPHandler(s *Server) http.Handler {

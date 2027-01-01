@@ -502,6 +502,143 @@ func TestListenHTTPShutdownDrainsInFlightOnExternalShutdown(t *testing.T) {
 	}
 }
 
+// TestListenHTTPShutdownEndsIdleListenStreams pins that a client's standalone
+// SSE stream does not hold shutdown. Stock MCP clients keep one GET open for
+// the whole session, and http.Server.Shutdown counts it as in-flight work:
+// without endListenStreamsOnShutdown, a shutdown with one client attached
+// waits out the whole deadline and ListenHTTP returns its error. A tool call
+// in flight on the same session must still drain.
+func TestListenHTTPShutdownEndsIdleListenStreams(t *testing.T) {
+	certPath, keyPath, rootPool := writeLoopbackTLSCert(t)
+
+	tests := []struct {
+		name      string
+		useTLS    bool
+		wantProto int
+		client    func() *http.Client
+	}{
+		{"cleartext HTTP/1.1", false, 1, func() *http.Client { return stdlibHTTP1Client(0) }},
+		{"cleartext prior-knowledge HTTP/2", false, 2, func() *http.Client { return stdlibH2CClient(0) }},
+		{"TLS HTTP/2", true, 2, func() *http.Client {
+			var protocols http.Protocols
+			protocols.SetHTTP2(true)
+			return &http.Client{Transport: &http.Transport{
+				Protocols:       &protocols,
+				TLSClientConfig: &tls.Config{RootCAs: rootPool},
+			}}
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestMCPServer(t, "")
+			scheme := "http"
+			if tt.useTLS {
+				srv.tlsCert = certPath
+				srv.tlsKey = keyPath
+				scheme = "https"
+			}
+			// Far longer than the drain below takes, so a held stream shows
+			// as a failure and never as a slow pass.
+			srv.httpShutdownTimeout = 10 * time.Second
+			started := make(chan struct{})
+			release := make(chan struct{})
+			addBlockingTool(srv, "slow-echo", started, release, "drained-ok")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			listenDone := make(chan error, 1)
+			go func() {
+				listenDone <- srv.ListenHTTP(ctx, "127.0.0.1:0")
+			}()
+
+			addr := waitForListenAddr(t, srv, listenDone)
+			endpoint := scheme + "://" + addr + "/mcp"
+
+			client := tt.client()
+			defer client.CloseIdleConnections()
+
+			sessionID := initMCPSession(t, client, endpoint, tt.wantProto)
+
+			// Attach the listen stream. Do returns once the response headers
+			// arrive, so the handler is holding the stream from here on.
+			listenReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, endpoint, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listenReq.Header.Set("Accept", "text/event-stream")
+			listenReq.Header.Set("Mcp-Session-Id", sessionID)
+			listenResp, err := client.Do(listenReq)
+			if err != nil {
+				t.Fatalf("listen stream GET error = %v", err)
+			}
+			defer func() { _ = listenResp.Body.Close() }()
+			if listenResp.StatusCode != http.StatusOK || listenResp.ProtoMajor != tt.wantProto {
+				t.Fatalf("listen stream = (HTTP/%d, %d), want (HTTP/%d, 200)",
+					listenResp.ProtoMajor, listenResp.StatusCode, tt.wantProto)
+			}
+			streamEnded := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard, listenResp.Body)
+				close(streamEnded)
+			}()
+
+			callDone := startToolCall(client, endpoint, sessionID, "slow-echo")
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("in-flight tool call never reached handler")
+			}
+
+			// Before shutdown the stream stays open.
+			select {
+			case <-streamEnded:
+				close(release)
+				t.Fatal("listen stream ended before shutdown began")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			cancel()
+
+			// Shutdown ends the listen stream at once...
+			select {
+			case <-streamEnded:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("listen stream still open 5s after shutdown began")
+			}
+
+			// ...and still waits for the tool call.
+			select {
+			case err := <-listenDone:
+				close(release)
+				t.Fatalf("ListenHTTP returned early (%v) while the tool call was still in flight", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			close(release)
+
+			res := <-callDone
+			if res.err != nil {
+				t.Fatalf("in-flight tool call failed: %v", res.err)
+			}
+			if res.status != http.StatusOK || !strings.Contains(res.body, "drained-ok") {
+				t.Errorf("in-flight response = (%d, %q), want 200 with drained-ok", res.status, res.body)
+			}
+
+			select {
+			case err := <-listenDone:
+				if err != nil {
+					t.Fatalf("ListenHTTP() = %v with a listen stream attached, want nil", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("ListenHTTP did not return after the tool call drained")
+			}
+		})
+	}
+}
+
 func TestListenHTTPShutdownDeadlineExhaustion(t *testing.T) {
 	t.Run("context cancel deadline exceeded", func(t *testing.T) {
 		srv := newTestMCPServer(t, "")
@@ -673,6 +810,63 @@ func TestListenHTTPStartupFailure(t *testing.T) {
 			t.Fatalf("port %s remained bound after ServeTLS failure: %v", addr, err)
 		}
 		_ = rebind.Close()
+	})
+
+	t.Run("closed server", func(t *testing.T) {
+		srv := newTestMCPServer(t, "")
+		if err := srv.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+
+		err := srv.ListenHTTP(t.Context(), "127.0.0.1:0")
+		if err == nil || !strings.Contains(err.Error(), "server is closed") {
+			t.Fatalf("ListenHTTP() on a closed server = %v, want the closed-server refusal", err)
+		}
+
+		srv.mu.RLock()
+		hs, runner, bound := srv.httpServer, srv.httpRunner, srv.httpAddr
+		srv.mu.RUnlock()
+		if hs != nil || runner != nil || bound != "" {
+			t.Fatalf("after refusal: httpServer=%v httpRunner=%v httpAddr=%q, want all unset", hs, runner, bound)
+		}
+	})
+
+	t.Run("second listener on one server", func(t *testing.T) {
+		srv := newTestMCPServer(t, "")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		listenDone := make(chan error, 1)
+		go func() {
+			listenDone <- srv.ListenHTTP(ctx, "127.0.0.1:0")
+		}()
+		addr := waitForListenAddr(t, srv, listenDone)
+
+		err := srv.ListenHTTP(ctx, "127.0.0.1:0")
+		if err == nil || !strings.Contains(err.Error(), "already listening") {
+			t.Fatalf("second ListenHTTP() = %v, want the already-listening refusal", err)
+		}
+
+		// The refusal must leave the first listener registered and serving.
+		srv.mu.RLock()
+		bound := srv.httpAddr
+		srv.mu.RUnlock()
+		if bound != addr {
+			t.Fatalf("httpAddr = %q after the refused second listener, want %q", bound, addr)
+		}
+		client := stdlibHTTP1Client(5 * time.Second)
+		defer client.CloseIdleConnections()
+		initMCPSession(t, client, "http://"+addr+"/mcp", 1)
+
+		cancel()
+		select {
+		case err := <-listenDone:
+			if err != nil {
+				t.Fatalf("first ListenHTTP() = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("first ListenHTTP did not return after cancel")
+		}
 	})
 }
 

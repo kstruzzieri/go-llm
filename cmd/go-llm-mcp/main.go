@@ -1,5 +1,6 @@
 // Command go-llm-mcp runs the go-llm MCP server as a standalone binary.
-// It supports stdio and HTTP/2 (h2c or TLS) transports.
+// It supports stdio and HTTP transports. HTTP serves HTTP/1.1 and HTTP/2,
+// in cleartext on loopback or over TLS.
 package main
 
 import (

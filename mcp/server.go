@@ -1019,17 +1019,14 @@ func (s *Server) StickyRoutes() map[string]provider.StickyRouteInfo {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.RLock()
 	runner := s.httpRunner
-	hs := s.httpServer
 	s.mu.RUnlock()
 
+	// ListenHTTP sets and clears httpServer and httpRunner together, so the
+	// runner is the only way to the HTTP server. Shutting it down any other
+	// way would leave ListenHTTP waiting on the runner forever.
 	var httpErr error
 	if runner != nil {
 		httpErr = runner.shutdown(ctx)
-	} else if hs != nil {
-		httpErr = hs.Shutdown(ctx)
-		if errors.Is(httpErr, http.ErrServerClosed) {
-			httpErr = nil
-		}
 	}
 
 	closeErr := s.close(ctx)

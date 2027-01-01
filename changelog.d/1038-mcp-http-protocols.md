@@ -11,6 +11,9 @@
 
 - Cleartext HTTP/2 connections are no longer hijacked by `h2c.NewHandler`, restoring native HTTP/2 `GOAWAY` and connection draining during shutdown.
 - `mcp.Server.ListenHTTP` and `cmd/go-llm-mcp` now coordinate shutdown completion across both `ctx` cancellation, external `mcp.Server.Shutdown` calls, and `SIGINT`/`SIGTERM`, waiting for in-flight HTTP/1.1 and HTTP/2 requests to finish draining (up to the 30s shutdown deadline) before returning or exiting.
+- Shutdown ends clients' idle listen streams (the standalone SSE `GET`) as it starts, so an attached client does not hold the drain. Only requests in flight are waited for.
+- `ListenHTTP` used to return `nil` whenever `ctx` was canceled. It now returns an error wrapping `context.DeadlineExceeded` if requests are still running at the shutdown deadline, after closing their connections, and `go-llm-mcp` then exits with status 1. It also refuses a closed server and a second concurrent listener, and reports a bind failure as `mcp: listen ...`.
+- `go-llm-mcp -transport stdio` now exits with status 0 on `SIGINT` or `SIGTERM`. It used to log `stdio server error: context canceled` and exit with status 1.
 
 #### Default HTTP header and idle timeouts
 
