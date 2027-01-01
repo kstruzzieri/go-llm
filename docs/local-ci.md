@@ -133,7 +133,7 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 - compiled discovery of `TestHardeningContracts`, followed by a fresh,
   verbose, non-race run of that aggregate with its 500 ms budget enforced
 - the containment inventory check, profile `darwin-host` on macOS and `linux-host` on Linux or in Docker (below)
-- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, and compile smoke)
+- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, compile smoke, and bounded fuzz)
 
 `pre-push` runs:
 
@@ -227,8 +227,8 @@ inverting only the assertion remains a review responsibility.
 
 ### Containment inventory check (#452)
 
-After the aggregate passes, every non-`compile-smoke` mode (`security`, `docs`,
-`pre-push`, and `full`) runs the execution checker for
+After the aggregate passes, every mode other than `compile-smoke` and `fuzz`
+(`security`, `docs`, `pre-push`, and `full`) runs the execution checker for
 `docs/security/containment-inventory.json`.
 `ci-local` selects `darwin-host` on macOS; Linux and Docker retain
 `linux-host`, whose no-skip rule is unchanged:
@@ -495,7 +495,7 @@ Both `CI` and `macOS Compile Smoke` subscribe to `pull_request` activity types
 `[opened, synchronize, reopened, ready_for_review]`. While a pull request
 targeting `develop` is marked **Draft** (`draft=true`), `Classify changed
 paths` lets fast checks (`preflight` lint, format, security contracts,
-cross-platform compile smoke, GoReleaser validation) run while skipping the
+cross-platform compile smoke, bounded fuzz gate, GoReleaser validation) run while skipping the
 three `-race` shards and the `macOS Compile Smoke` Go/test steps. Marking the
 PR ready for review triggers `ready_for_review` and runs the full applicable
 suite. Pull requests targeting `main` and `workflow_dispatch` runs always set

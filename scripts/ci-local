@@ -16,7 +16,7 @@ Modes:
   docs           Run security contracts, containment inventory, and non-race tests.
   compile-smoke  Run only the cross-platform compile-smoke builds and vets.
   fuzz           Run only the bounded fuzz gate (used by GitHub CI and full mode).
-  pre-push       Run the local lint, security, and race-test subset without compile smoke.
+  pre-push       Run the local lint, security, and race-test subset without compile smoke or fuzz.
   full           Run pre-push checks plus compile smoke and bounded fuzz checks.
 
 Environment:
