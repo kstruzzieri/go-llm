@@ -25,6 +25,7 @@ const (
 	maxInterceptionNameBytes = 64
 	maxInterceptionRuleBytes = 64
 	maxToolCallIDBytes       = 128
+	maxSecretSuffixScanBytes = 256
 )
 
 // TelemetrySink is a content-light agent.Observer (+ ToolResultObserver +
@@ -360,17 +361,22 @@ func containsSecret(s string) bool {
 	if len(secretscan.Scan(s)) > 0 {
 		return true
 	}
-	if strings.ContainsRune(s, '_') {
-		// secretscan requires a word boundary before prefixes like sk-; scan
-		// with '_' replaced by space in linear time, and on bounded strings
-		// also scan suffixes after '_' so underscore-bearing tokens such as
-		// "prefix_ghp_..." or "prefix_npm_..." cannot hide behind a prefix.
-		if len(secretscan.Scan(strings.ReplaceAll(s, "_", " "))) > 0 {
+	if strings.ContainsAny(s, "_-") {
+		// secretscan treats '_' and '-' as word bytes for several detectors
+		// (sk-, glpat-, xox*, github_pat_, Bearer, and key=value assignments).
+		// Scan with '_' and '-' separated in linear time, and on bounded strings
+		// also scan suffixes after '_' or '-' so tokens whose own prefix carries
+		// those characters (e.g. "call-sk-...", "call-glpat-...", "call-xoxb-...",
+		// "prefix_github_pat_...") cannot hide behind a delimiter.
+		if strings.ContainsRune(s, '_') && len(secretscan.Scan(strings.ReplaceAll(s, "_", " "))) > 0 {
 			return true
 		}
-		if len(s) <= maxToolCallIDBytes {
+		if strings.ContainsRune(s, '-') && len(secretscan.Scan(strings.ReplaceAll(s, "-", " "))) > 0 {
+			return true
+		}
+		if len(s) <= maxSecretSuffixScanBytes {
 			for i := 0; i < len(s); i++ {
-				if s[i] == '_' && i+1 < len(s) {
+				if (s[i] == '_' || s[i] == '-') && i+1 < len(s) {
 					if len(secretscan.Scan(s[i+1:])) > 0 {
 						return true
 					}
@@ -383,6 +389,17 @@ func containsSecret(s string) bool {
 
 func sanitizeInterceptionID(s string, maxBytes int, fallback string) string {
 	if containsSecret(s) {
+		return "redacted"
+	}
+	// Scan a bounded flattened window past maxBytes so a delimited secret
+	// straddling the truncation boundary (e.g. "prefix_github_pat_..." or
+	// "prefix-sk-..." inside a >maxSecretSuffixScanBytes string) is caught
+	// before truncation shortens it below secretscan's minimum token length.
+	window := flattenAndCap(s, min(maxBytes+maxToolCallIDBytes, maxSecretSuffixScanBytes))
+	if window == "" {
+		return fallback
+	}
+	if containsSecret(window) {
 		return "redacted"
 	}
 	clean := flattenAndCap(s, maxBytes)

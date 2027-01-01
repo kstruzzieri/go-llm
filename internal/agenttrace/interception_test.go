@@ -207,6 +207,10 @@ func TestTelemetrySinkOnInterception_MultipleHooksAndEdgeCases(t *testing.T) {
 func TestTelemetrySinkOnInterception_SanitizesSensitiveValues(t *testing.T) {
 	openAIKey := "sk-" + strings.Repeat("a8Bc7De9", 3)
 	githubKey := "ghp_" + strings.Repeat("Xy92Zk10", 5)
+	githubPAT := "github_pat_" + strings.Repeat("Qr71Mn48", 3)
+	gitlabKey := "glpat-" + strings.Repeat("Kj83Lp29", 3)
+	slackKey := "xoxb-" + strings.Repeat("91827364", 2)
+	assignSecret := "Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7"
 	configuredSecret := "CUSTOM-CFG-SECRET-9876543210"
 	detailSecret := "DETAIL-PAYLOAD-SHOULD-NEVER-APPEAR"
 
@@ -251,8 +255,43 @@ func TestTelemetrySinkOnInterception_SanitizesSensitiveValues(t *testing.T) {
 				Target:      agent.TargetToolCall,
 				ToolCallID:  "prose with spaces\nand newlines " + strings.Repeat("x", 200),
 			},
+			{
+				// Hyphen-prefixed tokens must not hide behind '-' word boundaries.
+				Interceptor: "rule-" + openAIKey,
+				Rule:        "call-" + gitlabKey,
+				Verdict:     agent.VerdictTag,
+				Risk:        15,
+				Target:      agent.TargetToolCall,
+				ToolCallID:  "call-" + openAIKey,
+			},
+			{
+				Interceptor: "custom",
+				Rule:        "call-" + slackKey,
+				Verdict:     agent.VerdictTag,
+				Risk:        15,
+				Target:      agent.TargetToolCall,
+				ToolCallID:  "call-" + gitlabKey,
+			},
+			{
+				Interceptor: "custom",
+				Rule:        "call-token=" + assignSecret,
+				Verdict:     agent.VerdictTag,
+				Risk:        15,
+				Target:      agent.TargetToolCall,
+				ToolCallID:  "call-token=" + assignSecret,
+			},
+			{
+				// Oversized (>maxSecretSuffixScanBytes) unnormalized rule where a
+				// delimited secret straddles the 64-byte truncation boundary.
+				Interceptor: "custom",
+				Rule:        "rule_prefix_1234567890_1234567890_1234567_" + githubPAT + strings.Repeat("z", 260),
+				Verdict:     agent.VerdictTag,
+				Risk:        15,
+				Target:      agent.TargetMessage,
+				ToolCallID:  "call-" + slackKey,
+			},
 		},
-		ToolCallID: openAIKey,
+		ToolCallID: "call-" + openAIKey,
 	})
 
 	// ConfiguredSecrets block must suppress even non-pattern-matched ToolCallIDs.
@@ -279,7 +318,7 @@ func TestTelemetrySinkOnInterception_SanitizesSensitiveValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	for _, secret := range []string{openAIKey, githubKey, configuredSecret, detailSecret} {
+	for _, secret := range []string{openAIKey, githubKey, githubPAT, "github_pat_Qr71", gitlabKey, slackKey, assignSecret, configuredSecret, detailSecret} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("telemetry leaked %q:\n%s", secret, raw)
 		}
@@ -293,6 +332,10 @@ func TestTelemetrySinkOnInterception_SanitizesSensitiveValues(t *testing.T) {
 	first := f0[0].(map[string]any)
 	second := f0[1].(map[string]any)
 	third := f0[2].(map[string]any)
+	fourth := f0[3].(map[string]any)
+	fifth := f0[4].(map[string]any)
+	sixth := f0[5].(map[string]any)
+	seventh := f0[6].(map[string]any)
 	if first["rule"] != "redacted" || first["risk"] != float64(100) {
 		t.Errorf("first finding = %+v, want redacted rule and clamped risk 100", first)
 	}
@@ -307,6 +350,30 @@ func TestTelemetrySinkOnInterception_SanitizesSensitiveValues(t *testing.T) {
 	}
 	if _, hasID := third["tool_call_id"]; hasID {
 		t.Errorf("oversized/whitespace tool_call_id should be omitted: %+v", third)
+	}
+	if fourth["interceptor"] != "redacted" || fourth["rule"] != "redacted" {
+		t.Errorf("fourth finding = %+v, want redacted interceptor and rule", fourth)
+	}
+	if _, hasID := fourth["tool_call_id"]; hasID {
+		t.Errorf("hyphen-prefixed OpenAI tool_call_id should be omitted: %+v", fourth)
+	}
+	if fifth["rule"] != "redacted" {
+		t.Errorf("fifth finding = %+v, want redacted rule", fifth)
+	}
+	if _, hasID := fifth["tool_call_id"]; hasID {
+		t.Errorf("hyphen-prefixed GitLab tool_call_id should be omitted: %+v", fifth)
+	}
+	if sixth["rule"] != "redacted" {
+		t.Errorf("sixth finding = %+v, want redacted rule", sixth)
+	}
+	if _, hasID := sixth["tool_call_id"]; hasID {
+		t.Errorf("hyphen-prefixed assignment tool_call_id should be omitted: %+v", sixth)
+	}
+	if seventh["rule"] != "redacted" {
+		t.Errorf("seventh finding = %+v, want redacted rule", seventh)
+	}
+	if _, hasID := seventh["tool_call_id"]; hasID {
+		t.Errorf("hyphen-prefixed Slack tool_call_id should be omitted: %+v", seventh)
 	}
 	if _, hasID := spans[0]["tool_call_id"]; hasID {
 		t.Errorf("span 0 secret tool_call_id should be omitted: %+v", spans[0])
