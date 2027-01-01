@@ -90,8 +90,10 @@ func agentflowExecutionHistory(root string) (string, error) {
 	return "", nil
 }
 
-// refuseAgentflowExecutionHistory is the one check both fresh entries run, so
-// task mode and -goal cannot drift (#643 S2, S4).
+// refuseAgentflowExecutionHistory is -goal's fresh-entry check. Task mode
+// runs the same two halves (agentflowExecutionHistory, then
+// executionHistoryRefusal) so it can keep the history verdict for #679; the
+// two entries cannot drift (#643 S2, S4).
 func refuseAgentflowExecutionHistory(root, prefix string) error {
 	history, err := agentflowExecutionHistory(root)
 	if err != nil {
@@ -100,6 +102,10 @@ func refuseAgentflowExecutionHistory(root, prefix string) error {
 	if history == "" {
 		return nil
 	}
+	return executionHistoryRefusal(prefix, history)
+}
+
+func executionHistoryRefusal(prefix, history string) error {
 	// prefix is golem's literal and history names golem's own files and a
 	// count, so both are facts.
 	return newIndexRefusal([]string{
