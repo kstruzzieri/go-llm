@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/net/http2"
 )
 
 type countingReader struct {
@@ -111,49 +110,35 @@ func TestLimitMCPHTTPBodyCapsUnknownLengthBodyForDownstream(t *testing.T) {
 	}
 }
 
-func TestLimitMCPH2CBodyCapsUpgradeBeforeH2CBuffersIt(t *testing.T) {
+func TestLimitMCPHTTPBodyCapsObsoleteH2CUpgradeRequests(t *testing.T) {
 	const limit = int64(4)
-	called := false
-	handler := limitMCPH2CBody(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
-	}), &http2.Server{}, limit, nil)
-	body := &countingReader{reader: strings.NewReader(strings.Repeat("x", 100))}
-	req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", struct{ io.Reader }{body})
-	req.Header.Set("Connection", "Upgrade, HTTP2-Settings")
-	req.Header.Set("Upgrade", "h2c")
-	req.Header.Set("HTTP2-Settings", "AAMAAABkAAQAAP__")
-	rec := httptest.NewRecorder()
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		t.Run(method, func(t *testing.T) {
+			var (
+				gotBody string
+				readErr error
+			)
+			handler := limitMCPHTTPBody(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				data, err := io.ReadAll(req.Body)
+				gotBody = string(data)
+				readErr = err
+			}), limit)
+			body := &countingReader{reader: strings.NewReader(strings.Repeat("x", 100))}
+			req := httptest.NewRequest(method, "http://localhost/mcp", struct{ io.Reader }{body})
+			req.Header.Set("Connection", "Upgrade, HTTP2-Settings")
+			req.Header.Set("Upgrade", "h2c")
+			req.Header.Set("HTTP2-Settings", "AAMAAABkAAQAAP__")
+			rec := httptest.NewRecorder()
 
-	handler.ServeHTTP(rec, req)
+			handler.ServeHTTP(rec, req)
 
-	if called {
-		t.Fatal("downstream handler was called after oversized h2c upgrade")
-	}
-	if body.read != int(limit)+1 {
-		t.Fatalf("h2c upgrade read %d body bytes, want bounded probe of %d", body.read, limit+1)
-	}
-}
-
-func TestLimitMCPH2CBodyCapsNonPOSTUpgradeBeforeH2CBuffersIt(t *testing.T) {
-	const limit = int64(4)
-	called := false
-	handler := limitMCPH2CBody(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
-	}), &http2.Server{}, limit, nil)
-	body := &countingReader{reader: strings.NewReader(strings.Repeat("x", 100))}
-	req := httptest.NewRequest(http.MethodGet, "http://localhost/mcp", struct{ io.Reader }{body})
-	req.Header.Set("Connection", "Upgrade, HTTP2-Settings")
-	req.Header.Set("Upgrade", "h2c")
-	req.Header.Set("HTTP2-Settings", "AAMAAABkAAQAAP__")
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
-
-	if called {
-		t.Fatal("downstream handler was called after oversized h2c upgrade")
-	}
-	if body.read != int(limit)+1 {
-		t.Fatalf("h2c upgrade read %d body bytes, want bounded probe of %d", body.read, limit+1)
+			if gotBody != "xxxx" || readErr == nil {
+				t.Fatalf("%s Upgrade: h2c body = %q, err = %v; want capped body and error", method, gotBody, readErr)
+			}
+			if body.read != int(limit)+1 {
+				t.Fatalf("%s Upgrade: h2c read %d body bytes, want bounded probe of %d", method, body.read, limit+1)
+			}
+		})
 	}
 }
 
@@ -168,27 +153,6 @@ func TestLimitMCPHTTPBodyCapsGETRequestBodies(t *testing.T) {
 		body = string(data)
 		err = readErr
 	}), limit)
-	req := httptest.NewRequest(http.MethodGet, "http://localhost/mcp", struct{ io.Reader }{strings.NewReader("SSE")})
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
-
-	if body != "S" || err == nil {
-		t.Fatalf("GET body = %q, error = %v, want capped body and error", body, err)
-	}
-}
-
-func TestLimitMCPH2CBodyCapsOrdinaryGETRequestBodies(t *testing.T) {
-	const limit = int64(1)
-	var (
-		body string
-		err  error
-	)
-	handler := limitMCPH2CBody(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
-		data, readErr := io.ReadAll(req.Body)
-		body = string(data)
-		err = readErr
-	}), &http2.Server{}, limit, nil)
 	req := httptest.NewRequest(http.MethodGet, "http://localhost/mcp", struct{ io.Reader }{strings.NewReader("SSE")})
 	rec := httptest.NewRecorder()
 

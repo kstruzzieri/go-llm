@@ -1,5 +1,6 @@
 // Command go-llm-mcp runs the go-llm MCP server as a standalone binary.
-// It supports stdio and HTTP/2 (h2c or TLS) transports.
+// It supports stdio and HTTP transports. HTTP serves HTTP/1.1 and HTTP/2,
+// in cleartext on loopback or over TLS.
 package main
 
 import (
@@ -138,32 +139,56 @@ func main() {
 		log.Fatalf("failed to create server: %v", createServerErr(err))
 	}
 
-	// Handle shutdown signals.
+	// Handle shutdown signals by cancelling the transport context so ListenHTTP
+	// (or ListenStdio) drains in-flight requests before main tears down stores
+	// and exits.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	stopSignalWatch := make(chan struct{})
+	signalWatchDone := make(chan struct{})
 	go func() {
-		sig := <-sigCh
-		fmt.Fprintf(os.Stderr, "received %s, shutting down...\n", sig)
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer shutdownCancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+		defer close(signalWatchDone)
+		select {
+		case sig := <-sigCh:
+			fmt.Fprintf(os.Stderr, "received %s, shutting down...\n", sig)
+			cancel()
+		case <-stopSignalWatch:
 		}
-		cancel()
 	}()
 
+	var serveErr error
 	switch *transport {
 	case "stdio":
-		if err := srv.ListenStdio(ctx); err != nil {
-			log.Fatalf("stdio server error: %v", err)
+		serveErr = srv.ListenStdio(ctx)
+		if errors.Is(serveErr, context.Canceled) && ctx.Err() != nil {
+			serveErr = nil
 		}
 	case "http":
 		fmt.Fprintf(os.Stderr, "go-llm MCP server listening on %s\n", *addr)
-		if err := srv.ListenHTTP(ctx, *addr); err != nil {
-			log.Fatalf("http server error: %v", err)
-		}
+		serveErr = srv.ListenHTTP(ctx, *addr)
 	default:
+		close(stopSignalWatch)
+		<-signalWatchDone
+		_ = srv.Close()
 		log.Fatalf("unknown transport: %q (use stdio or http)", *transport)
+	}
+
+	close(stopSignalWatch)
+	<-signalWatchDone
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+		if serveErr == nil {
+			serveErr = err
+		}
+	}
+
+	if serveErr != nil {
+		log.Fatalf("%s server error: %v", *transport, serveErr)
 	}
 }
 

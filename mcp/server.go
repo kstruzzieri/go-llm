@@ -103,6 +103,13 @@ type Server struct {
 	httpBearerToken  string
 	httpBearerDigest *[sha256.Size]byte
 
+	// HTTP server timeouts (#1038). Zero values fall back to conservative
+	// defaults in effectiveHTTP*Timeout helpers; negative values fail NewServer.
+	httpTimeoutsSet       bool
+	httpReadHeaderTimeout time.Duration
+	httpIdleTimeout       time.Duration
+	httpShutdownTimeout   time.Duration
+
 	client *ollama.Client
 	// destPolicy is the #477 destination-admission input (WithDestinationPolicy).
 	// The zero value fails closed for remote destinations; standalone MCP
@@ -148,6 +155,8 @@ type Server struct {
 	resolved    map[string]config.ResolvedModel
 
 	httpServer *http.Server
+	httpRunner *httpServerRunner
+	httpAddr   string
 	mcpServer  *gomcp.Server
 }
 
@@ -416,9 +425,12 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		opt(s)
 	}
 
-	// Validate the HTTP bearer token before any config, database or provider
-	// work: an invalid explicit token must never fall back to no authentication.
+	// Validate HTTP options before any config, database or provider work:
+	// an invalid explicit token or negative timeout must fail fast cleanly.
 	if err := s.finalizeHTTPBearer(); err != nil {
+		return nil, err
+	}
+	if err := s.finalizeHTTPTimeouts(); err != nil {
 		return nil, err
 	}
 
@@ -1006,15 +1018,15 @@ func (s *Server) StickyRoutes() map[string]provider.StickyRouteInfo {
 // The ctx deadline bounds how long the HTTP server waits for in-flight requests.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.RLock()
-	hs := s.httpServer
+	runner := s.httpRunner
 	s.mu.RUnlock()
 
+	// ListenHTTP sets and clears httpServer and httpRunner together, so the
+	// runner is the only way to the HTTP server. Shutting it down any other
+	// way would leave ListenHTTP waiting on the runner forever.
 	var httpErr error
-	if hs != nil {
-		httpErr = hs.Shutdown(ctx)
-		if errors.Is(httpErr, http.ErrServerClosed) {
-			httpErr = nil
-		}
+	if runner != nil {
+		httpErr = runner.shutdown(ctx)
 	}
 
 	closeErr := s.close(ctx)

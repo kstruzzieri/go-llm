@@ -186,7 +186,6 @@ Minimal by design:
 
 - `modernc.org/sqlite` — pure Go SQLite driver (no CGo)
 - `golang.org/x/sync` — concurrency primitives (bounded worker pools for indexing)
-- `golang.org/x/net` — h2c HTTP/2 cleartext transport (only imported by `mcp/`)
 - `golang.org/x/term` — VT100 line editor for the Golem REPL prompt (only imported by `cmd/golem/`)
 - `golang.org/x/sys` — build-tagged platform helpers (Linux PTY test support in `cmd/golem/`, Windows directory fsync in `profiles/`)
 - `golang.org/x/text` — Unicode normalization for harness-file path matching (only imported by `agent/interceptor/`)
