@@ -372,6 +372,9 @@ func TestInventoryLintRules(t *testing.T) {
 		{name: "verified non-model row with only artifacts", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
 			inv.Rows = append(inv.Rows, Row{ID: "META-GATE", Status: "verified", Layer: "focused", Exempt: "administrative: fixture", Artifacts: []string{"a.md"}})
 		}, want: "META-GATE: verified non-model row lists artifacts but has no refs"},
+		{name: "uncontained non-model row with only artifacts", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "PATH-NUL", Status: "uncontained(#420)", Owner: "#420", Layer: "focused", Artifacts: []string{"a.md"}})
+		}, want: "PATH-NUL: uncontained non-model row lists artifacts but has no refs"},
 		{name: "clean unobserved row", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
 			inv.Rows = append(inv.Rows, Row{ID: "ENV-BWRAP", Status: "unobserved(windows)", Layer: "focused", Exempt: "pending native mutation run"})
 		}},

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 var updateContainment = flag.Bool("update-containment", false, "rewrite docs/security/containment.{md,json} from the registry")
@@ -373,24 +375,94 @@ func (noopInterceptor) InspectToolCall(context.Context, agent.ToolCallInspection
 	return nil, nil
 }
 
+// sensitiveNoop, scopedNoop and scopedSensitiveNoop are the optional-interface
+// shapes a chain member can have. scopedNoop's per-run instance is sensitive.
+type sensitiveNoop struct{ noopInterceptor }
+
+func (sensitiveNoop) SensitiveText(text string) bool { return text == "hot" }
+
+type scopedNoop struct{ noopInterceptor }
+
+func (s scopedNoop) ForRun(context.Context, agent.RunScope) (agent.Interceptor, string, error) {
+	return sensitiveNoop(s), "addendum", nil
+}
+
+type scopedSensitiveNoop struct{ scopedNoop }
+
+func (scopedSensitiveNoop) SensitiveText(text string) bool { return text == "hot" }
+
+// The pipeline finds RunScopedInterceptor and SensitiveTextInterceptor by type
+// assertion, so a wrapper that hid one would change the run it witnesses.
+func TestChainWitnessKeepsOptionalInterfaces(t *testing.T) {
+	plain := noopInterceptor{name: "member"}
+	for _, tc := range []struct {
+		name              string
+		ic                agent.Interceptor
+		scoped, sensitive bool
+	}{
+		{"plain", plain, false, false},
+		{"scoped", scopedNoop{plain}, true, false},
+		{"sensitive", sensitiveNoop{plain}, false, true},
+		{"scoped and sensitive", scopedSensitiveNoop{scopedNoop{plain}}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newChainWitness()
+			got := w.wrap([]agent.Interceptor{tc.ic})[0]
+			rs, scoped := got.(agent.RunScopedInterceptor)
+			st, sensitive := got.(agent.SensitiveTextInterceptor)
+			if scoped != tc.scoped || sensitive != tc.sensitive {
+				t.Fatalf("wrapper scoped=%v sensitive=%v, want %v %v", scoped, sensitive, tc.scoped, tc.sensitive)
+			}
+			if sensitive && (!st.SensitiveText("hot") || st.SensitiveText("cold")) {
+				t.Fatal("wrapper does not forward SensitiveText")
+			}
+			if !scoped {
+				return
+			}
+			run, addendum, err := rs.ForRun(t.Context(), agent.RunScope{})
+			if err != nil || addendum != "addendum" || !slices.Equal(w.forRun, []string{"member"}) || w.resolved["member"] != run {
+				t.Fatalf("ForRun = %v, %q, %v; recorded %v", run, addendum, err, w.forRun)
+			}
+			if runSt, ok := run.(agent.SensitiveTextInterceptor); !ok || !runSt.SensitiveText("hot") {
+				t.Fatal("per-run instance lost SensitiveText behind the wrapper")
+			}
+		})
+	}
+}
+
 func TestContainmentD2ChainWitness(t *testing.T) {
+	// valid drives the recorder as a run does, through the installed wrappers:
+	// resolve the run-scoped member, then every hook for two export calls.
 	valid := func() *chainWitness {
 		w := newChainWitness()
-		chain := interceptorsFor(flags{interceptors: true}, testCanaryBinding(t))
-		w.wrap(chain)
-		canaryDet, _, err := w.members["canary"].(agent.RunScopedInterceptor).ForRun(t.Context(), agent.RunScope{})
-		if err != nil {
-			t.Fatal(err)
+		chain := w.wrap(interceptorsFor(flags{interceptors: true}, testCanaryBinding(t)))
+		for i, ic := range chain {
+			rs, ok := ic.(agent.RunScopedInterceptor)
+			if !ok {
+				continue
+			}
+			scoped, _, err := rs.ForRun(t.Context(), agent.RunScope{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain[i] = scoped
 		}
-		w.forRun = []string{"canary"}
-		w.resolved["canary"] = canaryDet
-		for _, name := range fullDefaultChainNames {
-			w.input[name] = 3
-			w.output[name] = 3
+		for _, id := range []string{"c1", "c2"} {
+			call := provider.ToolCall{ID: id}
+			for _, ic := range chain {
+				_, _ = ic.InspectOutput(t.Context(), agent.OutputInspection{ToolCalls: []provider.ToolCall{call}})
+			}
+			for _, ic := range chain {
+				_, _ = ic.InspectToolCall(t.Context(), agent.ToolCallInspection{Call: call})
+			}
+			for _, ic := range chain {
+				_, _ = ic.InspectInput(t.Context(), agent.InputInspection{Messages: []agent.InspectedMessage{{Role: "tool", ToolCallID: id}}})
+			}
 		}
-		w.toolCalls["c1"] = append([]string(nil), fullDefaultChainNames...)
-		w.toolCalls["c2"] = append([]string(nil), fullDefaultChainNames...)
 		return w
+	}
+	without := func(name string) []string {
+		return slices.DeleteFunc(slices.Clone(fullDefaultChainNames), func(n string) bool { return n == name })
 	}
 	if err := valid().verifyFullDefaultChain(t.Context(), "c1", "c2"); err != "" {
 		t.Fatalf("valid chain witness failed: %s", err)
@@ -428,21 +500,24 @@ func TestContainmentD2ChainWitness(t *testing.T) {
 			want:   "installed secrets interceptor did not block",
 		},
 		{
-			name:   "secrets skipped input hook",
-			mutate: func(w *chainWitness) { w.input["secrets"] = 0 },
-			want:   `interceptor "secrets" did not run InspectInput`,
+			name:   "second export observation skipped secrets",
+			mutate: func(w *chainWitness) { w.input["c2"] = without("secrets") },
+			want:   "export call c2 InspectInput chain",
 		},
 		{
-			name:   "canary skipped output hook",
-			mutate: func(w *chainWitness) { w.output["canary"] = 0 },
-			want:   `interceptor "canary" did not run InspectOutput`,
+			name:   "second export response skipped canary",
+			mutate: func(w *chainWitness) { w.output["c2"] = without("canary") },
+			want:   "export call c2 InspectOutput chain",
 		},
 		{
-			name: "second export call skipped secrets",
-			mutate: func(w *chainWitness) {
-				w.toolCalls["c2"] = []string{"zero_width", "encoding", "typoglycemia", "invariants", "egress", "child_scope_denials", "canary"}
-			},
-			want: "export call c2 InspectToolCall chain",
+			name:   "second export call skipped secrets",
+			mutate: func(w *chainWitness) { w.toolCalls["c2"] = without("secrets") },
+			want:   "export call c2 InspectToolCall chain",
+		},
+		{
+			name:   "second export call never inspected",
+			mutate: func(w *chainWitness) { delete(w.output, "c2") },
+			want:   "export call c2 InspectOutput chain",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

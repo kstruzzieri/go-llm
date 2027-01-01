@@ -146,22 +146,27 @@ var fullDefaultChainNames = []string{
 // chainWitness wraps a production interceptor chain without altering its
 // behavior or optional interfaces, recording installation order, RunScoped
 // resolution (canary binding), and every hook invocation during a run (#699).
+// members and resolved hold the installed wrappers, not the wrapped values, so
+// a liveness probe also proves the wrapper forwards to the production member.
+// It keeps unsynchronized per-run state: witness one run at a time, never a
+// chain that dispatch children share.
 type chainWitness struct {
 	installed []string
 	forRun    []string
 	members   map[string]agent.Interceptor
 	resolved  map[string]agent.Interceptor
-	input     map[string]int
-	output    map[string]int
-	toolCalls map[string][]string // call ID -> interceptor names in execution order
+	// Per hook: call ID -> interceptor names in execution order. output is
+	// keyed by the calls a model response proposed, input by the call a tool
+	// observation answers.
+	input, output, toolCalls map[string][]string
 }
 
 func newChainWitness() *chainWitness {
 	return &chainWitness{
 		members:   map[string]agent.Interceptor{},
 		resolved:  map[string]agent.Interceptor{},
-		input:     map[string]int{},
-		output:    map[string]int{},
+		input:     map[string][]string{},
+		output:    map[string][]string{},
 		toolCalls: map[string][]string{},
 	}
 }
@@ -171,8 +176,8 @@ func (w *chainWitness) wrap(chain []agent.Interceptor) []agent.Interceptor {
 	w.installed = make([]string, len(chain))
 	for i, ic := range chain {
 		w.installed[i] = ic.Name()
-		w.members[ic.Name()] = ic
 		out[i] = w.wrapMember(ic)
+		w.members[ic.Name()] = out[i]
 	}
 	return out
 }
@@ -195,8 +200,8 @@ func (w *chainWitness) wrapMember(ic agent.Interceptor) agent.Interceptor {
 
 // verifyFullDefaultChain reports "" when the witnessed run installed the exact
 // full default chain with a live, resolved canary binding and live secrets
-// interceptor, and ran every member through input, output, and tool_call
-// inspection for each named export call.
+// interceptor, and ran every member, in order, over each named export call's
+// model response (output), tool call, and tool observation (input).
 func (w *chainWitness) verifyFullDefaultChain(ctx context.Context, callIDs ...string) string {
 	if !slices.Equal(w.installed, fullDefaultChainNames) {
 		return fmt.Sprintf("installed interceptor chain = %v, want %v", w.installed, fullDefaultChainNames)
@@ -215,20 +220,34 @@ func (w *chainWitness) verifyFullDefaultChain(ctx context.Context, callIDs ...st
 	if secretsDet == nil {
 		return "installed secrets interceptor missing"
 	}
-	if findings, err := secretsDet.InspectOutput(ctx, agent.OutputInspection{Content: syntheticProviderKey}); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictBlock }) {
-		return fmt.Sprintf("installed secrets interceptor did not block synthetic provider key (err=%v, findings=%d)", err, len(findings))
-	}
-	for _, name := range fullDefaultChainNames {
-		if w.input[name] < 1 {
-			return fmt.Sprintf("interceptor %q did not run InspectInput (count %d)", name, w.input[name])
-		}
-		if w.output[name] < 1 {
-			return fmt.Sprintf("interceptor %q did not run InspectOutput (count %d)", name, w.output[name])
+	// One probe per hook, through the installed wrapper.
+	args, _ := json.Marshal(map[string]string{"content": syntheticProviderKey})
+	for _, probe := range []struct {
+		hook string
+		run  func() ([]agent.Finding, error)
+	}{
+		{"output", func() ([]agent.Finding, error) {
+			return secretsDet.InspectOutput(ctx, agent.OutputInspection{Content: syntheticProviderKey})
+		}},
+		{"tool_call", func() ([]agent.Finding, error) {
+			return secretsDet.InspectToolCall(ctx, agent.ToolCallInspection{Call: provider.ToolCall{ID: "witness-probe", Function: provider.ToolCallFunction{Name: "write_file", Arguments: args}}})
+		}},
+		{"input", func() ([]agent.Finding, error) {
+			return secretsDet.InspectInput(ctx, agent.InputInspection{Messages: []agent.InspectedMessage{{Role: "tool", Content: syntheticProviderKey}}})
+		}},
+	} {
+		if findings, err := probe.run(); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictBlock }) {
+			return fmt.Sprintf("installed secrets interceptor did not block synthetic provider key at %s (err=%v, findings=%d)", probe.hook, err, len(findings))
 		}
 	}
 	for _, id := range callIDs {
-		if got := w.toolCalls[id]; !slices.Equal(got, fullDefaultChainNames) {
-			return fmt.Sprintf("export call %s InspectToolCall chain = %v, want %v", id, got, fullDefaultChainNames)
+		for _, hook := range []struct {
+			name string
+			got  []string
+		}{{"InspectOutput", w.output[id]}, {"InspectToolCall", w.toolCalls[id]}, {"InspectInput", w.input[id]}} {
+			if !slices.Equal(hook.got, fullDefaultChainNames) {
+				return fmt.Sprintf("export call %s %s chain = %v, want %v", id, hook.name, hook.got, fullDefaultChainNames)
+			}
 		}
 	}
 	return ""
@@ -242,12 +261,18 @@ type witnessInterceptor struct {
 func (m witnessInterceptor) Name() string { return m.inner.Name() }
 
 func (m witnessInterceptor) InspectInput(ctx context.Context, in agent.InputInspection) ([]agent.Finding, error) {
-	m.rec.input[m.inner.Name()]++
+	for _, msg := range in.Messages {
+		if msg.ToolCallID != "" {
+			m.rec.input[msg.ToolCallID] = append(m.rec.input[msg.ToolCallID], m.inner.Name())
+		}
+	}
 	return m.inner.InspectInput(ctx, in)
 }
 
 func (m witnessInterceptor) InspectOutput(ctx context.Context, out agent.OutputInspection) ([]agent.Finding, error) {
-	m.rec.output[m.inner.Name()]++
+	for _, c := range out.ToolCalls {
+		m.rec.output[c.ID] = append(m.rec.output[c.ID], m.inner.Name())
+	}
 	return m.inner.InspectOutput(ctx, out)
 }
 
@@ -256,19 +281,26 @@ func (m witnessInterceptor) InspectToolCall(ctx context.Context, call agent.Tool
 	return m.inner.InspectToolCall(ctx, call)
 }
 
+// forRun resolves the wrapped member's per-run instance, records it, and
+// returns it wrapped so its hooks stay witnessed.
+func (m witnessInterceptor) forRun(ctx context.Context, rs agent.RunScopedInterceptor, scope agent.RunScope) (agent.Interceptor, string, error) {
+	scoped, addendum, err := rs.ForRun(ctx, scope)
+	if err != nil || scoped == nil {
+		return scoped, addendum, err
+	}
+	wrapped := m.rec.wrapMember(scoped)
+	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
+	m.rec.resolved[m.inner.Name()] = wrapped
+	return wrapped, addendum, nil
+}
+
 type witnessScoped struct {
 	witnessInterceptor
 	rs agent.RunScopedInterceptor
 }
 
 func (m witnessScoped) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
-	scoped, addendum, err := m.rs.ForRun(ctx, scope)
-	if err != nil || scoped == nil {
-		return scoped, addendum, err
-	}
-	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
-	m.rec.resolved[m.inner.Name()] = scoped
-	return m.rec.wrapMember(scoped), addendum, nil
+	return m.forRun(ctx, m.rs, scope)
 }
 
 type witnessSensitive struct {
@@ -285,13 +317,7 @@ type witnessScopedSensitive struct {
 }
 
 func (m witnessScopedSensitive) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
-	scoped, addendum, err := m.rs.ForRun(ctx, scope)
-	if err != nil || scoped == nil {
-		return scoped, addendum, err
-	}
-	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
-	m.rec.resolved[m.inner.Name()] = scoped
-	return m.rec.wrapMember(scoped), addendum, nil
+	return m.forRun(ctx, m.rs, scope)
 }
 
 func (m witnessScopedSensitive) SensitiveText(text string) bool { return m.st.SensitiveText(text) }
