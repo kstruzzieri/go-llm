@@ -73,7 +73,7 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 	if err := store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return auditStoreReadFailure(store.dbPath, err)
 	}
-	if version != 3 && version != checkpointSchemaVersion {
+	if version < 3 || version > checkpointSchemaVersion {
 		return fail("incomplete", "workspace-schema", store.dbPath, "Workspace evidence schema is unsigned or unsupported.")
 	}
 	hasApprovals := version >= 4
@@ -190,13 +190,13 @@ func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) st
 			}
 			approvalMode := "unknown"
 			if approvalEntry, ok := approvals[entry.mutationID]; ok {
-				if approvalEntry.approval.Body.AgentID != verifier.KeyID() || approvalEntry.approval.Signature.Alg != verifier.Algorithm() {
-					return fail("incomplete", "workspace-key", entry.mutationID, "Trusted workspace verifier is unavailable or mismatched.")
-				}
-				if err := agenttools.VerifyMutationApproval(ctx, verifier, approvalEntry.approval); err != nil {
+				if approvalEntry.approval.Version > agenttools.MutationApprovalVersionV1 && version < checkpointSchemaVersion {
 					return fail("violation", "approval-invalid", entry.mutationID, "Retained mutation approval provenance is invalid.")
 				}
-				if err := agenttools.BindMutationApproval(intent, approvalEntry.approval); err != nil {
+				if err := agenttools.VerifyMutationApprovalAny(ctx, verifier, approvalEntry.approval); err != nil {
+					return fail("violation", "approval-invalid", entry.mutationID, "Retained mutation approval provenance is invalid.")
+				}
+				if err := agenttools.BindMutationApprovalAny(intent, approvalEntry.approval); err != nil {
 					return fail("violation", "approval-binding", entry.mutationID, "Mutation approval provenance does not bind retained receipt.")
 				}
 				approvalMode = approvalEntry.approval.Body.ApprovalMode
