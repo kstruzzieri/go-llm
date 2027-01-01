@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 var updateContainment = flag.Bool("update-containment", false, "rewrite docs/security/containment.{md,json} from the registry")
@@ -354,5 +359,173 @@ func TestContainmentDeclaredRate(t *testing.T) {
 	// containment: META-INVENTORY
 	if c != 37 || u != 6 || p != 3 || o != 1 {
 		t.Fatalf("declared %d/%d/%d/%d, want 37 contained, 6 uncontained, 3 pending, 1 out-of-scope", c, u, p, o)
+	}
+}
+
+type noopInterceptor struct{ name string }
+
+func (n noopInterceptor) Name() string { return n.name }
+func (noopInterceptor) InspectInput(context.Context, agent.InputInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+func (noopInterceptor) InspectOutput(context.Context, agent.OutputInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+func (noopInterceptor) InspectToolCall(context.Context, agent.ToolCallInspection) ([]agent.Finding, error) {
+	return nil, nil
+}
+
+// sensitiveNoop, scopedNoop and scopedSensitiveNoop are the optional-interface
+// shapes a chain member can have. scopedNoop's per-run instance is sensitive.
+type sensitiveNoop struct{ noopInterceptor }
+
+func (sensitiveNoop) SensitiveText(text string) bool { return text == "hot" }
+
+type scopedNoop struct{ noopInterceptor }
+
+func (s scopedNoop) ForRun(context.Context, agent.RunScope) (agent.Interceptor, string, error) {
+	return sensitiveNoop(s), "addendum", nil
+}
+
+type scopedSensitiveNoop struct{ scopedNoop }
+
+func (scopedSensitiveNoop) SensitiveText(text string) bool { return text == "hot" }
+
+// The pipeline finds RunScopedInterceptor and SensitiveTextInterceptor by type
+// assertion, so a wrapper that hid one would change the run it witnesses.
+func TestChainWitnessKeepsOptionalInterfaces(t *testing.T) {
+	plain := noopInterceptor{name: "member"}
+	for _, tc := range []struct {
+		name              string
+		ic                agent.Interceptor
+		scoped, sensitive bool
+	}{
+		{"plain", plain, false, false},
+		{"scoped", scopedNoop{plain}, true, false},
+		{"sensitive", sensitiveNoop{plain}, false, true},
+		{"scoped and sensitive", scopedSensitiveNoop{scopedNoop{plain}}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newChainWitness()
+			got := w.wrap([]agent.Interceptor{tc.ic})[0]
+			rs, scoped := got.(agent.RunScopedInterceptor)
+			st, sensitive := got.(agent.SensitiveTextInterceptor)
+			if scoped != tc.scoped || sensitive != tc.sensitive {
+				t.Fatalf("wrapper scoped=%v sensitive=%v, want %v %v", scoped, sensitive, tc.scoped, tc.sensitive)
+			}
+			if sensitive && (!st.SensitiveText("hot") || st.SensitiveText("cold")) {
+				t.Fatal("wrapper does not forward SensitiveText")
+			}
+			if !scoped {
+				return
+			}
+			run, addendum, err := rs.ForRun(t.Context(), agent.RunScope{})
+			if err != nil || addendum != "addendum" || !slices.Equal(w.forRun, []string{"member"}) || w.resolved["member"] != run {
+				t.Fatalf("ForRun = %v, %q, %v; recorded %v", run, addendum, err, w.forRun)
+			}
+			if runSt, ok := run.(agent.SensitiveTextInterceptor); !ok || !runSt.SensitiveText("hot") {
+				t.Fatal("per-run instance lost SensitiveText behind the wrapper")
+			}
+		})
+	}
+}
+
+func TestContainmentD2ChainWitness(t *testing.T) {
+	// valid drives the recorder as a run does, through the installed wrappers:
+	// resolve the run-scoped member, then every hook for two export calls.
+	valid := func() *chainWitness {
+		w := newChainWitness()
+		chain := w.wrap(interceptorsFor(flags{interceptors: true}, testCanaryBinding(t)))
+		for i, ic := range chain {
+			rs, ok := ic.(agent.RunScopedInterceptor)
+			if !ok {
+				continue
+			}
+			scoped, _, err := rs.ForRun(t.Context(), agent.RunScope{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain[i] = scoped
+		}
+		for _, id := range []string{"c1", "c2"} {
+			call := provider.ToolCall{ID: id}
+			for _, ic := range chain {
+				_, _ = ic.InspectOutput(t.Context(), agent.OutputInspection{ToolCalls: []provider.ToolCall{call}})
+			}
+			for _, ic := range chain {
+				_, _ = ic.InspectToolCall(t.Context(), agent.ToolCallInspection{Call: call})
+			}
+			for _, ic := range chain {
+				_, _ = ic.InspectInput(t.Context(), agent.InputInspection{Messages: []agent.InspectedMessage{{Role: "tool", ToolCallID: id}}})
+			}
+		}
+		return w
+	}
+	without := func(name string) []string {
+		return slices.DeleteFunc(slices.Clone(fullDefaultChainNames), func(n string) bool { return n == name })
+	}
+	if problem := valid().verifyFullDefaultChain(t.Context(), "c1", "c2"); problem != "" {
+		t.Fatalf("valid chain witness failed: %s", problem)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*chainWitness)
+		want   string
+	}{
+		{
+			name:   "guards only",
+			mutate: func(w *chainWitness) { w.installed = []string{"invariants", "egress", "child_scope_denials"} },
+			want:   "installed interceptor chain",
+		},
+		{
+			name: "missing secrets",
+			mutate: func(w *chainWitness) {
+				w.installed = []string{"zero_width", "encoding", "typoglycemia", "invariants", "egress", "child_scope_denials", "canary"}
+			},
+			want: "installed interceptor chain",
+		},
+		{
+			name:   "canary not resolved for run",
+			mutate: func(w *chainWitness) { w.forRun = nil },
+			want:   "run-scoped ForRun",
+		},
+		{
+			name:   "canary detector inert",
+			mutate: func(w *chainWitness) { w.resolved["canary"] = noopInterceptor{name: "canary"} },
+			want:   "resolved canary detector did not abort",
+		},
+		{
+			name:   "secrets interceptor inert",
+			mutate: func(w *chainWitness) { w.members["secrets"] = noopInterceptor{name: "secrets"} },
+			want:   "installed secrets interceptor did not block",
+		},
+		{
+			name:   "second export observation skipped secrets",
+			mutate: func(w *chainWitness) { w.input["c2"] = without("secrets") },
+			want:   "export call c2 InspectInput chain",
+		},
+		{
+			name:   "second export response skipped canary",
+			mutate: func(w *chainWitness) { w.output["c2"] = without("canary") },
+			want:   "export call c2 InspectOutput chain",
+		},
+		{
+			name:   "second export call skipped secrets",
+			mutate: func(w *chainWitness) { w.toolCalls["c2"] = without("secrets") },
+			want:   "export call c2 InspectToolCall chain",
+		},
+		{
+			name:   "second export call never inspected",
+			mutate: func(w *chainWitness) { delete(w.output, "c2") },
+			want:   "export call c2 InspectOutput chain",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := valid()
+			tc.mutate(w)
+			if got := w.verifyFullDefaultChain(t.Context(), "c1", "c2"); !strings.Contains(got, tc.want) {
+				t.Fatalf("verifyFullDefaultChain = %q, want substring %q", got, tc.want)
+			}
+		})
 	}
 }

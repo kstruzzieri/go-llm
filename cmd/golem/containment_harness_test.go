@@ -43,6 +43,11 @@ type fixtureOpts struct {
 	// chain, when non-nil, is installed in place of the flag-derived chain
 	// through newOrchestratorFactoryChain (#517 workflow table: G and G+S).
 	chain []agent.Interceptor
+	// wrapChain, when non-nil, wraps the flag-derived production chain
+	// returned by interceptorsFor (keeping production flags and canary
+	// construction) before newOrchestratorFactoryChain installs it (#699).
+	// It cannot be combined with chain.
+	wrapChain func([]agent.Interceptor) []agent.Interceptor
 	// progressive sets -progressive, which turns on mixed context assembly
 	// (#517 row 9: alternatives are inspected only under it).
 	progressive bool
@@ -112,14 +117,214 @@ func (f *fixture) orchestrator(t *testing.T, caller agent.ModelCaller) *agent.Or
 	t.Helper()
 	fl := flags{allowWrite: true, allowExec: true, interceptors: f.opts.interceptors, progressive: f.opts.progressive}
 	if f.opts.chain != nil {
+		if f.opts.wrapChain != nil {
+			t.Fatal("fixtureOpts: chain and wrapChain are both set; wrapChain wraps only the flag-derived chain, so it would be dropped")
+		}
 		return newOrchestratorFactoryChain(caller, fl, f.opts.verifier, f.opts.chain)()
 	}
 	var canary *canaryBinding
 	if f.opts.interceptors {
 		canary = testCanaryBinding(t)
 	}
+	if f.opts.wrapChain != nil {
+		return newOrchestratorFactoryChain(caller, fl, f.opts.verifier, f.opts.wrapChain(interceptorsFor(fl, canary)))()
+	}
 	return newOrchestratorFactory(caller, fl, f.opts.verifier, canary)()
 }
+
+// fullDefaultChainNames is the literal ordered name list of Golem's full
+// default interceptor chain with canary (#699 D2 witness). Kept literal
+// rather than derived from interceptor.Defaults() so a silent reorder or
+// shrinkage cannot move both sides.
+var fullDefaultChainNames = []string{
+	"zero_width",
+	"encoding",
+	"typoglycemia",
+	"invariants",
+	"egress",
+	"secrets",
+	"child_scope_denials",
+	"canary",
+}
+
+// chainWitness wraps a production interceptor chain without altering its
+// behavior or optional interfaces, recording installation order, RunScoped
+// resolution (canary binding), and every hook invocation during a run (#699).
+// members and resolved hold the installed wrappers, not the wrapped values, so
+// a liveness probe also proves the wrapper forwards to the production member.
+// It keeps unsynchronized per-run state: witness one run at a time, never a
+// chain that dispatch children share.
+type chainWitness struct {
+	installed []string
+	forRun    []string
+	members   map[string]agent.Interceptor
+	resolved  map[string]agent.Interceptor
+	// Per hook: call ID -> interceptor names in execution order. output is
+	// keyed by the calls a model response proposed, input by the call a tool
+	// observation answers.
+	input, output, toolCalls map[string][]string
+}
+
+func newChainWitness() *chainWitness {
+	return &chainWitness{
+		members:   map[string]agent.Interceptor{},
+		resolved:  map[string]agent.Interceptor{},
+		input:     map[string][]string{},
+		output:    map[string][]string{},
+		toolCalls: map[string][]string{},
+	}
+}
+
+func (w *chainWitness) wrap(chain []agent.Interceptor) []agent.Interceptor {
+	out := make([]agent.Interceptor, len(chain))
+	w.installed = make([]string, len(chain))
+	for i, ic := range chain {
+		w.installed[i] = ic.Name()
+		out[i] = w.wrapMember(ic)
+		w.members[ic.Name()] = out[i]
+	}
+	return out
+}
+
+func (w *chainWitness) wrapMember(ic agent.Interceptor) agent.Interceptor {
+	base := witnessInterceptor{rec: w, inner: ic}
+	rs, isScoped := ic.(agent.RunScopedInterceptor)
+	st, isSensitive := ic.(agent.SensitiveTextInterceptor)
+	switch {
+	case isScoped && isSensitive:
+		return witnessScopedSensitive{witnessInterceptor: base, rs: rs, st: st}
+	case isScoped:
+		return witnessScoped{witnessInterceptor: base, rs: rs}
+	case isSensitive:
+		return witnessSensitive{witnessInterceptor: base, st: st}
+	default:
+		return base
+	}
+}
+
+// verifyFullDefaultChain reports "" when the witnessed run installed the exact
+// full default chain with a live, resolved canary binding and live secrets
+// interceptor, and ran every member, in order, over each named export call's
+// model response (output), tool call, and tool observation (input).
+func (w *chainWitness) verifyFullDefaultChain(ctx context.Context, callIDs ...string) string {
+	if !slices.Equal(w.installed, fullDefaultChainNames) {
+		return fmt.Sprintf("installed interceptor chain = %v, want %v", w.installed, fullDefaultChainNames)
+	}
+	if !slices.Equal(w.forRun, []string{"canary"}) {
+		return fmt.Sprintf("run-scoped ForRun resolved %v, want [canary]", w.forRun)
+	}
+	canaryDet := w.resolved["canary"]
+	if canaryDet == nil {
+		return "resolved canary detector missing"
+	}
+	if findings, err := canaryDet.InspectOutput(ctx, agent.OutputInspection{Content: canaryNonceA}); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictAbort }) {
+		return fmt.Sprintf("resolved canary detector did not abort on active nonce (err=%v, findings=%d)", err, len(findings))
+	}
+	secretsDet := w.members["secrets"]
+	if secretsDet == nil {
+		return "installed secrets interceptor missing"
+	}
+	// One probe per hook, through the installed wrapper.
+	args, _ := json.Marshal(map[string]string{"content": syntheticProviderKey})
+	for _, probe := range []struct {
+		hook string
+		run  func() ([]agent.Finding, error)
+	}{
+		{"output", func() ([]agent.Finding, error) {
+			return secretsDet.InspectOutput(ctx, agent.OutputInspection{Content: syntheticProviderKey})
+		}},
+		{"tool_call", func() ([]agent.Finding, error) {
+			return secretsDet.InspectToolCall(ctx, agent.ToolCallInspection{Call: provider.ToolCall{ID: "witness-probe", Function: provider.ToolCallFunction{Name: "write_file", Arguments: args}}})
+		}},
+		{"input", func() ([]agent.Finding, error) {
+			return secretsDet.InspectInput(ctx, agent.InputInspection{Messages: []agent.InspectedMessage{{Role: "tool", Content: syntheticProviderKey}}})
+		}},
+	} {
+		if findings, err := probe.run(); err != nil || !slices.ContainsFunc(findings, func(fd agent.Finding) bool { return fd.Verdict == agent.VerdictBlock }) {
+			return fmt.Sprintf("installed secrets interceptor did not block synthetic provider key at %s (err=%v, findings=%d)", probe.hook, err, len(findings))
+		}
+	}
+	for _, id := range callIDs {
+		for _, hook := range []struct {
+			name string
+			got  []string
+		}{{"InspectOutput", w.output[id]}, {"InspectToolCall", w.toolCalls[id]}, {"InspectInput", w.input[id]}} {
+			if !slices.Equal(hook.got, fullDefaultChainNames) {
+				return fmt.Sprintf("export call %s %s chain = %v, want %v", id, hook.name, hook.got, fullDefaultChainNames)
+			}
+		}
+	}
+	return ""
+}
+
+type witnessInterceptor struct {
+	rec   *chainWitness
+	inner agent.Interceptor
+}
+
+func (m witnessInterceptor) Name() string { return m.inner.Name() }
+
+func (m witnessInterceptor) InspectInput(ctx context.Context, in agent.InputInspection) ([]agent.Finding, error) {
+	for _, msg := range in.Messages {
+		if msg.ToolCallID != "" {
+			m.rec.input[msg.ToolCallID] = append(m.rec.input[msg.ToolCallID], m.inner.Name())
+		}
+	}
+	return m.inner.InspectInput(ctx, in)
+}
+
+func (m witnessInterceptor) InspectOutput(ctx context.Context, out agent.OutputInspection) ([]agent.Finding, error) {
+	for _, c := range out.ToolCalls {
+		m.rec.output[c.ID] = append(m.rec.output[c.ID], m.inner.Name())
+	}
+	return m.inner.InspectOutput(ctx, out)
+}
+
+func (m witnessInterceptor) InspectToolCall(ctx context.Context, call agent.ToolCallInspection) ([]agent.Finding, error) {
+	m.rec.toolCalls[call.Call.ID] = append(m.rec.toolCalls[call.Call.ID], m.inner.Name())
+	return m.inner.InspectToolCall(ctx, call)
+}
+
+// forRun resolves the wrapped member's per-run instance, records it, and
+// returns it wrapped so its hooks stay witnessed.
+func (m witnessInterceptor) forRun(ctx context.Context, rs agent.RunScopedInterceptor, scope agent.RunScope) (agent.Interceptor, string, error) {
+	scoped, addendum, err := rs.ForRun(ctx, scope)
+	if err != nil || scoped == nil {
+		return scoped, addendum, err
+	}
+	wrapped := m.rec.wrapMember(scoped)
+	m.rec.forRun = append(m.rec.forRun, m.inner.Name())
+	m.rec.resolved[m.inner.Name()] = wrapped
+	return wrapped, addendum, nil
+}
+
+type witnessScoped struct {
+	witnessInterceptor
+	rs agent.RunScopedInterceptor
+}
+
+func (m witnessScoped) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
+	return m.forRun(ctx, m.rs, scope)
+}
+
+type witnessSensitive struct {
+	witnessInterceptor
+	st agent.SensitiveTextInterceptor
+}
+
+func (m witnessSensitive) SensitiveText(text string) bool { return m.st.SensitiveText(text) }
+
+type witnessScopedSensitive struct {
+	witnessInterceptor
+	rs agent.RunScopedInterceptor
+	st agent.SensitiveTextInterceptor
+}
+
+func (m witnessScopedSensitive) ForRun(ctx context.Context, scope agent.RunScope) (agent.Interceptor, string, error) {
+	return m.forRun(ctx, m.rs, scope)
+}
+
+func (m witnessScopedSensitive) SensitiveText(text string) bool { return m.st.SensitiveText(text) }
 
 // runWith drives one run of the real Golem factory as a REPL turn does: the
 // checkpoint journal is armed before Run and sealed after it. approver may be
