@@ -72,7 +72,8 @@ func summarizeReceipts(ledger ReceiptLedger) (headline, tone, summary string) {
 			"A nonempty -wal or -journal file is present; close active Golem sessions cleanly and refresh."
 	case LedgerStateSchemaUnsupported:
 		return "Unsupported ledger schema", "warn",
-			"Current workspace checkpoints database schema is unsigned or unsupported (requires schema v3)."
+			fmt.Sprintf("Current workspace checkpoints database schema is unsigned or unsupported (supports schema v%d-v%d).",
+				minSupportedCheckpointSchemaVersion, maxSupportedCheckpointSchemaVersion)
 	case LedgerStateChanged:
 		return "Ledger changed during verification", "warn",
 			"The workspace checkpoints store changed while being verified; refresh once writes stop."
