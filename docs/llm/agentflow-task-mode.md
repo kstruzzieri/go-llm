@@ -746,7 +746,11 @@ For an external plan, the task driver order is:
    other `.agent` mutation.
 3. When a review manifest is present, probe review ingestion; then initialize,
    record evidence, lock the plan, and materialize that exact
-   recommendation once through AgentFlow.
+   recommendation once through AgentFlow. A same-plan `-review-manifest`
+   round over retained execution history differs: in step 2 it checks the
+   route against the existing `.agent/workflow.contract.json` before printing
+   it, and it does not materialize the route again (see
+   [Re-running a plan](#re-running-a-plan)).
 4. Initialize execution, run plan steps and declared gates, and print the same
    route again immediately before review-manifest ingestion.
 5. Golem picks each step with `next-step --explain`. When AgentFlow reports
@@ -811,9 +815,11 @@ supersede (see [Timed-out gates](#timed-out-gates)). The condition is
 "same plan plus a manifest", not "the run finished": over an unfinished run the
 same command first runs the remaining steps, as `-review-manifest` documents.
 Repeat the original `-task-brief`, `-workflow-profile` and `-workflow-reason`,
-or `-workflow-handoff`, on that run: without a handoff Golem materializes the
-workflow route from those flags again, so changed flags would replace the proof
-policy under the finished work. The relock restamps `locked_at`, so a verified
+or `-workflow-handoff`, on that run: over retained execution history Golem
+verifies that the candidate route matches the existing
+`.agent/workflow.contract.json` in full before any AgentFlow mutation and skips
+re-materializing it, failing closed if the existing contract is missing,
+malformed, or does not match. The relock restamps `locked_at`, so a verified
 proof becomes `proof_stale` until the round's `finish-run` rebuilds it; if the
 round stops before that, run it again. A review manifest with a different plan
 is refused, with a note that the plan must match. A locked plan with no execution contract, which is
