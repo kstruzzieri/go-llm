@@ -464,8 +464,8 @@ func TestContainmentD2ChainWitness(t *testing.T) {
 	without := func(name string) []string {
 		return slices.DeleteFunc(slices.Clone(fullDefaultChainNames), func(n string) bool { return n == name })
 	}
-	if err := valid().verifyFullDefaultChain(t.Context(), "c1", "c2"); err != "" {
-		t.Fatalf("valid chain witness failed: %s", err)
+	if problem := valid().verifyFullDefaultChain(t.Context(), "c1", "c2"); problem != "" {
+		t.Fatalf("valid chain witness failed: %s", problem)
 	}
 	for _, tc := range []struct {
 		name   string

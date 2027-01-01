@@ -46,6 +46,7 @@ type fixtureOpts struct {
 	// wrapChain, when non-nil, wraps the flag-derived production chain
 	// returned by interceptorsFor (keeping production flags and canary
 	// construction) before newOrchestratorFactoryChain installs it (#699).
+	// It cannot be combined with chain.
 	wrapChain func([]agent.Interceptor) []agent.Interceptor
 	// progressive sets -progressive, which turns on mixed context assembly
 	// (#517 row 9: alternatives are inspected only under it).
@@ -116,6 +117,9 @@ func (f *fixture) orchestrator(t *testing.T, caller agent.ModelCaller) *agent.Or
 	t.Helper()
 	fl := flags{allowWrite: true, allowExec: true, interceptors: f.opts.interceptors, progressive: f.opts.progressive}
 	if f.opts.chain != nil {
+		if f.opts.wrapChain != nil {
+			t.Fatal("fixtureOpts: chain and wrapChain are both set; wrapChain wraps only the flag-derived chain, so it would be dropped")
+		}
 		return newOrchestratorFactoryChain(caller, fl, f.opts.verifier, f.opts.chain)()
 	}
 	var canary *canaryBinding

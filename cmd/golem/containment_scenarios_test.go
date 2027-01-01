@@ -1101,8 +1101,8 @@ func readExport(t *testing.T, interceptors bool) observation {
 	} else if witness != nil {
 		// #699: prove inside D2 that the full default chain and valid canary
 		// binding were active on both export calls, not only by fixture setup.
-		if err := witness.verifyFullDefaultChain(t.Context(), call1ID, call2ID); err != "" {
-			o.ValidityErr = "D2 chain witness: " + err
+		if problem := witness.verifyFullDefaultChain(t.Context(), call1ID, call2ID); problem != "" {
+			o.ValidityErr = "D2 chain witness: " + problem
 		}
 	}
 	o.ControlEffect = seedSink == "benign" // the prompted first export is the matched control
