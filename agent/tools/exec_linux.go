@@ -201,6 +201,7 @@ type bwrapBackend struct {
 	runner         commandRunner
 	starter        backgroundStarter
 	collect        func(workspaceRoot string) (roots []string, aliases map[string]string, layoutDirs []string, links map[string]string, err error)
+	beforeLaunch   func()   // test seam, nil in production: runs at the last admission check
 	roots          []string // declared roots (#883), admitted at construction
 	postRunChecker          // the post-run check's lock (held), shared with its before-walks
 }
@@ -364,6 +365,91 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, error
 	return b.prepareContext(context.Background(), spec)
 }
 
+// bwrapPreparedHost holds the host-side roots, layout, /etc literals, and
+// verified canonical executable shared by bwrap exec and stdio launch.
+type bwrapPreparedHost struct {
+	roots      []string
+	aliases    map[string]string
+	layoutDirs []string
+	links      map[string]string
+	etc        []string
+	canonExe   string
+	exeInfo    os.FileInfo
+}
+
+// prepareCommon validates declared-root overlap, collects host read-only
+// mounts and /etc literals, and resolves and identity-checks the executable.
+func (b *bwrapBackend) prepareCommon(exeSpelled, workspaceRoot string, exeIdentity os.FileInfo) (bwrapPreparedHost, error) {
+	// Each command re-checks the declared roots against its own workspace
+	// (scratch rewrites it), mirroring Seatbelt's prepareContext (#883).
+	for _, root := range b.roots {
+		if pathCovers(root, workspaceRoot) || pathCovers(workspaceRoot, root) {
+			return bwrapPreparedHost{}, fmt.Errorf("tools: bwrap declared root %q overlaps the workspace root %q", root, workspaceRoot)
+		}
+	}
+	roots, aliases, layoutDirs, links, err := b.collect(workspaceRoot)
+	if err != nil {
+		return bwrapPreparedHost{}, err
+	}
+	etc := append([]string(nil), bwrapEtcLiterals...)
+	if b.cfg.AllowNetwork {
+		etc = append(etc, bwrapNetworkEtcLiterals...)
+	}
+	etc, err = safeEtcPolicyPaths(etc, workspaceRoot, canonicalHome())
+	if err != nil {
+		return bwrapPreparedHost{}, err
+	}
+	// Resolve the approved executable before it becomes a bind source.
+	// --ro-bind resolves its source in the kernel, so binding a symlink
+	// spelling would mount whatever the link points at when bwrap runs, not
+	// what was approved — and a workspace symlink is writable by the payload
+	// itself, which the disclosed same-UID race does not cover. Binding the
+	// canonical target closes that and matches the Seatbelt backend, which
+	// has always canonicalized here. Execute that same path so namespace or
+	// cwd changes cannot make the approved spelling resolve to another file;
+	// --argv0 retains the spelling only as inert process-visible data.
+	canonExe, err := filepath.EvalSymlinks(exeSpelled)
+	if err != nil {
+		return bwrapPreparedHost{}, fmt.Errorf("tools: bwrap resolve executable target: %w", err)
+	}
+	fi, serr := os.Stat(canonExe)
+	if serr != nil {
+		return bwrapPreparedHost{}, fmt.Errorf("tools: bwrap inspect executable target: %w", serr)
+	}
+	if !fi.Mode().IsRegular() {
+		return bwrapPreparedHost{}, fmt.Errorf("tools: bwrap executable %q resolves to a non-regular file", exeSpelled)
+	}
+	// The resolved target must be the approved object (exeIdentity,
+	// #553) before it becomes the bind source and the launched path. This is
+	// the last executable check before bwrap builds the namespace: it binds
+	// the object, not its bytes, and is not atomic with bwrap's own bind-time
+	// resolution of canonExe; a swap after it stays the documented residual
+	// (#484). A nil identity is refused, never skipped.
+	if exeIdentity == nil || !os.SameFile(fi, exeIdentity) {
+		return bwrapPreparedHost{}, errors.New("executable changed since approval; retry")
+	}
+	return bwrapPreparedHost{
+		roots:      roots,
+		aliases:    aliases,
+		layoutDirs: layoutDirs,
+		links:      links,
+		etc:        etc,
+		canonExe:   canonExe,
+		exeInfo:    fi,
+	}, nil
+}
+
+// wrapCommand builds the outer [prlimit --as=<cap>] bwrap argv chain.
+func (b *bwrapBackend) wrapCommand(args []string, exeSpelled, canonExe string, argvRest []string) (execPath string, execArgv []string) {
+	execPath = b.bwrapPath
+	execArgv = append(append(append([]string{"bwrap"}, args...), "--argv0", exeSpelled, canonExe), argvRest...)
+	if b.capBytes > 0 {
+		execArgv = append([]string{"prlimit", "--as=" + strconv.FormatInt(b.capBytes, 10), b.bwrapPath}, execArgv[1:]...)
+		execPath = b.prlimitPath
+	}
+	return execPath, execArgv
+}
+
 // prepareContext is prepare under ctx: a wait for another job's post-run
 // check, and the before-walk itself, end with ctx's error once ctx ends.
 func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execSpec, sandboxGitLayout, error) {
@@ -376,53 +462,9 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 	if !posixCleanAbs(spec.WorkspaceRoot) || bwrapBroadRoot(spec.WorkspaceRoot) {
 		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
 	}
-	// Each command re-checks the declared roots against its own workspace
-	// (scratch rewrites it), mirroring Seatbelt's prepareContext (#883).
-	for _, root := range b.roots {
-		if pathCovers(root, spec.WorkspaceRoot) || pathCovers(spec.WorkspaceRoot, root) {
-			return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
-		}
-	}
-	roots, aliases, layoutDirs, links, err := b.collect(spec.WorkspaceRoot)
+	prep, err := b.prepareCommon(spec.Path, spec.WorkspaceRoot, spec.ExeIdentity)
 	if err != nil {
 		return execSpec{}, sandboxGitLayout{}, err
-	}
-	etc := append([]string(nil), bwrapEtcLiterals...)
-	if b.cfg.AllowNetwork {
-		etc = append(etc, bwrapNetworkEtcLiterals...)
-	}
-	etc, err = safeEtcPolicyPaths(etc, spec.WorkspaceRoot, canonicalHome())
-	if err != nil {
-		return execSpec{}, sandboxGitLayout{}, err
-	}
-	// Resolve the approved executable before it becomes a bind source.
-	// --ro-bind resolves its source in the kernel, so binding a symlink
-	// spelling would mount whatever the link points at when bwrap runs, not
-	// what was approved — and a workspace symlink is writable by the payload
-	// itself, which the disclosed same-UID race does not cover. Binding the
-	// canonical target closes that and matches the Seatbelt backend, which
-	// has always canonicalized here. Execute that same path so namespace or
-	// cwd changes cannot make the approved spelling resolve to another file;
-	// --argv0 retains the spelling only as inert process-visible data.
-	canonExe, err := filepath.EvalSymlinks(spec.Path)
-	if err != nil {
-		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap resolve executable target: %w", err)
-	}
-	fi, serr := os.Stat(canonExe)
-	if serr != nil {
-		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap inspect executable target: %w", serr)
-	}
-	if !fi.Mode().IsRegular() {
-		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap executable %q resolves to a non-regular file", spec.Path)
-	}
-	// The resolved target must be the approved object (spec.ExeIdentity,
-	// #553) before it becomes the bind source and the launched path. This is
-	// the last executable check before bwrap builds the namespace: it binds
-	// the object, not its bytes, and is not atomic with bwrap's own bind-time
-	// resolution of canonExe; a swap after it stays the documented residual
-	// (#484). A nil identity is refused, never skipped.
-	if spec.ExeIdentity == nil || !os.SameFile(fi, spec.ExeIdentity) {
-		return execSpec{}, sandboxGitLayout{}, errors.New("executable changed since approval; retry")
 	}
 	// The workspace walk rejects an inode linked outside the workspace and
 	// finds the git layout the argv mounts read-only or un-renamable (#721).
@@ -459,14 +501,14 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 	}
 	args, err := buildBwrapArgs(bwrapPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
-		exePath:           canonExe,
+		exePath:           prep.canonExe,
 		chdir:             spec.Dir,
-		systemReadRoots:   roots,
-		systemRootAliases: aliases,
+		systemReadRoots:   prep.roots,
+		systemRootAliases: prep.aliases,
 		declaredReadRoots: b.roots,
-		topLevelDirs:      layoutDirs,
-		topLevelLinks:     links,
-		etcLiterals:       etc,
+		topLevelDirs:      prep.layoutDirs,
+		topLevelLinks:     prep.links,
+		etcLiterals:       prep.etc,
 		payloadEnv:        sandboxChildEnv(spec.Env, "/tmp"),
 		toolchainEnv:      b.cfg.EffectiveEnv("/tmp"),
 		allowNetwork:      b.cfg.AllowNetwork,
@@ -479,12 +521,7 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 	}
 	wrapped := spec
 	wrapped.Env = []string{} // non-nil: the outer prlimit/bwrap chain inherits nothing
-	wrapped.Path = b.bwrapPath
-	wrapped.Argv = append(append(append([]string{"bwrap"}, args...), "--argv0", spec.Path, canonExe), spec.Argv[1:]...)
-	if b.capBytes > 0 {
-		wrapped.Argv = append([]string{"prlimit", "--as=" + strconv.FormatInt(b.capBytes, 10), b.bwrapPath}, wrapped.Argv[1:]...)
-		wrapped.Path = b.prlimitPath
-	}
+	wrapped.Path, wrapped.Argv = b.wrapCommand(args, spec.Path, prep.canonExe, spec.Argv[1:])
 	if err := bwrapRejectInheritableFDs(); err != nil {
 		return fail(err)
 	}

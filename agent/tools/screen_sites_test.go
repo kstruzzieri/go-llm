@@ -132,6 +132,12 @@ var captureSites = map[string]struct {
 		"assign .Stdout": 1, "assign .Stderr": 1, "os.Pipe(": 1, "newNativeCmd(": 1,
 		"posixSpawn(": 1, "posixSpawnFileActionsAdddup2(": 2,
 	}, "nativeSpawn and nativeCmd: the posix_spawn twin of osExecSpawn, wiring only the writers the runner or starter hands it"},
+	"stdio_launcher_darwin.go": {map[string]int{
+		"os.Pipe(": 3, "posixSpawn(": 1, "posixSpawnFileActionsAdddup2(": 3,
+	}, "StdioProcessLauncher (Seatbelt, #580): raw interactive protocol stdin/stdout pipes returned directly to the host caller (e.g. mcpclient) and launcher-owned bounded stderr capture or /dev/null; never an exec-tool command output"},
+	"stdio_launcher_linux.go": {map[string]int{
+		"assign .Stdout": 1, "assign .Stderr": 1, "os.Pipe(": 4, "exec.Command": 1,
+	}, "StdioProcessLauncher (Bubblewrap, #580): raw interactive protocol stdin/stdout pipes returned directly to the host caller (e.g. mcpclient), one --args env pipe, and launcher-owned bounded stderr capture or /dev/null; never an exec-tool command output"},
 	"verify.go": {map[string]int{"keyed Stdout:": 1, "keyed Stderr:": 1},
 		"VerifyResult copies the runner's already-screened execResult"},
 }
