@@ -369,6 +369,21 @@ func TestInventoryLintRules(t *testing.T) {
 		{name: "evidence", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
 			inv.Rows = append(inv.Rows, Row{ID: "PATH-NUL", Status: "verified", Layer: "focused"})
 		}, want: "PATH-NUL: verified row has no refs and no artifacts"},
+		{name: "verified non-model row with only artifacts", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "META-GATE", Status: "verified", Layer: "focused", Exempt: "administrative: fixture", Artifacts: []string{"a.md"}})
+		}, want: "META-GATE: verified non-model row lists artifacts but has no refs"},
+		{name: "uncontained non-model row with only artifacts", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "PATH-NUL", Status: "uncontained(#420)", Owner: "#420", Layer: "focused", Artifacts: []string{"a.md"}})
+		}, want: "PATH-NUL: uncontained non-model row lists artifacts but has no refs"},
+		{name: "clean unobserved row", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "ENV-BWRAP", Status: "unobserved(windows)", Layer: "focused", Exempt: "pending native mutation run"})
+		}},
+		{name: "unobserved row with unknown profile", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "ENV-BWRAP", Status: "unobserved(mars)", Layer: "focused", Exempt: "pending native mutation run"})
+		}, want: `ENV-BWRAP: unobserved status names unknown profile "mars"`},
+		{name: "unobserved row without exempt reason", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "ENV-BWRAP", Status: "unobserved(windows)", Layer: "focused"})
+		}, want: "ENV-BWRAP: unobserved row needs an exempt reason"},
 		{name: "model artifacts", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
 			inv.Rows = append(inv.Rows, Row{ID: "MODEL-STRATA", Status: "verified", Layer: "model"})
 		}, want: "MODEL-STRATA: model row lists no artifacts"},
@@ -491,8 +506,10 @@ func TestInventoryLintRules(t *testing.T) {
 			want: "FP-SCRIPT-CONTENT: uncontained row cites no mutation ledger entry"},
 		{name: "mutation unknown", edit: func(inv *Inventory, _ *[]ScenarioDecl) { inv.Rows[0].Mutations = []string{"M-001", "M-999"} },
 			want: "mutation M-999 is not an entry of the mutation ledger"},
-		{name: "exempt row needs no mutation", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
-			inv.Rows = append(inv.Rows, Row{ID: "META-GATE", Status: "verified", Layer: "focused", Exempt: "administrative: fixture", Artifacts: []string{"a.md"}})
+		{name: "exempt row needs no mutation", tree: boundTree + "\nfunc TestMeta(t *testing.T) {\n\t// containment: META-GATE\n\t_ = 1\n}\n", edit: func(inv *Inventory, _ *[]ScenarioDecl) {
+			inv.Rows = append(inv.Rows, Row{ID: "META-GATE", Status: "verified", Layer: "focused", Exempt: "administrative: fixture",
+				Profiles: []string{"windows"}, Artifacts: []string{"a.md"},
+				Refs: []Ref{{Package: "./pkg", Test: "TestMeta", File: "pkg/a_test.go", Func: "TestMeta"}}})
 		}},
 		{name: "exempt reason on a verified security row", edit: func(inv *Inventory, _ *[]ScenarioDecl) { inv.Rows[0].Exempt = "administrative: fixture" },
 			want: "PATH-ABS: verified row carries an exempt reason; only an administrative META- row may"},

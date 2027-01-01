@@ -23,7 +23,7 @@
       "caps": [
         "bwrap"
       ],
-      "timeout": "120s",
+      "timeout": "90s",
       "allowed_skips": []
     },
     {
@@ -31,7 +31,12 @@
       "goos": "darwin",
       "tags": [],
       "race": false,
-      "caps": [],
+      "caps": [
+        "bash",
+        "unix",
+        "exec",
+        "symlink"
+      ],
       "timeout": "120s",
       "allowed_skips": [
         "TestHarnessPlanUnverifiedSpelling=capability:linux"
@@ -43,7 +48,7 @@
       "tags": [],
       "race": false,
       "caps": [],
-      "timeout": "120s",
+      "timeout": "240s",
       "allowed_skips": []
     },
     {
@@ -54,7 +59,7 @@
       ],
       "race": false,
       "caps": [],
-      "timeout": "120s",
+      "timeout": "60s",
       "allowed_skips": []
     },
     {
@@ -65,7 +70,7 @@
       "caps": [
         "bash"
       ],
-      "timeout": "120s",
+      "timeout": "60s",
       "allowed_skips": [
         "TestContainment/E1=capability:unix",
         "TestContainment/X2a=capability:exec",
@@ -4401,7 +4406,8 @@
         "darwin-host"
       ],
       "mutations": [
-        "M-045"
+        "M-045",
+        "M-564"
       ],
       "artifacts": []
     },
@@ -5990,7 +5996,7 @@
       "status": "verified",
       "owner": "",
       "layer": "focused",
-      "exempt": "administrative: the inventory gate checks declarations, not a security guard; its profile skip pins (linux-host allows no skip, other skips name a capability) are ledger entry M-053, the skip-allowed row rule M-055, the first-missing-capability skip rule M-056, scenario registration binding M-057 and M-059, non-scenario ref reachability M-060 and the AttackEffect-assignment marker rule M-062; its other rule mutations are the Administrative evidence in docs/security/containment-mutations.md",
+      "exempt": "administrative: the inventory gate checks declarations, not a security guard; its profile skip pins (linux-host allows no skip, other skips name a capability) are ledger entry M-053, the skip-allowed row rule M-055, the first-missing-capability skip rule M-056, scenario registration binding M-057 and M-059, non-scenario ref reachability M-060, the AttackEffect-assignment marker rule M-062, and unobserved-profile plus non-model refs-required hygiene M-563; its other rule mutations are the Administrative evidence in docs/security/containment-mutations.md",
       "scenarios": [],
       "refs": [
         {
@@ -6046,7 +6052,8 @@
         "M-057",
         "M-059",
         "M-060",
-        "M-062"
+        "M-062",
+        "M-563"
       ],
       "artifacts": [
         "docs/security/containment-mutations.md"

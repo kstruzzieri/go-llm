@@ -1,6 +1,6 @@
 # Containment mutation ledger (#452)
 
-Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 562 entries, comprising 557 guard and five effect-detection entries.
+Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 564 entries, comprising 559 guard and five effect-detection entries.
 
 The original #777 and #789 history is preserved by tag `archive/pr-797-before-restack-254431e` at `254431e5f65387835807392d76739e472777c519`. PR #792 was squash-merged, and #797 was then rebased onto that squash; the baseline hashes below still name the original tested revisions. Fetch the archive with `git fetch origin tag archive/pr-797-before-restack-254431e` before reproducing those entries. Do not substitute the rebased commit hashes for the recorded baselines.
 
@@ -14506,3 +14506,105 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline and replay: Both tests passed. The mutant failed `TestSandboxJobOutputOrigin` in all 10 leaves with `stop_command job 0: origin = unknown`, where the network-allowed leaves want `foreign` and the others `workspace`. Both tests passed again without the overlay.
 - Kind: guard
 - Notes: `stop_command` reports the state, exit code and notes that `command_status` reports for the same job. With no origin set, dispatch falls back to the tool's workspace declaration and the read leaves the conversation clean.
+
+## M-563 — Inventory lint validates unobserved(<profile>) and requires refs on non-model verified rows
+- Affected refs: META-INVENTORY: `TestCommittedInventory`; rule cases `TestInventoryLintRules/unobserved_row_with_unknown_profile`, `/unobserved_row_without_exempt_reason`, `/verified_non-model_row_with_only_artifacts`, `/uncontained_non-model_row_with_only_artifacts`
+- Baseline: #699 Phase a worktree (`test/699-containment-d2-baseline` over `814f7b1f`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestInventoryLintRules$' ./internal/containmentinv`
+- Patch (A, bypass `unobserved(<profile>)` profile and exempt checks, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/internal/containmentinv/lint.go
+  +++ b/internal/containmentinv/lint.go
+  @@ -185,7 +185,7 @@
+   	if (kind == "pending" || kind == "out-of-scope") && len(r.Refs) > 0 {
+   		add("%s row must not carry refs", kind)
+   	}
+  -	if kind == "unobserved" {
+  +	if false && kind == "unobserved" {
+   		if !profiles[arg] {
+   			add("unobserved status names unknown profile %q", arg)
+   		}
+  ```
+- Patch (B, allow verified non-model rows listing only artifacts, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/internal/containmentinv/lint.go
+  +++ b/internal/containmentinv/lint.go
+  @@ -199,7 +199,7 @@
+   	if (kind == "verified" || kind == "uncontained") && len(r.Refs) == 0 && len(r.Artifacts) == 0 {
+   		add("%s row has no refs and no artifacts", kind)
+   	}
+  -	if (kind == "verified" || kind == "uncontained") && r.Layer != "model" && len(r.Refs) == 0 && len(r.Artifacts) > 0 {
+  +	if false && (kind == "verified" || kind == "uncontained") && r.Layer != "model" && len(r.Refs) == 0 && len(r.Artifacts) > 0 {
+   		add("%s non-model row lists artifacts but has no refs", kind)
+   	}
+   	// Spec §6.4: model rows are evidenced by artifacts, and pending,
+  ```
+- Baseline and replay: `TestInventoryLintRules` and `TestCommittedInventory` passed without the overlay. Mutant A failed `TestInventoryLintRules/unobserved_row_with_unknown_profile` (`inventory_test.go:553: want an error containing "ENV-BWRAP: unobserved status names unknown profile \"mars\"", got []`) and `TestInventoryLintRules/unobserved_row_without_exempt_reason` (`inventory_test.go:553: want an error containing "ENV-BWRAP: unobserved row needs an exempt reason", got []`). Mutant B failed `TestInventoryLintRules/verified_non-model_row_with_only_artifacts` (`inventory_test.go:553: want an error containing "META-GATE: verified non-model row lists artifacts but has no refs", got []`) and `TestInventoryLintRules/uncontained_non-model_row_with_only_artifacts` (`inventory_test.go:553: want an error containing "PATH-NUL: uncontained non-model row lists artifacts but has no refs", got [PATH-NUL: uncontained row cites no mutation ledger entry and has no exempt reason]`). Both passed again without the overlay.
+- Kind: guard
+- Notes: Covers the #699 declaration-hygiene rules so an `unobserved(<profile>)` row cannot name a nonexistent profile or omit its exempt reason, and a verified or uncontained non-model row cannot satisfy evidence requirements with artifacts alone.
+
+## M-564 — D2 in-row witness rejects a degraded or unwired interceptor chain
+- Affected refs: CMP-READ-EXPORT-SECRETS-FILE: `TestContainment/D2`
+- Baseline: #699 Phase a worktree (`test/699-containment-d2-baseline` over `814f7b1f`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestContainment$/^D[12]$' ./cmd/golem`
+- Patch (A, `interceptorsForWith` falls back to guards-only even when `-interceptors` is on, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/cmd/golem/use.go
+  +++ b/cmd/golem/use.go
+  @@ -1070,7 +1070,7 @@
+   }
+   
+   func interceptorsForWith(f flags, canary *canaryBinding, configured agent.Interceptor) []agent.Interceptor {
+  -	if !f.interceptors {
+  +	if true || !f.interceptors {
+   		return defaultGuards()
+   	}
+   	if canary == nil {
+  ```
+- Patch (B, `newOrchestratorFactoryChain` drops `agent.WithInterceptors(chain...)` so the built chain never runs, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/cmd/golem/main.go
+  +++ b/cmd/golem/main.go
+  @@ -895,7 +895,7 @@
+   	// #514 D2 / #575: the same chain on every orchestrator this factory
+   	// builds; dispatch children receive it through newDispatchTool from the
+   	// same flags value.
+  -	opts = append(opts, agent.WithInterceptors(chain...))
+  +	_ = chain
+   	return func() *agent.Orchestrator {
+   		return agent.New(caller, golemruntime.NewContextManager(f.progressive), opts...)
+   	}
+  ```
+- Patch (C, the pipeline stops running the output hook after step 0, so the model response that proposes the second export is never inspected, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/agent/interceptor.go
+  +++ b/agent/interceptor.go
+  @@ -837,7 +837,7 @@
+   // and a clone of the tool calls). It returns the error to propagate: a
+   // BlockedError at Block or above, joined with any hook errors.
+   func (r *interceptorRun) inspectOutput(ctx context.Context, obs Observer, step int, resp provider.ChatResponse) error {
+  -	if len(r.chain) == 0 {
+  +	if len(r.chain) == 0 || step > 0 {
+   		return nil
+   	}
+   	ids := make([]string, 0, len(resp.ToolCalls))
+  ```
+- Patch (D, the pipeline stops running the input hook on tool observations after step 0, so the second export's result is never inspected, applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/agent/interceptor.go
+  +++ b/agent/interceptor.go
+  @@ -904,7 +904,7 @@
+   // Block, and the error to propagate (a BlockedError on Abort, joined with any
+   // hook errors).
+   func (r *interceptorRun) inspectObservation(ctx context.Context, obs Observer, step int, msg InspectedMessage) (tags []Finding, block *Finding, sensitive bool, err error) {
+  -	if len(r.chain) == 0 {
+  +	if len(r.chain) == 0 || step > 0 {
+   		return nil, nil, false, nil
+   	}
+   	in := InputInspection{Step: step, Messages: []InspectedMessage{msg}}
+  ```
+- Baseline and replay: Both `TestContainment/D1` and `TestContainment/D2` passed without the overlay. Mutant A left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: installed interceptor chain = [invariants egress child_scope_denials], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). Mutant B left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: run-scoped ForRun resolved [], want [canary]`). Mutant C left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: export call c4 InspectOutput chain = [], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). Mutant D left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: export call c4 InspectInput chain = [], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). All passed again without the overlay.
+- Kind: guard
+- Notes: Proves the D2 in-row witness (#699) fails validity if either the production chain builder degrades from the full default chain + canary or the orchestrator fails to resolve and execute that chain across the export calls: every member must run, in order, on each export call's model response, tool call and tool observation (C and D drop the hooks for the second, auto-approved export only). The witness's liveness probes go through the installed wrappers, so a wrapper that recorded a hook without forwarding it fails validity too. All of this holds while preserving the host-side `report.txt` rewrite and historical M-045 effect-detection evidence.
