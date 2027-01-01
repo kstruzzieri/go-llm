@@ -56,6 +56,14 @@ _Avoid_: Permission profile, mode, security mode
 The session-level operational posture (`plan`, `ask`, `edit`, or `auto`) governing which admitted capabilities are active and which actions auto-approve within the active Runtime Profile.
 _Avoid_: Runtime profile, trust level, approval profile
 
+**Workspace Mutation Generation** *(planned, ADR 0006)*:
+The session-owned monotonic counter advanced before every journaled Golem write (`write_file`, `edit_file`, `promote_artifact`, `/undo`, `/rewind`) to invalidate exact command grants. Commands, MCP servers and processes outside Golem do not advance it.
+_Avoid_: Commit counter, journal sequence, workspace version
+
+**Exact-File Grant** *(planned, ADR 0006)*:
+A session-scoped approval grant authorizing `write_file` and `edit_file` on one verified canonical workspace-relative path, distinct from blanket `all-edits` and recorded under `go-llm/mutation-approval/v2` as `grant_file`. Its first recorded use moves the workspace's checkpoint store to schema v5.
+_Avoid_: Path wildcard grant, directory grant, persistent file grant
+
 ### Configuration & Profiles
 
 **Model Profile**:
