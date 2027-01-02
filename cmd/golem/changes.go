@@ -112,6 +112,7 @@ func (t *sessionChangeTracker) snapshot() []sessionMutation {
 var changeModeOrder = []string{
 	agenttools.ApprovalModePrompt,
 	agenttools.ApprovalModePromoteArtifact,
+	agenttools.ApprovalModeGrantFile,
 	agenttools.ApprovalModeGrantAllEdits,
 	agenttools.ApprovalModeModeEdit,
 	agenttools.ApprovalModeModeAuto,
@@ -126,10 +127,10 @@ type pathChangeSummary struct {
 	verifyStatus agenttools.VerifyOutcome
 }
 
-// handleChanges implements /changes (ADR 0005): prints session-changed files
-// grouped by approval mode with post-write verification status, followed by
-// the short list of blanket-approved changes with no subsequent passing
-// verification.
+// handleChanges implements /changes (ADR 0005, ADR 0006): prints session-changed
+// files grouped by approval mode with post-write verification status, followed
+// separately by unverified file-grant-approved changes and unverified
+// blanket-approved changes with no subsequent passing verification.
 func handleChanges(_ context.Context, out io.Writer, sess *replSession, fields []string) {
 	if len(fields) != 1 {
 		_, _ = fmt.Fprintln(out, "usage: /changes")
@@ -138,19 +139,23 @@ func handleChanges(_ context.Context, out io.Writer, sess *replSession, fields [
 	records := sess.changeTracker().snapshot()
 	if len(records) == 0 {
 		_, _ = fmt.Fprintln(out, "no changes recorded in this session")
+		_, _ = fmt.Fprintln(out, "unverified file-grant-approved changes: none (no file-grant-approved changes in this session)")
 		_, _ = fmt.Fprintln(out, "unverified blanket-approved changes: none (no blanket-approved changes in this session)")
 		return
 	}
 
 	// Build latest active change per path for grouped display, and track any
-	// active (not undone) blanket-approved mutation lacking a passing verify.
+	// active (not undone) file-grant-approved or blanket-approved mutations
+	// lacking a passing verify separately (ADR 0006 §4c).
 	latestByPath := make(map[string]pathChangeSummary)
+	anyFileGrant := false
+	unverifiedFileGrant := make(map[string]pathChangeSummary)
 	anyBlanket := false
 	unverifiedBlanket := make(map[string]pathChangeSummary)
 
 	for _, r := range records {
 		mode := r.approvalMode
-		if !agenttools.ValidMutationApprovalMode(mode) {
+		if !agenttools.ValidMutationApprovalModeV2(mode) {
 			mode = "unknown"
 		}
 		if r.undoOf != "" {
@@ -169,7 +174,16 @@ func handleChanges(_ context.Context, out io.Writer, sess *replSession, fields [
 			approvalMode: mode,
 			verifyStatus: r.verifyStatus,
 		}
-		if agenttools.IsBlanketApprovalMode(mode) {
+		if mode == agenttools.ApprovalModeGrantFile {
+			anyFileGrant = true
+			if r.verifyStatus != agenttools.VerifyOutcomePassed {
+				unverifiedFileGrant[r.path] = pathChangeSummary{
+					path:         r.path,
+					approvalMode: mode,
+					verifyStatus: r.verifyStatus,
+				}
+			}
+		} else if agenttools.IsBlanketApprovalMode(mode) {
 			anyBlanket = true
 			if r.verifyStatus != agenttools.VerifyOutcomePassed {
 				unverifiedBlanket[r.path] = pathChangeSummary{
@@ -211,22 +225,27 @@ func handleChanges(_ context.Context, out io.Writer, sess *replSession, fields [
 		}
 	}
 
-	if !anyBlanket {
-		_, _ = fmt.Fprintln(out, "unverified blanket-approved changes: none (no blanket-approved changes in this session)")
+	writeUnverifiedSummary(out, "file-grant-approved", anyFileGrant, unverifiedFileGrant)
+	writeUnverifiedSummary(out, "blanket-approved", anyBlanket, unverifiedBlanket)
+}
+
+func writeUnverifiedSummary(out io.Writer, kind string, anyInSession bool, unverified map[string]pathChangeSummary) {
+	if !anyInSession {
+		_, _ = fmt.Fprintf(out, "unverified %s changes: none (no %s changes in this session)\n", kind, kind)
 		return
 	}
-	if len(unverifiedBlanket) == 0 {
-		_, _ = fmt.Fprintln(out, "unverified blanket-approved changes: none (all blanket-approved changes passed post-write verification)")
+	if len(unverified) == 0 {
+		_, _ = fmt.Fprintf(out, "unverified %s changes: none (all %s changes passed post-write verification)\n", kind, kind)
 		return
 	}
-	shortList := make([]pathChangeSummary, 0, len(unverifiedBlanket))
-	for _, item := range unverifiedBlanket {
+	shortList := make([]pathChangeSummary, 0, len(unverified))
+	for _, item := range unverified {
 		shortList = append(shortList, item)
 	}
 	sort.Slice(shortList, func(i, j int) bool {
 		return shortList[i].path < shortList[j].path
 	})
-	_, _ = fmt.Fprintf(out, "unverified blanket-approved changes (%d):\n", len(shortList))
+	_, _ = fmt.Fprintf(out, "unverified %s changes (%d):\n", kind, len(shortList))
 	for _, item := range shortList {
 		status := item.verifyStatus
 		if status == "" {

@@ -15,6 +15,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -625,6 +626,9 @@ func (floorPrepared) Abort() error  { return nil }
 // so a library tool's approval is never a coincidence of its type.
 func TestFloorWrapsNonExemptLibraryTools(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	reads, err := agenttools.NewFileTools(root)
 	if err != nil {
 		t.Fatalf("NewFileTools: %v", err)

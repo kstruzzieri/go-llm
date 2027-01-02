@@ -14,14 +14,15 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
 
-// Grant scopes (#341, D12, ADR 0004). The grantScope and prefixGrantScope
-// allowlists below are the ONLY sources of a scope: authorization requires
-// BOTH a listed tool name AND a matching key, so a future tool that emits (or
-// reuses) another tool's key cannot inherit its grant. #346's background exec
-// consults grantScopeExec.
+// Grant scopes (#341, D12, ADR 0004, ADR 0006). The grantScope,
+// prefixGrantScope, and fileGrantScope allowlists below are the ONLY sources
+// of a scope: authorization requires BOTH a listed tool name AND a matching
+// key, so a future tool that emits (or reuses) another tool's key cannot
+// inherit its grant. #346's background exec consults grantScopeExec.
 const (
 	grantScopeExec           = "exec"
 	grantScopeExecPrefix     = "exec-prefix"
+	grantScopeFile           = "file"
 	grantScopeFiles          = "files"
 	grantScopeVerify         = "verify"
 	grantScopeProjectContext = "project-context"
@@ -71,13 +72,28 @@ func prefixGrantScope(toolName string) string {
 	return ""
 }
 
+// fileGrantScope maps a tool name to its exact-file grant scope (ADR 0006).
+// Only write_file and edit_file are eligible; promote_artifact, run_command,
+// start_command, stop_command, verify_command, and mcp__* always return ""
+// and can never consult or create an exact-file grant.
+func fileGrantScope(toolName string) string {
+	switch toolName {
+	case "write_file", "edit_file":
+		return grantScopeFile
+	}
+	return ""
+}
+
 // grantDisplayScope maps an internal grant scope to the user-facing /grants
 // scope column. The files scope has one class-wide key, so its grant covers
-// every edit that can be granted, not one exact call.
+// every edit that can be granted, not one exact call; the file scope covers
+// one verified canonical workspace-relative path.
 func grantDisplayScope(scope string) string {
 	switch scope {
 	case grantScopeExecPrefix:
 		return grantScopeExecPrefix
+	case grantScopeFile:
+		return "file"
 	case grantScopeFiles:
 		return "all-edits"
 	default:
@@ -92,7 +108,7 @@ func grantDisplayScope(scope string) string {
 // approval grant and remains active until explicitly revoked or changed.
 func grantSuspendedByStrict(scope string) bool {
 	switch scope {
-	case grantScopeExec, grantScopeExecPrefix, grantScopeFiles, grantScopeVerify:
+	case grantScopeExec, grantScopeExecPrefix, grantScopeFile, grantScopeFiles, grantScopeVerify:
 		return true
 	default:
 		return false
@@ -122,6 +138,8 @@ func defaultGrantLabel(scope string) string {
 		return "command"
 	case grantScopeExecPrefix:
 		return "command prefix"
+	case grantScopeFile:
+		return "workspace file"
 	case grantScopeFiles:
 		return "workspace edits"
 	case grantScopeVerify:
@@ -539,6 +557,24 @@ func (g *approvalGrants) count() int {
 	g.mu.Lock()
 	removed, onChange := g.pruneStaleExecLocked()
 	n := len(g.keys)
+	g.mu.Unlock()
+	notifyPrunedGrants(onChange, removed)
+	return n
+}
+
+// countScope reports the number of active grants in scope.
+func (g *approvalGrants) countScope(scope string) int {
+	if g == nil || scope == "" {
+		return 0
+	}
+	g.mu.Lock()
+	removed, onChange := g.pruneStaleExecLocked()
+	n := 0
+	for gid := range g.keys {
+		if gid.scope == scope {
+			n++
+		}
+	}
 	g.mu.Unlock()
 	notifyPrunedGrants(onChange, removed)
 	return n

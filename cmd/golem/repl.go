@@ -955,6 +955,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
 		ap.mode = turnMode
 		ap.allowPrefixGrants = sess.stdinTerminal
+		ap.allowFileGrants = sess.stdinTerminal
 		ap.onDecision = onApprovalDecision
 		ap.promptDenialReason = sess.decisionLedgerActive()
 		approver = ap
@@ -1766,6 +1767,17 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
 			_, suspended := strictExposure(ctx, sess)
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
+			if n := sess.grants.countScope(grantScopeFile); n > 0 {
+				noun := "exact-file grants remain"
+				if n == 1 {
+					noun = "exact-file grant remains"
+				}
+				state := "active"
+				if suspended {
+					state = "held (suspended)"
+				}
+				_, _ = fmt.Fprintf(out, "note: %d %s %s; use /grants to inspect or revoke\n", n, noun, state)
+			}
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
@@ -2396,7 +2408,7 @@ const golemHelp = `commands:
   /checkpoints   list turn checkpoints, newest first (read-only)
                  receipts verified: authentic receipts, not live files; unconfirmed: missing applied evidence;
                  unsigned: undo unavailable; invalid receipts: invalid evidence or metadata
-  /changes       list session-changed files grouped by approval mode and unverified blanket-approved changes
+  /changes       list session-changed files grouped by approval mode, plus unverified file-grant and blanket-approved changes
   /jobs [stop <handle>]
                  list background jobs, or stop one (when exec is enabled)
   /auto-edits [on|off]
@@ -2427,11 +2439,12 @@ const golemHelp = `commands:
   /exit, /quit   leave golem
 any other line is sent to the agent as a goal.
 inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
-approval prompts offering "a" or "s" grant for the rest of this session;
+approval prompts offering "a", "f", or "s" grant for the rest of this session;
 the prompt names the scope: s/a=exact command (invalidated by golem writes),
 p=bounded session prefix (interactive TTY run_command only, e.g.
-workspace-local go test; survives golem writes), and a=all edits this session
-enables auto-approval for every write/edit (same as /auto-edits on).
+workspace-local go test; survives golem writes), f=this exact file (interactive
+TTY write_file/edit_file only), and a=all edits this session enables
+auto-approval for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {

@@ -106,7 +106,11 @@ func (t *WriteFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPl
 		beforeHash = ContentHash(prior)
 	}
 	content := []byte(args.Content)
-	key, reason := t.ws.fileToolApprovalKey(ctx, args.Path)
+	key, fileGrant, reason := t.ws.fileToolApproval(ctx, args.Path)
+	var fileGrantKey string
+	if fileGrant != nil {
+		fileGrantKey = fileGrant.Key
+	}
 	preview := harnessPreview(reason, unifiedDiff(args.Path, prior, content, priorExists))
 	t.store(ctx, ContentHash(raw), pendingPlan{
 		path:         args.Path,
@@ -117,8 +121,9 @@ func (t *WriteFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPl
 		afterHash:    ContentHash(content),
 		summary:      fmt.Sprintf("write %s", args.Path),
 		approvalKey:  key,
+		fileGrantKey: fileGrantKey,
 	})
-	return agent.ToolPlan{Effect: eff, Preview: preview, ApprovalKey: key}, nil
+	return agent.ToolPlan{Effect: eff, Preview: preview, ApprovalKey: key, FileGrant: fileGrant}, nil
 }
 
 func (t *WriteFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {

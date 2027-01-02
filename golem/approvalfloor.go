@@ -101,6 +101,15 @@ func (f floorPlanningTool) Plan(ctx context.Context, args json.RawMessage) (agen
 	if _, ok := f.inner.(*agenttools.RunCommand); !ok {
 		plan.PrefixGrant = nil
 	}
+	// Exact-file approval candidates (ADR 0006) are restricted by concrete type
+	// to library *agenttools.WriteFile and *agenttools.EditFile so opaque
+	// caller tools and promote_artifact cannot emit file grants through the
+	// approval floor.
+	switch f.inner.(type) {
+	case *agenttools.WriteFile, *agenttools.EditFile:
+	default:
+		plan.FileGrant = nil
+	}
 	return plan, err
 }
 

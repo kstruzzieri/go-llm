@@ -634,17 +634,25 @@ func (s *checkpointStore) prepareSignedIntentWithApproval(ctx context.Context, g
 	if err := s.bindForwardReceipt(f, intent); err != nil {
 		return 0, 0, err
 	}
+	var approvalVersion int
 	if len(approvalJSON) > 0 {
 		approval, err := decodeStoredMutationApproval(approvalJSON)
 		if err != nil {
 			return 0, 0, err
 		}
-		if approval.Version != agenttools.MutationApprovalVersionV1 {
-			return 0, 0, fmt.Errorf("golem: mutation approval v%d writes are not enabled", approval.Version)
+		switch approval.Version {
+		case agenttools.MutationApprovalVersionV1:
+		case agenttools.MutationApprovalVersionV2:
+			if approval.Body.ApprovalMode != agenttools.ApprovalModeGrantFile {
+				return 0, 0, fmt.Errorf("golem: mutation approval v2 only permitted for %s", agenttools.ApprovalModeGrantFile)
+			}
+		default:
+			return 0, 0, fmt.Errorf("golem: unsupported mutation approval version v%d", approval.Version)
 		}
 		if err := agenttools.BindMutationApprovalAny(intent, approval); err != nil {
 			return 0, 0, err
 		}
+		approvalVersion = approval.Version
 	}
 	mutationID := intent.Body.MutationID
 	err = s.execTx(ctx, func(tx *sql.Tx) error {
@@ -652,6 +660,23 @@ func (s *checkpointStore) prepareSignedIntentWithApproval(ctx context.Context, g
 			return fmt.Errorf("golem: insert forward intent: %w", err)
 		}
 		if len(approvalJSON) > 0 {
+			if approvalVersion == agenttools.MutationApprovalVersionV2 {
+				var version int
+				if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+					return fmt.Errorf("golem: read checkpoint schema version: %w", err)
+				}
+				if version < checkpointMigrateSchemaVersion {
+					return fmt.Errorf("golem: checkpoint schema v%d does not support mutation approvals", version)
+				}
+				if version < checkpointSchemaVersion {
+					// ADR 0006 §4b: bump lazily from schema v4 to v5 in the
+					// same transaction as the first grant_file v2 row so a
+					// failed transaction leaves both undone.
+					if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, checkpointSchemaVersion)); err != nil {
+						return fmt.Errorf("golem: bump checkpoint schema to v%d: %w", checkpointSchemaVersion, err)
+					}
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO mutation_approvals (mutation_id, approval_json) VALUES (?, ?)`, mutationID, string(approvalJSON)); err != nil {
 				return fmt.Errorf("golem: insert forward approval: %w", err)
 			}

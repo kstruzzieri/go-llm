@@ -46,14 +46,26 @@ const HarnessApprovalNotice = "agent instruction or harness configuration file, 
 const HarnessReferenceReasonPrefix = "harness reference: "
 
 // harnessKeyLost reports whether pp planned a grantable key that the target no
-// longer earns, so Invoke must refuse: a harness file changed between Plan and
-// Invoke. A call that planned "" is not rechecked; a human approved it.
+// longer earns or whose resolved canonical file-grant target drifted between
+// Plan and Invoke (for example, after a harness change, symlink swap,
+// directory swap, or case-spelling swap; ADR 0006 §3b). A call that planned
+// "" is not rechecked; a human approved it.
 func (w *Workspace) harnessKeyLost(ctx context.Context, pp pendingPlan) bool {
 	if pp.approvalKey == "" {
 		return false
 	}
-	key, _ := w.fileToolApprovalKey(ctx, pp.path)
-	return key == ""
+	key, fileGrant, _ := w.fileToolApproval(ctx, pp.path)
+	if key == "" {
+		return true
+	}
+	var currentFileGrantKey string
+	if fileGrant != nil {
+		currentFileGrantKey = fileGrant.Key
+	}
+	if pp.fileGrantKey != "" && currentFileGrantKey != pp.fileGrantKey {
+		return true
+	}
+	return false
 }
 
 // harnessKeyLostMsg is the refusal Invoke returns when harnessKeyLost is true.
@@ -228,6 +240,7 @@ type pendingPlan struct {
 	afterHash    string
 	summary      string
 	approvalKey  string // the key Plan returned; "" means a human approved it
+	fileGrantKey string // the FileGrant.Key Plan returned; "" when none
 }
 
 // mutatingBase holds the bounded per-call pending plans shared by a mutating

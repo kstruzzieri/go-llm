@@ -551,6 +551,16 @@ func (m *methodApprover) ApproveWithRisk(context.Context, provider.ToolCall, str
 	return ApprovalDecision{Approved: true, ViaGrant: true}, nil
 }
 
+func (m *methodApprover) ApproveWithPrefix(context.Context, provider.ToolCall, string, string, *ApprovalCandidate, RiskReport) (ApprovalDecision, error) {
+	m.reached = append(m.reached, "ApproveWithPrefix")
+	return ApprovalDecision{Approved: true, ViaGrant: true}, nil
+}
+
+func (m *methodApprover) ApproveWithFile(context.Context, provider.ToolCall, string, string, *ApprovalCandidate, RiskReport) (ApprovalDecision, error) {
+	m.reached = append(m.reached, "ApproveWithFile")
+	return ApprovalDecision{Approved: true, ViaGrant: true}, nil
+}
+
 type methodFreshApprover struct{ methodApprover }
 
 func (m *methodFreshApprover) ApproveFresh(context.Context, provider.ToolCall, string, bool, RiskReport, Exposure) (bool, error) {
@@ -574,6 +584,12 @@ func TestStrictApproverEntryPoints(t *testing.T) {
 		}},
 		{"ApproveWithRisk", "ApproveWithRisk", func(a Approver) (ApprovalDecision, error) {
 			return a.(RiskApprover).ApproveWithRisk(context.Background(), call, "p", "k", RiskReport{})
+		}},
+		{"ApproveWithPrefix", "ApproveWithPrefix", func(a Approver) (ApprovalDecision, error) {
+			return a.(PrefixApprover).ApproveWithPrefix(context.Background(), call, "p", "k", &ApprovalCandidate{Key: "exec-prefix:v2:1", Label: "go test"}, RiskReport{})
+		}},
+		{"ApproveWithFile", "ApproveWithFile", func(a Approver) (ApprovalDecision, error) {
+			return a.(FileApprover).ApproveWithFile(context.Background(), call, "p", "k", &ApprovalCandidate{Key: "file:v1:1", Label: "a.go"}, RiskReport{})
 		}},
 	}
 	for _, e := range entries {
