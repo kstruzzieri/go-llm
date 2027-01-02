@@ -267,7 +267,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.runtimeProfile, "runtime-profile", "", "Runtime Profile ceiling: inspect (workspace reads only) or trusted (interactive TTY default); preview is reserved")
 	fs.StringVar(&f.profile, "profile", "", "deprecated alias for -runtime-profile")
 	fs.StringVar(&f.mode, "mode", "", "Permission Mode: plan (read-only), ask (prompt per write/command; interactive TTY default), edit (auto-approve workspace edits), or auto (auto-approve workspace edits and commands)")
-	fs.StringVar(&f.sandbox, "sandbox", "", "command sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor")
+	fs.StringVar(&f.sandbox, "sandbox", "", "command and -mcp-stdio sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; -mcp-stdio gets read-only workspace access; does not confine /consult, git context, -mcp-http or the /edit editor")
 	fs.StringVar(&f.sandboxNetwork, "sandbox-network", "", "network policy for -sandbox seatbelt|bwrap: denied (default) or allowed")
 	fs.Var(&f.sandboxReadRoots, "sandbox-read-root", "read-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store")
 	fs.Var(&f.sandboxEnv, "sandbox-env", "set NAME=VALUE for -sandbox seatbelt|bwrap commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false")
@@ -1407,7 +1407,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 		}
 	}
-	mcpServers, merr = withMCPPolicy(root, mcpServers, len(f.mcpStdio), f.mcpEnv)
+	mcpServers, merr = withMCPPolicyAndSandbox(root, mcpServers, len(f.mcpStdio), f.mcpEnv, sandbox)
 	if merr != nil {
 		return maybeUsageError(fmt.Errorf("golem: %w", merr), headlessExitApplies(f))
 	}
@@ -1670,10 +1670,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &cut):
 			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
 		case f.promptSet:
-			_, _ = fmt.Fprintln(stderr, mcpPromptWarning(warning))
+			_, _ = fmt.Fprintln(stderr, mcpPromptWarningFor(warning, nativeSandbox(sandbox)))
 		case errors.As(warning, &blocked):
 		case errors.As(warning, &refusal):
-			view.problems = append(view.problems, mcpRefusalProblem(refusal))
+			view.problems = append(view.problems, mcpRefusalProblemFor(refusal, nativeSandbox(sandbox)))
 		default:
 			// Unreachable today (mcpclient reports notices and refusals only);
 			// fixed text, since an unknown error's text is not known safe.
@@ -1689,7 +1689,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// main's fatal line names catalog admission failure once (#934).
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
-			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFacts(refusal, "startup"), "; "))
+			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFactsFor(refusal, "startup", nativeSandbox(sandbox)), "; "))
 		}
 		reportPreRunFailure(stdout, outFormat, "mcp_untrusted", err)
 		return err
@@ -2495,6 +2495,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	mcpAttached := false
 	mcpLine := ""
+	var mcpPermissions []string
 	if len(mcpServers) > 0 {
 		count := 0
 		if mcpManager != nil {
@@ -2502,6 +2503,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			tools = append(tools, mcpTools...)
 			count = len(mcpTools)
 			mcpAttached = count > 0
+			mcpPermissions = connectedMCPPermissions(mcpServers, len(f.mcpStdio), mcpManager, mcpWarns, sandbox)
 		}
 		mcpLine = startupMCPLine(count, len(mcpServers), mcpBlocked)
 	}
@@ -2816,6 +2818,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		allowWrite:              effectiveAllowWrite,
 		allowExec:               effectiveAllowExec,
 		mcpAttached:             mcpAttached,
+		mcpPermissions:          mcpPermissions,
 		consultants:             consultants,
 		interceptorsOn:          interceptorsOn,
 		memory:                  mrt.user,

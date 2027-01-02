@@ -149,21 +149,22 @@ for pin in ci.yml:linux:BWRAP:12 darwin-smoke.yml:darwin:SEATBELT:11; do
   require_step "$wf" 'Upload native wiring evidence' "$up_if" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
-# Read-only native stdio launcher and sandboxed MCP transport (#580): both
-# non-race and race passes must run in both native jobs without skips.
-for pin in ci.yml:linux:BWRAP:4 darwin-smoke.yml:darwin:SEATBELT:8; do
+# Read-only native stdio launcher, sandboxed MCP transport, and golem
+# runtime/CLI admission (#580): both non-race and race passes must run in both
+# native jobs without skips.
+for pin in ci.yml:linux:BWRAP:6 darwin-smoke.yml:darwin:SEATBELT:10; do
   IFS=: read -r wf os require count <<<"$pin"
   nonrace_log="\"\$RUNNER_TEMP/native-mcp-$os-nonrace.txt\""
   race_log="\"\$RUNNER_TEMP/native-mcp-$os-race.txt\""
   require_step "$wf" 'Native stdio and MCP sandbox (non-race)' '        shell: bash' "          GO_LLM_REQUIRE_$require: \"1\"" \
     '        run: |' \
-    "          set -o pipefail; go test -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee $nonrace_log" \
+    "          set -o pipefail; go test -p 1 -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient ./golem ./cmd/golem | tee $nonrace_log" \
     "          if grep -q -- '--- SKIP' $nonrace_log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' $nonrace_log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"
   require_step "$wf" 'Native stdio and MCP sandbox (race)' '        shell: bash' "          GO_LLM_REQUIRE_$require: \"1\"" \
     '        run: |' \
-    "          set -o pipefail; go test -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee $race_log" \
+    "          set -o pipefail; go test -p 1 -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient ./golem ./cmd/golem | tee $race_log" \
     "          if grep -q -- '--- SKIP' $race_log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' $race_log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"

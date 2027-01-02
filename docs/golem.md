@@ -30,7 +30,7 @@ A **Runtime Profile** (`-runtime-profile inspect|trusted`, soft-deprecated alias
 | `write_file`, `edit_file`, post-write verification | Refused | Mounted on interactive TTY (lazy checkpoint lease in `ask`/`plan`; eager lease with `-allow-write`, `-mode edit\|auto`, `/mode edit\|auto`, or `/allow-write`) | reserved |
 | `run_command` and background command tools | Refused | Mounted on interactive TTY (approval per command in `ask`/`edit`; keyed auto-approval in `auto`); `-allow-exec` or `/allow-exec` on non-TTY | reserved |
 | MCP, `-delegate`, `-dispatch`, `-rag-db`, extension tools | Refused | Existing flags, with the approval floor described in [least privilege](least-privilege.md#runtime-profiles-387) | reserved |
-| Command runtime | none | the host by default: no sandbox, host filesystem and network authority; `-sandbox seatbelt` or `-sandbox bwrap` confines commands and post-write verification (see [Native command sandbox](#native-command-sandbox--sandbox)) | reserved |
+| Command runtime | none | the host by default: no sandbox, host filesystem and network authority; `-sandbox seatbelt` or `-sandbox bwrap` confines commands, post-write verification and `-mcp-stdio` servers (see [Native command sandbox](#native-command-sandbox--sandbox)) | reserved |
 
 Choose the Runtime Profile with `-runtime-profile inspect|trusted` (or alias `-profile`, which cannot conflict with `-runtime-profile`):
 
@@ -41,7 +41,7 @@ Choose the Runtime Profile with `-runtime-profile inspect|trusted` (or alias `-p
 - **AgentFlow modes keep their own tool policy.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` run as Trusted without a notice, and `-runtime-profile`, `-profile`, and `-mode` are rejected alongside them.
 - **Preview is reserved.** `-runtime-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
 - **Independent of the profile, `-credential-screen-budget` bounds the credential read before each command.** Default `5s`, range `5s` to `5m`; raise it only for a very large workspace. See [Interceptors and secret detection](#interceptors-and-secret-detection).
-- **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-runtime-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
+- **`-sandbox` chooses where Trusted commands and `-mcp-stdio` servers run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands, post-write verification and `-mcp-stdio` servers (with read-only workspace access) in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-runtime-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
 
 ### Permission Modes (-mode / /mode)
 
@@ -495,7 +495,7 @@ A row marked **limit** is content you did not write that can still enter without
 
 Strict approval governs actions, not what reaches the model: once a conversation is exposed, its content still goes to the configured model provider, hosted or local, on every later turn. The [workflow evaluation and decision record](security/strict-mode-decision.md) lists the limits of this reach, including this one, with the measured prompt counts.
 
-A native sandbox refuses `-mcp-stdio`, `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside network-allowed command output, a strong workspace hit with both flags, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger network narrowing. A live CLI MCP session runs on the host. An approved `git push` after an MCP read still has the host's full network access.
+A native sandbox admits `-mcp-stdio` (with read-only workspace access) when `-sandbox-network` is `denied`, refuses `-strict-approval` combined with `-sandbox-network allowed` and `-mcp-stdio` (because a live MCP subprocess cannot narrow its network policy after conversation exposure), and refuses `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside network-allowed command output, an admitted network-denied MCP result, a strong workspace hit with both flags, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger command network narrowing. A host session's MCP servers run unsandboxed on the host, so an approved `git push` on `-sandbox host` after an MCP read still has the host's full network access.
 
 ## Native command sandbox (-sandbox)
 
@@ -513,13 +513,13 @@ golem -root /path/to/project -sandbox bwrap -sandbox-network allowed -allow-exec
 ```
 
 - **`-sandbox host|seatbelt|bwrap`**, default `host`. Nothing is chosen automatically by OS. Any explicit `-sandbox`, `host` included, selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted, and `-profile inspect` with `-sandbox` or `-sandbox-network` is a usage error.
-- **`-sandbox-network denied|allowed`**, default `denied`, requires `-sandbox seatbelt` or `-sandbox bwrap`. With `host`, explicit or default, it is a usage error: the host cannot enforce a network policy. The one setting covers commands and verification.
+- **`-sandbox-network denied|allowed`**, default `denied`, requires `-sandbox seatbelt` or `-sandbox bwrap`. With `host`, explicit or default, it is a usage error: the host cannot enforce a network policy. The one setting covers commands, verification and `-mcp-stdio` servers.
 - **`-sandbox-read-root DIR`, `-sandbox-env NAME=VALUE`, `-sandbox-temp-env NAME`, `-sandbox-developer-dir`** declare a toolchain outside the workspace. The first three (all repeatable) work on both `-sandbox seatbelt` (macOS) and `-sandbox bwrap` (Linux); `-sandbox-developer-dir` is macOS Seatbelt only and `-sandbox bwrap` refuses it. `-sandbox host` refuses all four. See [Declared toolchain roots](#declared-toolchain-roots).
 - **It fails closed.** Startup checks the backend against the canonical workspace root before any config, store, session, MCP connection or provider is touched. A backend this host cannot run (a missing `sandbox-exec` or `bwrap`, a failed probe, a root the backend cannot bound) stops startup with an error. Golem never falls back to the host, and no later command or verification failure retries there.
 - **Inherited descriptors are cleared.** Before the startup probe, a native session marks every descriptor Golem inherited above stdio close-on-exec, so a descriptor a launcher left open (a CI runner's, or a shell redirection) never reaches a sandboxed command. A sandboxed command could otherwise write or connect through it whatever the backend allows. Host sessions keep their inherited descriptors. Library hosts get a refusal instead: both backends refuse to construct or spawn while an unknown descriptor above stdio lacks close-on-exec. On macOS, the audit exempts libSystem's `com.apple.netsrc` resolver socket because Seatbelt commands always exclude non-stdio descriptors in the child, even if the host replaces a descriptor after inspection. The audit leaves the parent's descriptors, flags and POSIX record locks intact. The parent can keep using its resolver socket, and sandboxed children cannot inherit it.
 - **A Seatbelt command's leftover processes end with it.** When a command, a scratch run or post-write verification exits under Seatbelt, Golem sends `SIGKILL` to the command's process group before it reaps the command and reports the result, as it does when a background job ends. A server or watcher a command leaves running in that group stops then; start long-running programs with `start_command`. Under Bubblewrap the command's PID namespace ends everything it started.
 - **The policy is frozen.** Startup mounts, `/allow-write` and `/allow-exec` all use it. A late mount whose backend cannot honor the policy publishes nothing and leaves the session as it was. A mistake in `.golem.json` still only turns verification off, as on the host: startup lists `post-write verification is off: .golem.json is not valid` under needs attention, and a later `/allow-write` prints `verification disabled: ...`.
-- **A native session mounts less.** It mounts the workspace reads, writes, command and scratch tools only: no retrieval, auto-index, embedding route or model memory tools (`/remember`, `/forget` and `/memories` still work). `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive` and `-grounding` are usage errors with a native `-sandbox`; nothing is partially mounted.
+- **A native session mounts less.** It mounts the workspace reads, writes, command and scratch tools, plus optional `-mcp-stdio` servers confined with read-only workspace access ([#580](https://github.com/kstruzzieri/go-llm/issues/580)): no retrieval, auto-index, embedding route or model memory tools (`/remember`, `/forget` and `/memories` still work). `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-http`, `-progressive` and `-grounding` are usage errors with a native `-sandbox`, and `-strict-approval` with `-sandbox-network allowed` also refuses `-mcp-stdio`; nothing is partially mounted. Library hosts using `golem.Options.Sandbox` similarly admit only bound library tools plus verified concrete `mcpclient` read-only sandboxed stdio adapters (`mcpclient.IsSandboxedTool`), and refuse sandboxed MCP alongside a `ScopeGuard` or `StrictApproval && Sandbox.AllowNetwork`.
 - **AgentFlow modes reject every sandbox flag.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` keep their own host workflows.
 - **One-shot.** In `-p`, the command tools `-allow-tool` names run under the selected backend. One-shot still never reads `.golem.json`, installs post-write verification or enables scratch.
 
@@ -681,7 +681,7 @@ What the limits leave open:
 - **A program the model wrote in an earlier session.** A program outside the workspace that the model wrote in an earlier session (in another workspace, or a host session) still has its load commands read, and obtains only single-named Mach-O libraries outside the excluded stores.
 - **A granted library is readable whole**, by every process of the command and not only by dyld, for as long as the command runs. The check establishes that it is a library, not that it holds nothing private.
 - **The walk is not dyld.** It can grant a library dyld does not load, which still passes the limits, or miss one dyld needs, in which case the load is blocked and the command fails as it did before, usually with the blocked-load note.
-- **A library host's other writers.** The location limit knows the workspace, the scratch source and the temp base, which are the only places a native Golem session lets the model write: its file tools stay in the workspace and it refuses MCP servers. A host embedding the library whose agent can also write elsewhere during the same session (another tool, an MCP server) brings back the earlier-session case for programs written there (see the `SandboxConfig` doc comment).
+- **A library host's other writers.** The location limit knows the workspace, the scratch source and the temp base, which are the only places a native Golem session lets the model write: its file tools stay in the workspace, sandboxed `-mcp-stdio` servers get read-only workspace access and private temp only, and `-mcp-http` is refused. A host embedding the library whose agent can also write elsewhere during the same session (another tool, or an unsandboxed MCP server) brings back the earlier-session case for programs written there (see the `SandboxConfig` doc comment).
 
 The grant covers only what load commands name. A library a program opens at run time (`dlopen`, a Python extension module, a Node add-on) and the data, configuration and standard-library files a toolchain reads still need a [declared root](#declared-toolchain-roots-under-seatbelt).
 
@@ -727,16 +727,16 @@ What this does and does not protect:
 
 ### What -sandbox does not confine
 
-`-sandbox` confines the processes that Golem's command tools, scratch execution and post-write verifier start. It does not confine:
+`-sandbox` confines the processes that Golem's command tools, scratch execution, post-write verifier, and `-mcp-stdio` servers start (with `-mcp-stdio` restricted to read-only workspace access; see [External MCP catalog trust](#external-mcp-catalog-trust) for long-lived server and platform limits). It does not confine:
 
 - `/consult` consultants, which run as you on the host ([consult boundaries](consult.md));
 - the git-context snapshot and [Golem's own git calls](#golems-own-git-calls);
-- MCP servers: a native session rejects `-mcp-stdio` and `-mcp-http`, and a host session runs them unsandboxed;
+- `-mcp-http` servers (refused under a native `-sandbox`) or any MCP server under `-sandbox host`, which runs unsandboxed;
 - the external editor that `/edit` opens.
 
 Golem's own process, including the in-process read and write tools, is not sandboxed; those tools keep the workspace boundaries described in [least privilege](least-privilege.md). Model-provider traffic stays under destination admission.
 
-Native confinement through Golem's own startup and late-mount paths is exercised by the non-race `Golem native wiring` CI steps in the `Linux Sandbox (bwrap)` and `macOS Compile Smoke` jobs. No race-detector job runs those tests.
+Native confinement through Golem's own startup and late-mount paths is exercised by the non-race `Golem native wiring` CI steps and both non-race and `-race` `Native stdio and MCP sandbox` CI steps in the `Linux Sandbox (bwrap)` and `macOS Compile Smoke` jobs.
 
 ## REPL commands
 
@@ -2317,19 +2317,69 @@ named variable that is unset blocks that server before launch (`env_unset`); one
 set to an empty value is forwarded empty. `-mcp-env 'fs='` is a usage error.
 `env KEY=val command` still works for non-secret values; they become part of the
 arguments, which are pinned only as a keyed fingerprint and never displayed.
-Stdio servers keep the host user's filesystem and network authority; confinement
-is [#580](https://github.com/kstruzzieri/go-llm/issues/580).
+
+On `-sandbox host` (the default), stdio servers keep the host user's filesystem
+and network authority (`connection sandbox: unconfined`, disclosed in
+`permissions:` and `/status` as `mcp=<alias>(stdio,unconfined)`). With
+`-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux), Golem launches every
+`-mcp-stdio` server under the session's frozen native sandbox policy ([#580](https://github.com/kstruzzieri/go-llm/issues/580))
+with **read-only workspace access** (`workspace=ro`), a backend-owned private
+`TMPDIR`, and the session's `-sandbox-network`, `-sandbox-read-root`,
+`-sandbox-developer-dir` (Seatbelt), `-sandbox-env` and `-sandbox-temp-env`
+settings (`permissions:` and `/status` disclose
+`mcp=<alias>(stdio,<runtime>,workspace=ro,network=<denied|ip-denied|allowed>)`,
+including connected servers with zero selected tools such as `-mcp-tools 'fs='`
+or an empty catalog). `-mcp-http` remains rejected under native sandboxes, and
+`-strict-approval` combined with `-sandbox-network allowed` refuses `-mcp-stdio`
+because a live MCP subprocess cannot narrow its network policy mid-session after
+conversation exposure. Sandboxed stdio tools remain `ApprovalAlways`, carry
+`OriginForeign` exposure provenance, and are withheld during read-only (`plan`)
+turns.
+
+Read the native MCP sandbox limits literally:
+
+- **Read-only workspace only.** Sandboxed `-mcp-stdio` servers cannot write to
+  the workspace, `.git/hooks`, declared `-sandbox-read-root` directories, or
+  host paths outside their private `TMPDIR`. Servers that need workspace
+  mutation must run in an explicit `-sandbox host` Trusted session.
+- **Long-lived subprocess activity between calls.** Unlike one-shot
+  `run_command` invocations, an attached `-mcp-stdio` server stays running for
+  the lifetime of the Golem session (even when `-mcp-tools 'alias='` exposes no
+  tools to the model) and can execute autonomously between tool calls within its
+  sandbox (reading workspace files, using CPU/memory, or making outbound
+  connections when `-sandbox-network allowed`). Closing the session terminates
+  and reaps the server process group (Seatbelt `SIGTERM` then `SIGKILL`) or PID
+  namespace (Bubblewrap).
+- **Bubblewrap (`bwrap`) `ip-denied` leaves pathname Unix sockets reachable.**
+  Under `-sandbox bwrap` with `-sandbox-network denied` (`network=ip-denied`),
+  IP networking is isolated by a network namespace, but pathname Unix sockets
+  or named pipes inside the shared workspace or a declared `-sandbox-read-root`
+  remain reachable from the server.
+- **Seatbelt (`seatbelt`) `hw.`-only `sysctl-read` and explicit
+  `-sandbox-read-root` requirement.** Seatbelt allows `sysctl-read` for `hw.`
+  hardware sysctls only, grants single-file Mach-O linked libraries of the
+  resolved server binary (`dlopen` and runtime native extensions excluded), sets
+  no memory or CPU quota, and denies reads/execs outside reviewed system roots,
+  the workspace, and private temp unless their runtime, interpreter, or package
+  directories (Homebrew, pyenv, nvm, virtualenv/site-packages, Go toolchains)
+  are explicitly declared with `-sandbox-read-root` (or `-sandbox-developer-dir`
+  for standalone Command Line Tools). Forwards via `-mcp-env` that conflict with
+  sandbox-owned `TMPDIR`/`EffectiveEnv` or set loader-control variables (`LD_*`,
+  `DYLD_*`) are rejected before launch.
 
 Each pin also binds the connection: for stdio, the resolved program path and its
-symlink-resolved target, the arguments, the working directory, and the
-environment policy (the platform baseline and the forwarded names, not their
-values); for HTTP, the exact endpoint (scheme, host, port, path and query). The
+symlink-resolved target, the arguments, the working directory, the environment
+policy (the platform baseline and the forwarded names, not their values), and
+under a native sandbox (pin schema version 3) the normalized sandbox policy
+(while host stdio and HTTP keep version 2 pins unchanged); for HTTP, the exact
+endpoint (scheme, host, port, path and query). The
 pin stores these only as fingerprints keyed with a per-user secret. A changed
 connection blocks the alias before anything is launched or contacted
 (`connection_changed`, naming the changed fields: `launcher`, `target`, `dir`,
-`env`, `env_baseline`, `argv`, `origin`, `endpoint`, `kind`, `key`, or
+`env`, `env_baseline`, `argv`, `sandbox`, `origin`, `endpoint`, `kind`, `key`, or
 `identity` when no single field explains the change), even when the tool list is
-identical. Updating a program in place at the same path or changing a forwarded
+identical — including any transition between `-sandbox host` and a native
+sandbox or any change to `-sandbox-network` or declared toolchain flags. Updating a program in place at the same path or changing a forwarded
 value does not change the connection; an upgrade that moves a symlink to a new
 versioned path changes `target`. A file or symlink swapped between the check and
 the launch is not detected. Relative and empty `PATH` entries (`.`,
@@ -2359,16 +2409,21 @@ a tool. `inspect` launches or contacts the candidate to read its catalog, so it
 is an explicit decision to run that server:
 
 ```sh
-golem mcp inspect -root /path/to/workspace -mcp-stdio 'fs=command args' [-mcp-env 'fs=NAME']
-golem mcp approve -root /path/to/workspace -mcp-stdio 'fs=command args' [-mcp-env 'fs=NAME'] -digest 'sha256:<from inspect>' -connection 'hmac-sha256:<from inspect>'
-# HTTP uses the same alias and endpoint as startup:
+golem mcp inspect -root /path/to/workspace [-sandbox seatbelt|bwrap ...] -mcp-stdio 'fs=command args' [-mcp-env 'fs=NAME']
+golem mcp approve -root /path/to/workspace [-sandbox seatbelt|bwrap ...] -mcp-stdio 'fs=command args' [-mcp-env 'fs=NAME'] -digest 'sha256:<from inspect>' -connection 'hmac-sha256:<from inspect>'
+# HTTP uses the same alias and endpoint as startup (host only; -sandbox seatbelt|bwrap rejects -mcp-http):
 golem mcp inspect -root /path/to/workspace -mcp-http 'fs=https://endpoint'
 golem mcp approve -root /path/to/workspace -mcp-http 'fs=https://endpoint' -digest 'sha256:<from inspect>' -connection 'hmac-sha256:<from inspect>'
 ```
 
 Each command requires exactly one explicitly aliased server, given with the same
-`-root` and `-mcp-env` names as at startup, because both are part of the
-connection; `-root` defaults to `.` and an explicitly empty root is invalid.
+`-root`, `-mcp-env` names, and (when running under a native sandbox) the exact
+same `-sandbox`, `-sandbox-network`, `-sandbox-read-root`,
+`-sandbox-developer-dir`, `-sandbox-env` and `-sandbox-temp-env` flags as at
+startup, because all of them are part of the connection (`inspect` prints
+`connection sandbox: unconfined` on the host or the normalized native policy
+summary under Seatbelt/Bubblewrap); `-root` defaults to `.` and an explicitly
+empty root is invalid.
 Inspection is text-only. It prints the quoted pin path, the pinned and
 candidate catalog digests and connection fingerprints (each 64 lowercase hex
 digits after its prefix), the changed connection fields, the candidate's quoted

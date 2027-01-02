@@ -65,7 +65,7 @@ func asPinStoreError(err error) *pinStoreError {
 
 func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || (args[0] != "inspect" && args[0] != "approve") {
-		return golemText("usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]")
+		return golemText("usage: golem mcp inspect|approve [-root .] [-sandbox host|seatbelt|bwrap [-sandbox-network denied|allowed] [-sandbox-read-root dir] [-sandbox-env NAME=VALUE] [-sandbox-temp-env NAME] [-sandbox-developer-dir]] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("golem mcp "+action, flag.ContinueOnError)
@@ -79,6 +79,13 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	fs.Var(&envFlags, "mcp-env", "forward these variables by name to the stdio server")
 	var selection stringSliceFlag
 	fs.Var(&selection, "mcp-tools", "not accepted: inspect and approve always review the complete catalog")
+	var sbFlags flags
+	fs.StringVar(&sbFlags.sandbox, "sandbox", "", "sandbox runtime for stdio server: host (default), seatbelt (macOS) or bwrap (Linux)")
+	fs.StringVar(&sbFlags.sandboxNetwork, "sandbox-network", "", "network policy for -sandbox seatbelt|bwrap: denied (default) or allowed")
+	fs.Var(&sbFlags.sandboxReadRoots, "sandbox-read-root", "read-only toolchain directory for -sandbox seatbelt|bwrap (repeatable)")
+	fs.Var(&sbFlags.sandboxEnv, "sandbox-env", "set NAME=VALUE for -sandbox seatbelt|bwrap (repeatable)")
+	fs.Var(&sbFlags.sandboxTempEnv, "sandbox-temp-env", "point NAME into private temp for -sandbox seatbelt|bwrap (repeatable)")
+	fs.BoolVar(&sbFlags.sandboxDeveloperDir, "sandbox-developer-dir", false, "for -sandbox seatbelt: declare the standalone Command Line Tools read-only")
 	digest, connection := "", ""
 	if action == "approve" {
 		fs.StringVar(&digest, "digest", "", "exact candidate digest from inspect")
@@ -92,11 +99,24 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		}
 		return golemText("mcp: invalid command flags")
 	}
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "sandbox":
+			sbFlags.sandboxSet = true
+		case "sandbox-network":
+			sbFlags.sandboxNetworkSet = true
+		}
+	})
+	sbFlags.mcpStdio = stdio
+	sbFlags.mcpHTTP = httpFlags
 	if len(selection) > 0 {
 		return golemText("mcp: inspect and approve do not take -mcp-tools; they always review the complete catalog")
 	}
 	if strings.TrimSpace(*root) == "" {
 		return golemText("mcp: -root must not be empty")
+	}
+	if err := validateSandboxFlags(sbFlags); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || len(stdio)+len(httpFlags) != 1 {
 		return golemText("mcp: exactly one -mcp-stdio or -mcp-http server is required")
@@ -114,7 +134,14 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return golemText("mcp: invalid server specification")
 	}
-	if servers, err = withMCPPolicy(*root, servers, len(stdio), envFlags); err != nil {
+	sandbox := resolveSandbox(sbFlags)
+	if nativeSandbox(sandbox) {
+		clearInheritedDescriptors()
+		if sandbox, err = declareToolchain(ctx, sandbox, sbFlags); err != nil {
+			return err
+		}
+	}
+	if servers, err = withMCPPolicyAndSandbox(*root, servers, len(stdio), envFlags, sandbox); err != nil {
 		return withLead("mcp: ", err)
 	}
 	pins, err := openMCPPins(*root)
@@ -128,7 +155,7 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		inspection, err = mcpclient.Approve(ctx, mcpClientImpl(), servers[0], pins, mcpclient.ApprovalDigests{Catalog: digest, Connection: connection})
 	}
 	if err != nil {
-		return mcpTrustRefusal(err, action)
+		return mcpTrustRefusal(err, action, nativeSandbox(sandbox))
 	}
 	if action == "inspect" {
 		_, err = fmt.Fprint(stdout, inspection.String())
@@ -146,10 +173,10 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 // §7.5): a refusal from its approved fields, a malformed approval digest as
 // the flag's required form. Error() and the chain are err's; any other error
 // is returned as it is.
-func mcpTrustRefusal(err error, action string) error {
+func mcpTrustRefusal(err error, action string, native bool) error {
 	var refusal *mcpclient.AdmissionError
 	if errors.As(err, &refusal) {
-		return newIndexRefusal(mcpRefusalFacts(refusal, action), "%w", err)
+		return newIndexRefusal(mcpRefusalFactsFor(refusal, action, native), "%w", err)
 	}
 	var input *mcpclient.ApprovalInputError
 	if errors.As(err, &input) {

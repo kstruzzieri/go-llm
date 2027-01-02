@@ -17,8 +17,10 @@ const (
 	// ProvenanceLibrary marks a tool whose concrete type agent/tools builds, so
 	// its Effect is the library's own. It is decided by type, never by name.
 	ProvenanceLibrary Provenance = "library"
-	// ProvenanceHostExtension marks any other caller-supplied tool: opaque to
-	// this package, its Effect is whatever the host declared, floored.
+	// ProvenanceHostExtension marks any other caller-supplied tool: on host,
+	// opaque to this package with its Effect floored; in a native session,
+	// reachable only for verified mcpclient sandboxed stdio MCP adapters
+	// carrying mcpclient's own ApprovalAlways.
 	ProvenanceHostExtension Provenance = "host-extension"
 )
 

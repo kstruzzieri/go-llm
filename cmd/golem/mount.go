@@ -325,7 +325,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 	if sess.notice != nil {
 		ep := sess.runtime.EffectivePermissions()
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
-		sess.notice(renderPermissions(ep))
+		sess.notice(renderPermissionsWithMCP(ep, sess.mcpPermissions))
 	}
 	sess.undoPending = sum.undoing
 	sess.checkpoints = sum
@@ -444,7 +444,7 @@ func mountExecTools(ctx context.Context, out io.Writer, sess *replSession) bool 
 	if sess.notice != nil {
 		ep := sess.runtime.EffectivePermissions()
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
-		sess.notice(renderPermissions(ep))
+		sess.notice(renderPermissionsWithMCP(ep, sess.mcpPermissions))
 	}
 	return true
 }
@@ -572,7 +572,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 	if sess.notice != nil {
 		ep := sess.runtime.EffectivePermissions()
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
-		sess.notice(renderPermissions(ep))
+		sess.notice(renderPermissionsWithMCP(ep, sess.mcpPermissions))
 	}
 	sess.undoPending = sum.undoing
 	sess.checkpoints = sum

@@ -10,6 +10,7 @@ import (
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/mcpclient"
 )
 
 // trustedOptIn returns the first legacy explicit tool opt-in that selects the
@@ -134,7 +135,6 @@ func validateSandboxFlags(f flags) error {
 		{survives.agentMemory && !survives.noSession, "-agent-memory"},
 		{f.delegate, "-delegate"},
 		{f.dispatch, "-dispatch"},
-		{len(f.mcpStdio) > 0, "-mcp-stdio"},
 		{len(f.mcpHTTP) > 0, "-mcp-http"},
 		{f.progressive, "-progressive"},
 		{f.grounding, "-grounding"},
@@ -142,6 +142,9 @@ func validateSandboxFlags(f flags) error {
 		if req.set {
 			return golemText("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
 		}
+	}
+	if f.strictApproval && policy.AllowNetwork && len(f.mcpStdio) > 0 {
+		return golemText("golem: -strict-approval with -sandbox " + f.sandbox + " and -sandbox-network allowed does not admit -mcp-stdio")
 	}
 	return nil
 }
@@ -397,12 +400,58 @@ func shouldMountGitReadTools(f flags) bool {
 	return !f.suppressAutoTools && !agentflowMode(f)
 }
 
+// connectedMCPPermissions summarizes every live connected MCP server for the
+// permissions line (#580), including connected servers that expose zero
+// selected tools (-mcp-tools 'alias=' or an empty catalog). Refused aliases are
+// omitted because their processes are not running.
+func connectedMCPPermissions(servers []mcpclient.Server, stdioCount int, manager *mcpclient.Manager, warnings []error, sandbox agenttools.SandboxConfig) []string {
+	if manager == nil || len(servers) == 0 {
+		return nil
+	}
+	blocked := make(map[string]bool)
+	for _, w := range warnings {
+		var refusal *mcpclient.AdmissionError
+		if errors.As(w, &refusal) {
+			blocked[refusal.Alias] = true
+		}
+	}
+	var out []string
+	for i, server := range servers {
+		if blocked[server.Alias] {
+			continue
+		}
+		alias := displayField(server.Alias)
+		if i >= stdioCount {
+			out = append(out, alias+"(http)")
+			continue
+		}
+		if !nativeSandbox(sandbox) {
+			out = append(out, alias+"(stdio,unconfined)")
+			continue
+		}
+		net := "denied"
+		if sandbox.Runtime == agenttools.SandboxRuntimeBwrap {
+			net = "ip-denied"
+		}
+		if sandbox.AllowNetwork {
+			net = "allowed"
+		}
+		out = append(out, alias+"(stdio,"+string(sandbox.Runtime)+",workspace=ro,network="+net+")")
+	}
+	return out
+}
+
 // renderPermissions is the one-line notice for a runtime's effective
 // permissions (spec section 7): profile, mounted tools, command runtime (with
-// its warning, or a native backend's network and limits), scratch and
-// verification state, and, when set, strict-approval=on with what exposes a
-// conversation (#584). Inspect names how to get the old defaults back.
+// its warning, or a native backend's network and limits), connected MCP
+// posture when present (#580), scratch and verification state, and, when set,
+// strict-approval=on with what exposes a conversation (#584). Inspect names how
+// to get the old defaults back.
 func renderPermissions(ep golemruntime.EffectivePermissions) string {
+	return renderPermissionsWithMCP(ep, nil)
+}
+
+func renderPermissionsWithMCP(ep golemruntime.EffectivePermissions, mcp []string) string {
 	names := make([]string, len(ep.Tools))
 	for i, tool := range ep.Tools {
 		names[i] = tool.Name
@@ -425,6 +474,9 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 		if len(ep.Command.Env) > 0 {
 			line += " env=" + quotedFields(ep.Command.Env)
 		}
+	}
+	if len(mcp) > 0 {
+		line += " mcp=" + strings.Join(mcp, ",")
 	}
 	scratch := "off"
 	if ep.Scratch {

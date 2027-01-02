@@ -248,14 +248,15 @@ type replSession struct {
 	// machine is the -output-format json/stream-json writer (#352). It is nil
 	// in text mode and in the REPL, and every call site treats nil as "no
 	// machine output", so no existing path changes shape.
-	machine      *machineWriter
-	allowWrite   bool
-	allowExec    bool
-	mcpAttached  bool    // true when external MCP tools are attached (force approver)
-	obs          *observ // nil unless -trace/-telemetry enabled
-	feedback     *feedbackService
-	pressureWarn bool             // enable the one-per-run context-pressure warning line
-	pressure     *pressureCapture // latest attempted Runtime turn; owned by the REPL loop
+	machine        *machineWriter
+	allowWrite     bool
+	allowExec      bool
+	mcpAttached    bool     // true when external MCP tools are attached (force approver)
+	mcpPermissions []string // connected MCP servers for permissions:/status disclosure (#580)
+	obs            *observ  // nil unless -trace/-telemetry enabled
+	feedback       *feedbackService
+	pressureWarn   bool             // enable the one-per-run context-pressure warning line
+	pressure       *pressureCapture // latest attempted Runtime turn; owned by the REPL loop
 	// usage binds the active profile's prices to the process totals. A nil
 	// ledger in narrow tests records and prints nothing.
 	usage *usageLedger
@@ -327,6 +328,12 @@ type replSession struct {
 	// structureGitPath overrides the host git executable used by /structure in
 	// tests; empty selects "git".
 	structureGitPath string
+}
+
+// renderPermissions formats the session's effective permissions line,
+// including connected MCP server posture even when zero tools are selected.
+func (s *replSession) renderPermissions() string {
+	return renderPermissionsWithMCP(s.runtime.EffectivePermissions(), s.mcpPermissions)
 }
 
 // env returns the session's environment lookup, defaulting to os.Getenv.

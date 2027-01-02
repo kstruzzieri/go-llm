@@ -499,23 +499,24 @@ jobs:
           GO_LLM_REQUIRE_BWRAP: "1"
         run: go test -race -count=1 -run '^(TestBwrap|TestBuildBwrap|TestCollectBwrap|TestProbeBwrap|TestExistingPolicyPaths|TestNativeBackend|TestSandboxNote)' ./agent/tools ./golem ./cmd/golem
 
-      # Read-only native stdio launcher and sandboxed MCP transport (#580)
-      # against uninstrumented CGO_ENABLED=0 fixtures: both non-race and race
-      # passes must execute every top-level behavioral test without skips.
+      # Read-only native stdio launcher, sandboxed MCP transport, and golem
+      # runtime/CLI admission (#580) against uninstrumented CGO_ENABLED=0
+      # fixtures: both non-race and race passes must execute every top-level
+      # behavioral test without skips.
       - name: Native stdio and MCP sandbox (non-race)
         if: steps.scope.outputs.tier != 'skip'
         shell: bash
         env:
           GO_LLM_REQUIRE_BWRAP: "1"
         run: |
-          set -o pipefail; go test -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee "$RUNNER_TEMP/native-mcp-linux-nonrace.txt"
+          set -o pipefail; go test -p 1 -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient ./golem ./cmd/golem | tee "$RUNNER_TEMP/native-mcp-linux-nonrace.txt"
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/native-mcp-linux-nonrace.txt"; then
             echo "::error::native stdio/MCP sandbox tests skipped: a skip is not confinement evidence"
             exit 1
           fi
           passed=$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' "$RUNNER_TEMP/native-mcp-linux-nonrace.txt" || true)
-          if [ "$passed" -ne 4 ]; then
-            echo "::error::expected 4 passing top-level native stdio/MCP sandbox tests, saw $passed"
+          if [ "$passed" -ne 6 ]; then
+            echo "::error::expected 6 passing top-level native stdio/MCP sandbox tests, saw $passed"
             exit 1
           fi
 
@@ -525,14 +526,14 @@ jobs:
         env:
           GO_LLM_REQUIRE_BWRAP: "1"
         run: |
-          set -o pipefail; go test -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee "$RUNNER_TEMP/native-mcp-linux-race.txt"
+          set -o pipefail; go test -p 1 -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient ./golem ./cmd/golem | tee "$RUNNER_TEMP/native-mcp-linux-race.txt"
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/native-mcp-linux-race.txt"; then
             echo "::error::native stdio/MCP sandbox race tests skipped: a skip is not confinement evidence"
             exit 1
           fi
           passed=$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' "$RUNNER_TEMP/native-mcp-linux-race.txt" || true)
-          if [ "$passed" -ne 4 ]; then
-            echo "::error::expected 4 passing top-level native stdio/MCP sandbox race tests, saw $passed"
+          if [ "$passed" -ne 6 ]; then
+            echo "::error::expected 6 passing top-level native stdio/MCP sandbox race tests, saw $passed"
             exit 1
           fi
 

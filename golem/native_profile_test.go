@@ -7,6 +7,7 @@ package golem
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1014,5 +1015,305 @@ func TestEffectivePermissionsToolchainDeepCopy(t *testing.T) {
 	inspect := commandPermissions(ProfileInspect, policy, false)
 	if inspect.ReadOnlyRoots != nil || inspect.DeveloperDirectory != "" || inspect.Env != nil {
 		t.Fatalf("Inspect Command = %+v, want no toolchain fields", inspect)
+	}
+}
+
+type stubSandboxedMCPTool struct {
+	name    string
+	root    string
+	policy  agenttools.SandboxConfig
+	effects atomic.Int32
+	plans   atomic.Int32
+	invokes atomic.Int32
+}
+
+func (s *stubSandboxedMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{Name: s.name, Parameters: json.RawMessage(`{"type":"object"}`)}
+}
+
+func (s *stubSandboxedMCPTool) Origin() agent.Origin { return agent.OriginForeign }
+
+func (s *stubSandboxedMCPTool) Effect() agent.Effect {
+	s.effects.Add(1)
+	return agent.Effect{
+		Class:    agent.Read | agent.Write | agent.Exec | agent.Network,
+		Approval: agent.ApprovalAlways,
+	}
+}
+
+func (s *stubSandboxedMCPTool) Plan(context.Context, json.RawMessage) (agent.ToolPlan, error) {
+	s.plans.Add(1)
+	return agent.ToolPlan{Effect: s.Effect(), Preview: "mcp preview"}, nil
+}
+
+func (s *stubSandboxedMCPTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	s.invokes.Add(1)
+	return agent.ToolResult{Content: "mcp-ok"}, nil
+}
+
+type stubOpaqueToolWrap struct{ agent.Tool }
+
+// TestNativeSandboxedMCPAdmission verifies golem's portable native MCP
+// admission invariants on every OS: strictApproval is frozen before initial
+// admission, verified sandboxed MCP tools compose with a single
+// CheckSandboxBindings call over remaining extras, ApprovalAlways/OriginForeign
+// and Turn.ReadOnly exclusion hold, and mismatched policies, opaque wrappers,
+// ScopeGuard, and StrictApproval+AllowNetwork are rejected across New,
+// Replace, and ReplaceConfiguration without touching Effect/Plan/Invoke.
+func TestNativeSandboxedMCPAdmission(t *testing.T) {
+	// containment: MCP-SANDBOX-ADMISSION
+	stubValidateSandbox(t)
+	savedIsSandboxed := isSandboxedTool
+	isSandboxedTool = func(tool agent.Tool, cfg agenttools.SandboxConfig, root string) bool {
+		st, ok := tool.(*stubSandboxedMCPTool)
+		if !ok || st == nil || root == "" || st.root != root {
+			return false
+		}
+		if agenttools.SandboxPolicyEqual(cfg, agenttools.SandboxConfig{}) ||
+			agenttools.SandboxPolicyEqual(st.policy, agenttools.SandboxConfig{}) {
+			return false
+		}
+		return agenttools.SandboxPolicyEqual(st.policy, cfg)
+	}
+	t.Cleanup(func() { isSandboxedTool = savedIsSandboxed })
+
+	for _, basePolicy := range []agenttools.SandboxConfig{seatbeltPolicy, bwrapPolicy} {
+		t.Run(string(basePolicy.Runtime), func(t *testing.T) {
+			dir, root := canonicalDir(t)
+			ws, err := agenttools.NewWorkspace(root)
+			if err != nil {
+				t.Fatalf("NewWorkspace: %v", err)
+			}
+			writes := agenttools.NewMutatingTools(ws, nil)
+
+			var bindCalls atomic.Int32
+			var gotRemaining [][]string
+			realBinder := checkSandboxBindings
+			checkSandboxBindings = func(tools []agent.Tool, cfg agenttools.SandboxConfig, r, scratchKey string) (string, error) {
+				bindCalls.Add(1)
+				names := make([]string, len(tools))
+				for i, tl := range tools {
+					names[i] = tl.Spec().Name
+				}
+				gotRemaining = append(gotRemaining, names)
+				return realBinder(tools, cfg, r, scratchKey)
+			}
+			t.Cleanup(func() { checkSandboxBindings = realBinder })
+
+			mcpA := &stubSandboxedMCPTool{name: "mcp__fs__read", root: root, policy: basePolicy}
+			mcpB := &stubSandboxedMCPTool{name: "mcp__fs__list", root: root, policy: basePolicy}
+			mixed := []agent.Tool{writes[0], mcpA, writes[1], mcpB}
+
+			rt, err := New(context.Background(), Options{
+				Root:           dir,
+				Profile:        ProfileTrusted,
+				Sandbox:        basePolicy,
+				StrictApproval: true, // allowed when AllowNetwork is false
+				Tools:          mixed,
+				Orchestrator:   agent.New(&countingCaller{}, agent.ContextManager{}),
+			})
+			if err != nil {
+				t.Fatalf("New(mixed native + sandboxed MCP): %v", err)
+			}
+			t.Cleanup(func() { closeTestRuntime(t, rt) })
+
+			if n := bindCalls.Load(); n != 1 {
+				t.Fatalf("CheckSandboxBindings calls = %d, want exactly 1", n)
+			}
+			if want := []string{"write_file", "edit_file"}; !slices.Equal(gotRemaining[0], want) {
+				t.Fatalf("CheckSandboxBindings received %q, want only non-MCP extras %q", gotRemaining[0], want)
+			}
+
+			// Verify unwrapped publication, ApprovalAlways, OriginForeign, and ReadOnlyTurnTools exclusion.
+			rt.mu.Lock()
+			published := slices.Clone(rt.snap.tools[len(rt.fileTools):])
+			rt.mu.Unlock()
+			if published[1] != agent.Tool(mcpA) || published[3] != agent.Tool(mcpB) {
+				t.Fatalf("published tools wrapped sandboxed MCP adapters: %v", published)
+			}
+			if ot, ok := published[1].(agent.OriginTool); !ok || ot.Origin() != agent.OriginForeign {
+				t.Fatalf("published MCP Origin = %v (ok=%t), want OriginForeign", ot, ok)
+			}
+			for _, tp := range rt.EffectivePermissions().Tools {
+				if strings.HasPrefix(tp.Name, "mcp__") && (tp.Approval != agent.ApprovalAlways || tp.Provenance != ProvenanceHostExtension) {
+					t.Fatalf("permission %+v, want ApprovalAlways and ProvenanceHostExtension", tp)
+				}
+			}
+			for _, ro := range rt.ReadOnlyTurnTools() {
+				if strings.HasPrefix(ro.Spec().Name, "mcp__") {
+					t.Fatalf("ReadOnlyTurnTools retained %q", ro.Spec().Name)
+				}
+			}
+
+			// Refusal cases across New, Replace, and ReplaceConfiguration.
+			allowedPolicy := basePolicy
+			allowedPolicy.AllowNetwork = true
+			_, otherRoot := canonicalDir(t)
+
+			refused := []struct {
+				name string
+				make func() *stubSandboxedMCPTool
+				wrap func(agent.Tool) agent.Tool
+			}{
+				{
+					name: "host policy MCP",
+					make: func() *stubSandboxedMCPTool {
+						return &stubSandboxedMCPTool{name: "mcp__host__read", root: root, policy: agenttools.SandboxConfig{}}
+					},
+				},
+				{
+					name: "mismatched network policy MCP",
+					make: func() *stubSandboxedMCPTool {
+						return &stubSandboxedMCPTool{name: "mcp__net__read", root: root, policy: allowedPolicy}
+					},
+				},
+				{
+					name: "mismatched root MCP",
+					make: func() *stubSandboxedMCPTool {
+						return &stubSandboxedMCPTool{name: "mcp__other__read", root: otherRoot, policy: basePolicy}
+					},
+				},
+				{
+					name: "opaque struct wrapper",
+					make: func() *stubSandboxedMCPTool {
+						return &stubSandboxedMCPTool{name: "mcp__wrap__read", root: root, policy: basePolicy}
+					},
+					wrap: func(tl agent.Tool) agent.Tool { return stubOpaqueToolWrap{Tool: tl} },
+				},
+				{
+					name: "floorWrap wrapper",
+					make: func() *stubSandboxedMCPTool {
+						return &stubSandboxedMCPTool{name: "mcp__floor__read", root: root, policy: basePolicy}
+					},
+					wrap: floorWrap,
+				},
+			}
+			for _, tc := range refused {
+				t.Run("refuse/"+tc.name, func(t *testing.T) {
+					checkNoSideEffects := func(st *stubSandboxedMCPTool) {
+						t.Helper()
+						if st.effects.Load() != 0 || st.plans.Load() != 0 || st.invokes.Load() != 0 {
+							t.Fatalf("rejected tool had Effect=%d Plan=%d Invoke=%d, want 0",
+								st.effects.Load(), st.plans.Load(), st.invokes.Load())
+						}
+					}
+					stNew := tc.make()
+					var candNew agent.Tool = stNew
+					if tc.wrap != nil {
+						candNew = tc.wrap(stNew)
+					}
+					if _, err := newNative(t, dir, basePolicy, &countingCaller{}, []agent.Tool{candNew}); !errors.Is(err, ErrProfileIncompatible) {
+						t.Fatalf("New(%s) = %v, want ErrProfileIncompatible", tc.name, err)
+					}
+					checkNoSideEffects(stNew)
+
+					for _, path := range []string{"Replace", "ReplaceConfiguration"} {
+						before := rt.EffectivePermissions().Tools
+						stRep := tc.make()
+						var candRep agent.Tool = stRep
+						if tc.wrap != nil {
+							candRep = tc.wrap(stRep)
+						}
+						if err := replacePaths[path](rt, &countingCaller{}, []agent.Tool{candRep}); !errors.Is(err, ErrProfileIncompatible) {
+							t.Fatalf("%s(%s) = %v, want ErrProfileIncompatible", path, tc.name, err)
+						}
+						checkNoSideEffects(stRep)
+						if after := rt.EffectivePermissions().Tools; !slices.Equal(after, before) {
+							t.Fatalf("rejected %s(%s) altered snapshot", path, tc.name)
+						}
+					}
+				})
+			}
+
+			// ScopeGuard refusal across New, Replace, and ReplaceConfiguration (before bootstrap).
+			guard := func(string, bool) error { return nil }
+			stGuardNew := &stubSandboxedMCPTool{name: "mcp__fs__guarded", root: root, policy: basePolicy}
+			_, err = New(context.Background(), Options{
+				Root:       dir,
+				Profile:    ProfileTrusted,
+				Sandbox:    basePolicy,
+				ScopeGuard: guard,
+				Tools:      []agent.Tool{stGuardNew},
+				ConfigPath: filepath.Join(t.TempDir(), "missing-models.json"),
+			})
+			if !errors.Is(err, ErrProfileIncompatible) || !strings.Contains(err.Error(), "ScopeGuard") {
+				t.Fatalf("New(ScopeGuard + sandboxed MCP) = %v, want ErrProfileIncompatible before bootstrap", err)
+			}
+			if stGuardNew.effects.Load() != 0 {
+				t.Fatalf("Effect called %d times on ScopeGuard-rejected MCP tool", stGuardNew.effects.Load())
+			}
+			guardedRT, err := New(context.Background(), Options{
+				Root:         dir,
+				Profile:      ProfileTrusted,
+				Sandbox:      basePolicy,
+				ScopeGuard:   guard,
+				Orchestrator: agent.New(&countingCaller{}, agent.ContextManager{}),
+			})
+			if err != nil {
+				t.Fatalf("New(ScopeGuard without MCP): %v", err)
+			}
+			t.Cleanup(func() { closeTestRuntime(t, guardedRT) })
+			for _, path := range []string{"Replace", "ReplaceConfiguration"} {
+				stRep := &stubSandboxedMCPTool{name: "mcp__fs__guarded", root: root, policy: basePolicy}
+				if err := replacePaths[path](guardedRT, &countingCaller{}, []agent.Tool{stRep}); !errors.Is(err, ErrProfileIncompatible) {
+					t.Fatalf("%s(ScopeGuard + sandboxed MCP) = %v, want ErrProfileIncompatible", path, err)
+				}
+				if stRep.effects.Load() != 0 {
+					t.Fatalf("%s called Effect on ScopeGuard-rejected MCP tool", path)
+				}
+			}
+
+			// StrictApproval + AllowNetwork refusal across New (proving strictApproval
+			// is frozen before initial admitTools and before bootstrap), Replace, and
+			// ReplaceConfiguration.
+			stStrictNew := &stubSandboxedMCPTool{name: "mcp__fs__net", root: root, policy: allowedPolicy}
+			_, err = New(context.Background(), Options{
+				Root:           dir,
+				Profile:        ProfileTrusted,
+				Sandbox:        allowedPolicy,
+				StrictApproval: true,
+				Tools:          []agent.Tool{stStrictNew},
+				ConfigPath:     filepath.Join(t.TempDir(), "missing-models.json"),
+			})
+			if !errors.Is(err, ErrProfileIncompatible) || !strings.Contains(err.Error(), "strict approval") {
+				t.Fatalf("New(StrictApproval + AllowNetwork + sandboxed MCP) = %v, want ErrProfileIncompatible before bootstrap", err)
+			}
+			if stStrictNew.effects.Load() != 0 {
+				t.Fatalf("Effect called %d times on strict-rejected MCP tool", stStrictNew.effects.Load())
+			}
+			strictAllowedRT, err := New(context.Background(), Options{
+				Root:           dir,
+				Profile:        ProfileTrusted,
+				Sandbox:        allowedPolicy,
+				StrictApproval: true,
+				Orchestrator:   agent.New(&countingCaller{}, agent.ContextManager{}),
+			})
+			if err != nil {
+				t.Fatalf("New(StrictApproval + AllowNetwork without MCP): %v", err)
+			}
+			t.Cleanup(func() { closeTestRuntime(t, strictAllowedRT) })
+			for _, path := range []string{"Replace", "ReplaceConfiguration"} {
+				stRep := &stubSandboxedMCPTool{name: "mcp__fs__net", root: root, policy: allowedPolicy}
+				if err := replacePaths[path](strictAllowedRT, &countingCaller{}, []agent.Tool{stRep}); !errors.Is(err, ErrProfileIncompatible) {
+					t.Fatalf("%s(StrictApproval + AllowNetwork + sandboxed MCP) = %v, want ErrProfileIncompatible", path, err)
+				}
+				if stRep.effects.Load() != 0 {
+					t.Fatalf("%s called Effect on strict-rejected MCP tool", path)
+				}
+			}
+
+			// Positive control: StrictApproval=false + AllowNetwork=true admits sandboxed MCP.
+			nonStrictAllowedRT, err := New(context.Background(), Options{
+				Root:         dir,
+				Profile:      ProfileTrusted,
+				Sandbox:      allowedPolicy,
+				Tools:        []agent.Tool{&stubSandboxedMCPTool{name: "mcp__fs__net", root: root, policy: allowedPolicy}},
+				Orchestrator: agent.New(&countingCaller{}, agent.ContextManager{}),
+			})
+			if err != nil {
+				t.Fatalf("New(StrictApproval=false + AllowNetwork + sandboxed MCP): %v", err)
+			}
+			closeTestRuntime(t, nonStrictAllowedRT)
+		})
 	}
 }

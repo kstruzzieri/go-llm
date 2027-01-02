@@ -141,13 +141,19 @@ type Options struct {
 	//
 	// A native session admits only library-built workspace, command and scratch
 	// tools bound to its root and this policy (agenttools.CheckSandboxBindings),
-	// in New, Replace and ReplaceConfiguration alike; there is no approval floor
-	// because no admitted tool is opaque. Its scratch identity is frozen at New:
-	// every command tool a replacement mounts must carry the one New's tools
-	// carried (none, when New mounted no command tools). The orchestrator's
-	// verifier must be nil or an agenttools.VerifierSlot bound to the same root
-	// and policy; that is checked at New, at ReplaceConfiguration and at every
-	// turn start, where a mismatch fails the turn before any model call.
+	// plus mcpclient-built read-only sandboxed stdio MCP tools bound to the same
+	// root and policy (mcpclient.IsSandboxedTool), in New, Replace and
+	// ReplaceConfiguration alike; host stdio MCP, HTTP MCP, mismatched-policy
+	// MCP and opaque wrappers are refused, and sandboxed MCP is also refused
+	// beside a ScopeGuard or when StrictApproval is set with AllowNetwork. There
+	// is no approval floor because no admitted tool is opaque (admitted MCP
+	// adapters already carry mcpclient's own ApprovalAlways and OriginForeign).
+	// Its scratch identity is frozen at New: every command tool a replacement
+	// mounts must carry the one New's tools carried (none, when New mounted no
+	// command tools). The orchestrator's verifier must be nil or an
+	// agenttools.VerifierSlot bound to the same root and policy; that is checked
+	// at New, at ReplaceConfiguration and at every turn start, where a mismatch
+	// fails the turn before any model call.
 	Sandbox agenttools.SandboxConfig
 	// FailureMessage presents the public message placed in run.failed. When
 	// nil, Runtime preserves the existing truncated err.Error() behavior. The
@@ -463,13 +469,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	ws.SetScopeGuard(opts.ScopeGuard)
 	r := &Runtime{
-		root:         root,
-		profile:      opts.Profile,
-		ceiling:      ceiling,
-		ceilingNames: sortedCeiling(ceiling),
-		guarded:      opts.ScopeGuard != nil,
-		sandbox:      sandbox,
-		fileTools:    filterOwned(agenttools.NewFileToolsForWorkspace(ws), ceiling),
+		root:           root,
+		profile:        opts.Profile,
+		ceiling:        ceiling,
+		ceilingNames:   sortedCeiling(ceiling),
+		guarded:        opts.ScopeGuard != nil,
+		sandbox:        sandbox,
+		strictApproval: opts.StrictApproval,
+		fileTools:      filterOwned(agenttools.NewFileToolsForWorkspace(ws), ceiling),
 	}
 	tools, permissions, scratchKey, err := r.admitTools(opts.Tools)
 	if err != nil {
@@ -518,7 +525,6 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	r.summarizer = summarizer
 	r.compress = !opts.DisableCompression && summarizer != nil
 	r.retainReasoning = opts.RetainReasoning
-	r.strictApproval = opts.StrictApproval
 	r.onWarning = opts.OnWarning
 	r.failureMessage = opts.FailureMessage
 	r.active = make(map[string]*activeRun)

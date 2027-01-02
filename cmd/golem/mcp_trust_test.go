@@ -1539,3 +1539,71 @@ func TestMCPRefusalProducers(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPSandboxRefusalWordingAndTrustFlags(t *testing.T) {
+	const wantReview = "review with golem mcp inspect using the same -root, server, -mcp-env and -sandbox (-sandbox-network, -sandbox-read-root, -sandbox-developer-dir, -sandbox-env, -sandbox-temp-env) arguments and explicit alias=fs, then golem mcp approve with those same arguments and the -digest and -connection it prints"
+	const wantUnavailable = "check -sandbox, -sandbox-network, -sandbox-read-root, -sandbox-developer-dir, -sandbox-env and -sandbox-temp-env and host sandbox support for fs"
+
+	t.Run("sandbox_unavailable wording", func(t *testing.T) {
+		ae := &mcpclient.AdmissionError{Alias: "fs", Reason: "sandbox_unavailable"}
+		if got := strings.Join(mcpRefusalFactsFor(ae, "startup", true), "; "); got != "MCP server fs was not attached: its native sandbox is unavailable; "+wantUnavailable+", then run golem again" {
+			t.Fatalf("startup facts = %q", got)
+		}
+		if got := strings.Join(mcpRefusalFactsFor(ae, "inspect", true), "; "); got != "MCP server fs could not be inspected: its native sandbox is unavailable; "+wantUnavailable+", then run golem mcp inspect again" {
+			t.Fatalf("inspect facts = %q", got)
+		}
+		entry := mcpRefusalProblemFor(ae, true)
+		if got := partsText(entry.headline); got != "MCP server fs was not attached: its native sandbox is unavailable" {
+			t.Fatalf("REPL headline = %q", got)
+		}
+		if got := partsText(entry.fix); got != wantUnavailable+", then restart golem" {
+			t.Fatalf("REPL fix = %q", got)
+		}
+	})
+
+	t.Run("sandbox review hint on native session or sandbox connection change", func(t *testing.T) {
+		pinMissing := &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_missing"}
+		if got := strings.Join(mcpRefusalFactsFor(pinMissing, "startup", true), "; "); got != "MCP server fs was not attached: it has no approved pin; "+wantReview {
+			t.Fatalf("native pin_missing = %q", got)
+		}
+		// Even on a host session (native=false), if the existing v3 pin had a
+		// sandbox policy so ConnectionChanges includes "sandbox", the repair
+		// names the -sandbox* flags.
+		sbChanged := &mcpclient.AdmissionError{Alias: "fs", Reason: "connection_changed", ConnectionChanges: []string{"sandbox"}}
+		if got := strings.Join(mcpRefusalFactsFor(sbChanged, "startup", false), "; "); got != "MCP server fs was not attached: its connection changed; changed: sandbox; "+wantReview {
+			t.Fatalf("host sandbox connection_changed = %q", got)
+		}
+		entry := mcpRefusalProblemFor(sbChanged, false)
+		if got := partsText(entry.fix); got != wantReview {
+			t.Fatalf("REPL sandbox connection_changed fix = %q", got)
+		}
+	})
+
+	t.Run("golem mcp inspect and approve validate sandbox flags", func(t *testing.T) {
+		root := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"bad runtime", []string{"mcp", "inspect", "-root", root, "-sandbox", "bogus", "-mcp-stdio", "fs=/bin/echo"},
+				"golem: -sandbox must be host, seatbelt, or bwrap\n"},
+			{"network without native sandbox", []string{"mcp", "inspect", "-root", root, "-sandbox-network", "allowed", "-mcp-stdio", "fs=/bin/echo"},
+				"golem: -sandbox-network requires -sandbox seatbelt or -sandbox bwrap\n"},
+			{"http rejected under seatbelt", []string{"mcp", "inspect", "-root", root, "-sandbox", "seatbelt", "-mcp-http", "api=https://example.test/mcp"},
+				"golem: -sandbox seatbelt does not admit -mcp-http\n"},
+			{"http rejected under bwrap", []string{"mcp", "approve", "-root", root, "-sandbox", "bwrap", "-mcp-http", "api=https://example.test/mcp",
+				"-digest", mcpDigestA, "-connection", "hmac-sha256:" + strings.Repeat("0", 64)},
+				"golem: -sandbox bwrap does not admit -mcp-http\n"},
+			{"developer-dir rejected under bwrap", []string{"mcp", "inspect", "-root", root, "-sandbox", "bwrap", "-sandbox-developer-dir", "-mcp-stdio", "fs=/bin/echo"},
+				"golem: -sandbox-developer-dir requires -sandbox seatbelt\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stderr, exit, err := mcpFatalRun(t, tc.args...)
+				if exit != 1 || err == nil || stderr != tc.want {
+					t.Fatalf("exit=%d err=%v stderr=%q, want %q", exit, err, stderr, tc.want)
+				}
+			})
+		}
+	})
+}
