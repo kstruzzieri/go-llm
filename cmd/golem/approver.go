@@ -30,11 +30,14 @@ type approvalEvent struct {
 	VerifierDigest string
 }
 
-func writeApprovalModeFor(toolName string, viaGrant bool, viaMode permissionMode) string {
+func writeApprovalModeFor(toolName string, viaGrant, viaFileGrant bool, viaMode permissionMode) string {
 	switch toolName {
 	case "promote_artifact":
 		return agenttools.ApprovalModePromoteArtifact
 	case "write_file", "edit_file":
+		if viaFileGrant {
+			return agenttools.ApprovalModeGrantFile
+		}
 		if viaGrant {
 			return agenttools.ApprovalModeGrantAllEdits
 		}
@@ -75,6 +78,10 @@ type replApprover struct {
 	// interactive TTY REPL sessions only. False on piped/non-TTY input,
 	// headless runs, and AgentFlow authoring.
 	allowPrefixGrants bool
+	// allowFileGrants gates exact-file session grants (ADR 0006) to
+	// interactive TTY REPL sessions only. False on piped/non-TTY input,
+	// headless runs, and AgentFlow authoring.
+	allowFileGrants bool
 	// onDecision, when non-nil, receives every completed approval or denial at
 	// this host boundary (ADR 0005).
 	onDecision func(ctx context.Context, ev approvalEvent)
@@ -90,11 +97,12 @@ func (a *replApprover) notifyDecision(ctx context.Context, ev approvalEvent) {
 	}
 }
 
-// Compile-time assertions: replApprover must satisfy all five approver contracts.
+// Compile-time assertions: replApprover must satisfy all six approver contracts.
 var _ agent.Approver = (*replApprover)(nil)
 var _ agent.KeyedApprover = (*replApprover)(nil)
 var _ agent.RiskApprover = (*replApprover)(nil)
 var _ agent.PrefixApprover = (*replApprover)(nil)
+var _ agent.FileApprover = (*replApprover)(nil)
 var _ agent.FreshApprover = (*replApprover)(nil)
 
 func newReplApprover(src lineSource, out io.Writer, color bool) *replApprover {
@@ -137,7 +145,7 @@ func (a *replApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall,
 // demand for a human (#725): a harness target or a spelling the tool could
 // not verify. It prompts [y/N] with a notice line after the diff.
 func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, nil, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
+	return a.ask(ctx, call, preview, key, nil, nil, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveWithPrefix is the agent.PrefixApprover entry (ADR 0004): like
@@ -148,19 +156,30 @@ func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCa
 // && prefixGrant.Key != ""); non-TTY sessions, ungrantable calls, other tools,
 // and calls without a candidate stay on the exact-only or [y/N] prompt.
 func (a *replApprover) ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, prefixGrant, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
+	return a.ask(ctx, call, preview, key, prefixGrant, nil, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
+}
+
+// ApproveWithFile is the agent.FileApprover entry (ADR 0006): like
+// ApproveWithRisk, plus an optional opaque FileGrant candidate emitted by
+// WriteFile.Plan or EditFile.Plan. Exact-file grants are only consulted or
+// offered on interactive TTY write_file/edit_file calls with a non-empty
+// ApprovalKey and FileGrant.Key; non-TTY sessions, harness targets,
+// promote_artifact, exposed -strict-approval, and other tools fail closed on f.
+func (a *replApprover) ApproveWithFile(ctx context.Context, call provider.ToolCall, preview, key string, fileGrant *agent.ApprovalCandidate, risk agent.RiskReport) (agent.ApprovalDecision, error) {
+	return a.ask(ctx, call, preview, key, nil, fileGrant, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveFresh is the agent.FreshApprover entry (#584): a strict run whose
 // conversation is exposed asks here about this one call. It prints the
 // suspension notice, and on the host runtime "network is not confined" for a
 // command, background start or verifier, then runs the one prompt body with
-// the empty key, no prefix candidate, and fresh=true, so neither session
-// grants (exact or prefix) nor Permission Mode auto-approval are consulted or
-// stored, the question is [y/N], and "a", "s", and "p" are refused (re-prompting
-// with [y/N] choices only and failing closed on empty/n/no/EOF/retry cap). keyed decides
-// only the #725 harness notice and ADR 0006 §1a unmeasured-executable notice:
-// a call that planned without a key keeps its reason line.
+// the empty key, no prefix or file candidate, and fresh=true, so neither
+// session grants (exact, exact-file, or prefix) nor Permission Mode
+// auto-approval are consulted or stored, the question is [y/N], and "a", "f",
+// "s", and "p" are refused (re-prompting with [y/N] choices only and failing
+// closed on empty/n/no/EOF/retry cap). keyed decides only the #725 harness
+// notice and ADR 0006 §1a unmeasured-executable notice: a call that planned
+// without a key keeps its reason line.
 func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall, preview string, keyed bool, risk agent.RiskReport, exposure agent.Exposure) (bool, error) {
 	notice := []string{suspendedNotice(exposure)}
 	scope := grantScope(call.Function.Name)
@@ -169,7 +188,7 @@ func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall,
 	}
 	harness := scope == grantScopeFiles && !keyed
 	unmeasured := (scope == grantScopeExec || scope == grantScopeVerify) && !keyed
-	d, err := a.ask(ctx, call, preview, "", nil, risk, harness, unmeasured, true, notice)
+	d, err := a.ask(ctx, call, preview, "", nil, nil, risk, harness, unmeasured, true, notice)
 	return d.Approved, err
 }
 
@@ -214,11 +233,11 @@ func exposureSource(e agent.Exposure) (kind, label string) {
 	return "unknown", label
 }
 
-// ask is the one prompt body behind ApproveWithPrefix, ApproveWithRisk, and
-// ApproveFresh. notice lines print after beforeWrite and before the preview;
-// harness adds the #725 notice after a diff; unmeasured adds the ADR 0006 §1a
-// fixed notice after an exec/background/verify preview.
-func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport, harness, unmeasured, fresh bool, notice []string) (agent.ApprovalDecision, error) {
+// ask is the one prompt body behind ApproveWithFile, ApproveWithPrefix,
+// ApproveWithRisk, and ApproveFresh. notice lines print after beforeWrite and
+// before the preview; harness adds the #725 notice after a diff; unmeasured
+// adds the ADR 0006 §1a fixed notice after an exec/background/verify preview.
+func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant, fileGrant *agent.ApprovalCandidate, risk agent.RiskReport, harness, unmeasured, fresh bool, notice []string) (agent.ApprovalDecision, error) {
 	scope := grantScope(call.Function.Name)
 	// ADR 0006 §1c: post-write verification no longer offers a reusable grant
 	// because every write batch advances the workspace mutation generation.
@@ -230,16 +249,26 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	if prefixGrantable {
 		prefixLabel = shortGrantLabel(sanitizeGrantLabel(prefixGrant.Label, defaultGrantLabel(prefixScope)))
 	}
+	fileScope := fileGrantScope(call.Function.Name)
+	fileGrantable := grantable && a.allowFileGrants &&
+		fileScope != "" && fileGrant != nil && fileGrant.Key != ""
+	fileLabel := ""
+	if fileGrantable {
+		fileLabel = shortGrantLabel(sanitizeGrantLabel(fileGrant.Label, defaultGrantLabel(fileScope)))
+	}
 	var planGen uint64
 	var hasPlanGen bool
 	if grantable && scope == grantScopeExec {
 		planGen, hasPlanGen = a.grants.captureGeneration(ctx)
 	}
 	// Decided before anything prints, so a failed flush knows whether a
-	// question would have followed.
-	exactCovered := grantable && a.grants.grantedAt(ctx, scope, key)
-	prefixCovered := !exactCovered && prefixGrantable && a.grants.granted(prefixScope, prefixGrant.Key)
-	covered := exactCovered || prefixCovered
+	// question would have followed. Precedence is narrowest first (ADR 0006
+	// §3c): active exact-file grant -> active blanket all-edits / exact exec
+	// grant -> active exec-prefix grant -> active Permission Mode -> prompt.
+	fileCovered := fileGrantable && a.grants.granted(fileScope, fileGrant.Key)
+	exactCovered := !fileCovered && grantable && a.grants.grantedAt(ctx, scope, key)
+	prefixCovered := !fileCovered && !exactCovered && prefixGrantable && a.grants.granted(prefixScope, prefixGrant.Key)
+	covered := fileCovered || exactCovered || prefixCovered
 	modeCovered := !fresh && !covered && modeAutoApproves(a.mode, call.Function.Name, key)
 	if a.beforeWrite != nil {
 		if err := a.beforeWrite(); err != nil {
@@ -330,9 +359,13 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			_, _ = fmt.Fprintln(a.out, "harness file: "+agenttools.HarnessApprovalNotice)
 		}
 		// The legend spells out the asymmetry: an exec grant covers one exact
-		// command, but a write/edit grant covers the whole class — "a" here is
-		// /auto-edits on for the session, not "always this file".
-		question = grantQuestion("Apply this change?", grantable, "a=all edits this session")
+		// command, while for write/edit "f" covers this exact canonical path
+		// and "a" covers the whole write class (/auto-edits on).
+		if grantable && fileGrantable {
+			question = fmt.Sprintf("Apply this change? [y/f/a/N] (y=once, f=this file: %s, a=all edits this session) ", fileLabel)
+		} else {
+			question = grantQuestion("Apply this change?", grantable, "a=all edits this session")
+		}
 	}
 	// #514 D3: the run's cumulative report, between the preview and the
 	// decision, on the prompted and the grant-covered path alike. #439 D6:
@@ -341,12 +374,22 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	if line := riskLine(risk); line != "" {
 		_, _ = fmt.Fprintln(a.out, line)
 	}
+	if fileCovered {
+		_, _ = fmt.Fprintf(a.out, "auto-approved (session file grant: %s)\n", fileLabel)
+		a.notifyDecision(ctx, approvalEvent{
+			Call:         call,
+			Approved:     true,
+			ApprovalMode: writeApprovalModeFor(call.Function.Name, true, true, ""),
+			ViaGrant:     true,
+		})
+		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
+	}
 	if exactCovered {
 		_, _ = fmt.Fprintln(a.out, "auto-approved (session grant)")
 		a.notifyDecision(ctx, approvalEvent{
 			Call:         call,
 			Approved:     true,
-			ApprovalMode: writeApprovalModeFor(call.Function.Name, true, ""),
+			ApprovalMode: writeApprovalModeFor(call.Function.Name, true, false, ""),
 			ViaGrant:     true,
 		})
 		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
@@ -365,7 +408,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		a.notifyDecision(ctx, approvalEvent{
 			Call:         call,
 			Approved:     true,
-			ApprovalMode: writeApprovalModeFor(call.Function.Name, false, a.mode),
+			ApprovalMode: writeApprovalModeFor(call.Function.Name, false, false, a.mode),
 			ViaMode:      string(a.mode),
 		})
 		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
@@ -399,7 +442,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
 			decision.Approved = true
-			decision.ApprovalMode = writeApprovalModeFor(call.Function.Name, false, "")
+			decision.ApprovalMode = writeApprovalModeFor(call.Function.Name, false, false, "")
 			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{Approved: true}, nil
 		case "", "n", "no":
@@ -416,6 +459,20 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			// the error so its unread answer cannot become a later approval or goal.
 			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, err
+		case "f", "file":
+			// ADR 0006 §3c, §4c: store an exact-file grant for this verified
+			// canonical path, and record this initial diff-reviewed write as
+			// "prompt" (v1). Later grant-covered writes record "grant_file" (v2).
+			if fileGrantable {
+				a.grants.grantWithLabel(fileScope, fileGrant.Key, fileGrant.Label)
+				a.notifyDecision(ctx, approvalEvent{
+					Call:         call,
+					Approved:     true,
+					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, false, ""),
+					Fresh:        fresh,
+				})
+				return agent.ApprovalDecision{Approved: true}, nil
+			}
 		case "s", "session":
 			if grantable && prefixGrantable {
 				a.grants.grantWithLabelAt(scope, key, exactGrantLabel(call, scope), planGen, hasPlanGen)
@@ -431,7 +488,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 				a.notifyDecision(ctx, approvalEvent{
 					Call:         call,
 					Approved:     true,
-					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, ""),
+					ApprovalMode: writeApprovalModeFor(call.Function.Name, false, false, ""),
 					Fresh:        fresh,
 				})
 				return agent.ApprovalDecision{Approved: true}, nil
@@ -448,7 +505,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			a.notifyDecision(ctx, decision)
 			return agent.ApprovalDecision{}, nil
 		}
-		prompt = approvalRetryQuestion(grantable, prefixGrantable)
+		prompt = approvalRetryQuestion(grantable, prefixGrantable, fileGrantable)
 	}
 }
 
@@ -458,10 +515,12 @@ const maxApprovalRetries = 3
 
 // approvalRetryQuestion returns a concise re-prompt listing only the choices
 // valid for this prompt's grantability.
-func approvalRetryQuestion(grantable, prefixGrantable bool) string {
+func approvalRetryQuestion(grantable, prefixGrantable, fileGrantable bool) string {
 	switch {
 	case grantable && prefixGrantable:
 		return "Please answer y, s, p, or n (Enter denies): "
+	case grantable && fileGrantable:
+		return "Please answer y, f, a, or n (Enter denies): "
 	case grantable:
 		return "Please answer y, a, or n (Enter denies): "
 	default:

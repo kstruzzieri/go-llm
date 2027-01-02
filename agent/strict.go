@@ -60,19 +60,45 @@ type strictApprover struct {
 }
 
 var (
+	_ FileApprover   = (*strictApprover)(nil)
 	_ PrefixApprover = (*strictApprover)(nil)
 	_ RiskApprover   = (*strictApprover)(nil)
 	_ KeyedApprover  = (*strictApprover)(nil)
 )
 
-// ApproveWithPrefix is dispatch's preferred path: while clean it delegates to
+// ApproveWithFile is dispatch's exact-file path (ADR 0006): while clean it
+// delegates to inner with any file candidate intact; once exposed it suspends
+// both exact-file and blanket grants by routing to ApproveFresh (with
+// ViaGrant = false).
+func (g *strictApprover) ApproveWithFile(ctx context.Context, call provider.ToolCall, preview, approvalKey string, fileGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
+	if exp := g.exposure.snapshot(); exp.Exposed() {
+		return g.fresh(ctx, call, preview, approvalKey != "", risk, exp)
+	}
+	if fa, ok := g.inner.(FileApprover); ok {
+		var candidate *ApprovalCandidate
+		if approvalKey != "" {
+			candidate = sanitizeApprovalCandidate(fileGrant)
+		}
+		return fa.ApproveWithFile(ctx, call, SanitizePreview(preview), approvalKey, candidate, risk)
+	}
+	return approve(ctx, g.inner, call, preview, approvalKey, nil, fileGrant, risk)
+}
+
+// ApproveWithPrefix is dispatch's prefix path: while clean it delegates to
 // inner with any prefix candidate intact; once exposed it suspends both exact
 // and prefix grants by routing to ApproveFresh (with ViaGrant = false).
 func (g *strictApprover) ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, approvalKey string, prefixGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
 	if exp := g.exposure.snapshot(); exp.Exposed() {
 		return g.fresh(ctx, call, preview, approvalKey != "", risk, exp)
 	}
-	return approve(ctx, g.inner, call, preview, approvalKey, prefixGrant, risk)
+	if pa, ok := g.inner.(PrefixApprover); ok {
+		var candidate *ApprovalCandidate
+		if approvalKey != "" {
+			candidate = sanitizeApprovalCandidate(prefixGrant)
+		}
+		return pa.ApproveWithPrefix(ctx, call, SanitizePreview(preview), approvalKey, candidate, risk)
+	}
+	return approve(ctx, g.inner, call, preview, approvalKey, prefixGrant, nil, risk)
 }
 
 // ApproveWithRisk serves callers that invoke RiskApprover directly.
@@ -80,7 +106,10 @@ func (g *strictApprover) ApproveWithRisk(ctx context.Context, call provider.Tool
 	if exp := g.exposure.snapshot(); exp.Exposed() {
 		return g.fresh(ctx, call, preview, approvalKey != "", risk, exp)
 	}
-	return approve(ctx, g.inner, call, preview, approvalKey, nil, risk)
+	if ra, ok := g.inner.(RiskApprover); ok {
+		return ra.ApproveWithRisk(ctx, call, SanitizePreview(preview), approvalKey, risk)
+	}
+	return approve(ctx, g.inner, call, preview, approvalKey, nil, nil, risk)
 }
 
 // ApproveKeyed is the verifier's path; while clean it picks keyed or plain

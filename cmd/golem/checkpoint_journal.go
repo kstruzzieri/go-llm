@@ -113,9 +113,9 @@ func (j *checkpointJournal) snapshotHandles() (*checkpointStore, signing.Signer,
 }
 
 // recordCallApproval binds an opaque per-call dispatch scope to the closed-enum
-// write-approval mode determined by the host approver (ADR 0005).
+// write-approval mode determined by the host approver (ADR 0005, ADR 0006).
 func (j *checkpointJournal) recordCallApproval(scope, mode string) {
-	if j == nil || scope == "" || !agenttools.ValidMutationApprovalMode(mode) {
+	if j == nil || scope == "" || !agenttools.ValidMutationApprovalModeV2(mode) {
 		return
 	}
 	j.mu.Lock()
@@ -582,30 +582,70 @@ func signIntentWith(store *checkpointStore, signer signing.Signer, verifier sign
 	return intent, nil
 }
 
-func signApprovalWith(signer signing.Signer, verifier signing.Verifier, receipt agenttools.MutationReceipt, approvalMode string) (agenttools.MutationApproval, error) {
+func signApprovalWith(signer signing.Signer, verifier signing.Verifier, receipt agenttools.MutationReceipt, approvalMode string) (agenttools.MutationApprovalRecord, error) {
 	if signer == nil || verifier == nil {
-		return agenttools.MutationApproval{}, signing.ErrUninitializedKey
+		return agenttools.MutationApprovalRecord{}, signing.ErrUninitializedKey
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if approvalMode == agenttools.ApprovalModeGrantFile {
+		body := agenttools.MutationApprovalBodyV2{
+			Version:       agenttools.MutationApprovalVersionV2,
+			MutationID:    receipt.Body.MutationID,
+			WorkspaceHash: receipt.Body.WorkspaceHash,
+			Path:          receipt.Body.Path,
+			AfterHash:     receipt.Body.AfterHash,
+			Timestamp:     now,
+			AgentID:       signer.KeyID(),
+			ApprovalMode:  approvalMode,
+		}
+		approval, err := agenttools.SignMutationApprovalV2(context.Background(), signer, body)
+		if err != nil {
+			return agenttools.MutationApprovalRecord{}, err
+		}
+		if err := agenttools.VerifyMutationApprovalV2(context.Background(), verifier, approval); err != nil {
+			return agenttools.MutationApprovalRecord{}, err
+		}
+		if err := agenttools.BindMutationApprovalV2(receipt, approval); err != nil {
+			return agenttools.MutationApprovalRecord{}, err
+		}
+		return agenttools.MutationApprovalRecord{
+			Version: agenttools.MutationApprovalVersionV2,
+			Body: agenttools.MutationApprovalBody{
+				MutationID:    approval.Body.MutationID,
+				WorkspaceHash: approval.Body.WorkspaceHash,
+				Path:          approval.Body.Path,
+				AfterHash:     approval.Body.AfterHash,
+				Timestamp:     approval.Body.Timestamp,
+				AgentID:       approval.Body.AgentID,
+				ApprovalMode:  approval.Body.ApprovalMode,
+			},
+			Signature: approval.Signature,
+		}, nil
 	}
 	body := agenttools.MutationApprovalBody{
 		MutationID:    receipt.Body.MutationID,
 		WorkspaceHash: receipt.Body.WorkspaceHash,
 		Path:          receipt.Body.Path,
 		AfterHash:     receipt.Body.AfterHash,
-		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+		Timestamp:     now,
 		AgentID:       signer.KeyID(),
 		ApprovalMode:  approvalMode,
 	}
 	approval, err := agenttools.SignMutationApproval(context.Background(), signer, body)
 	if err != nil {
-		return agenttools.MutationApproval{}, err
+		return agenttools.MutationApprovalRecord{}, err
 	}
 	if err := agenttools.VerifyMutationApproval(context.Background(), verifier, approval); err != nil {
-		return agenttools.MutationApproval{}, err
+		return agenttools.MutationApprovalRecord{}, err
 	}
 	if err := agenttools.BindMutationApproval(receipt, approval); err != nil {
-		return agenttools.MutationApproval{}, err
+		return agenttools.MutationApprovalRecord{}, err
 	}
-	return approval, nil
+	return agenttools.MutationApprovalRecord{
+		Version:   agenttools.MutationApprovalVersionV1,
+		Body:      approval.Body,
+		Signature: approval.Signature,
+	}, nil
 }
 
 // checkpointPrepared is the open intent handle for one mutation. Exactly one

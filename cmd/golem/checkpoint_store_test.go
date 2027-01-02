@@ -973,7 +973,7 @@ func TestCheckpointStoreNewerSchemaFailsClosed(t *testing.T) {
 	}
 }
 
-func TestCheckpointStoreSchemaV6FailsWithSchemaErrorAndV4RejectsV2Write(t *testing.T) {
+func TestCheckpointStoreSchemaV6AndLazyV5Bump(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -1003,6 +1003,9 @@ func TestCheckpointStoreSchemaV6FailsWithSchemaErrorAndV4RejectsV2Write(t *testi
 		if schemaErr.Error() != wantMsg {
 			t.Fatalf("schemaErr.Error() = %q, want %q", schemaErr.Error(), wantMsg)
 		}
+		if facts := strings.Join(schemaErr.humanFacts(), " | "); !strings.Contains(facts, "upgrade golem to open it") {
+			t.Fatalf("schemaErr.humanFacts() = %q, want upgrade golem to open it", facts)
+		}
 		if sum := peekCheckpointSummary(ctx, getenv, root); sum.state != checkpointSummaryUnavailable {
 			t.Fatalf("peekCheckpointSummary(v6) = %+v, want unavailable", sum)
 		}
@@ -1012,7 +1015,151 @@ func TestCheckpointStoreSchemaV6FailsWithSchemaErrorAndV4RejectsV2Write(t *testi
 		}
 	})
 
-	t.Run("prepare_refuses_v2_approval_write_and_keeps_v4", func(t *testing.T) {
+	t.Run("first_grant_file_v2_row_bumps_v4_to_v5_and_reopens_clean", func(t *testing.T) {
+		t.Parallel()
+		root, dataDir := t.TempDir(), t.TempDir()
+		getenv := testGetenv(dataDir)
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, verifier, err := loadMutationSigning(ctx, getenv, root, s, nil)
+		if err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+
+		// A v1 approval write keeps schema at v4.
+		rec1, body1, _ := storeForward(t, s, rand.Text(), "old1")
+		body1.AgentID = signer.KeyID()
+		intent1, err := agenttools.SignMutationReceipt(ctx, signer, body1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent1Raw, _ := signing.MarshalCanonical(intent1)
+		v1App, err := signApprovalWith(signer, verifier, intent1, agenttools.ApprovalModePrompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1Raw, _ := signing.MarshalCanonical(v1App)
+		cp1, file1, err := s.prepareSignedIntentWithApproval(ctx, "g1", testNow, rec1, intent1Raw, v1Raw)
+		if err != nil {
+			t.Fatalf("prepare v1: %v", err)
+		}
+		body1.Kind = "applied"
+		applied1, _ := agenttools.SignMutationReceipt(ctx, signer, body1)
+		applied1Raw, _ := signing.MarshalCanonical(applied1)
+		if err := s.commitSignedIntent(ctx, file1, applied1Raw); err != nil {
+			t.Fatalf("commit v1: %v", err)
+		}
+		if _, err := s.seal(ctx, cp1); err != nil {
+			t.Fatalf("seal v1: %v", err)
+		}
+		if ver, err := s.schemaVersion(ctx); err != nil || ver != 4 {
+			t.Fatalf("schemaVersion after v1 write = %d, %v, want 4", ver, err)
+		}
+
+		// First grant_file v2 row bumps v4 -> v5 atomically in the same tx.
+		rec2, body2, _ := storeForward(t, s, rand.Text(), "old2")
+		body2.AgentID = signer.KeyID()
+		intent2, err := agenttools.SignMutationReceipt(ctx, signer, body2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent2Raw, _ := signing.MarshalCanonical(intent2)
+		v2App, err := signApprovalWith(signer, verifier, intent2, agenttools.ApprovalModeGrantFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v2App.Version != agenttools.MutationApprovalVersionV2 {
+			t.Fatalf("signApprovalWith(grant_file) version = %d, want 2", v2App.Version)
+		}
+		v2Raw, _ := signing.MarshalCanonical(v2App)
+		cp2, file2, err := s.prepareSignedIntentWithApproval(ctx, "g2", testNow, rec2, intent2Raw, v2Raw)
+		if err != nil {
+			t.Fatalf("prepare v2: %v", err)
+		}
+		if ver, err := s.schemaVersion(ctx); err != nil || ver != 5 {
+			t.Fatalf("schemaVersion after first v2 write = %d, %v, want 5", ver, err)
+		}
+		body2.Kind = "applied"
+		applied2, _ := agenttools.SignMutationReceipt(ctx, signer, body2)
+		applied2Raw, _ := signing.MarshalCanonical(applied2)
+		if err := s.commitSignedIntent(ctx, file2, applied2Raw); err != nil {
+			t.Fatalf("commit v2: %v", err)
+		}
+		if _, err := s.seal(ctx, cp2); err != nil {
+			t.Fatalf("seal v2: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopening stays at v5 and passes loadMutationSigning.
+		s2, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatalf("reopen v5 store: %v", err)
+		}
+		defer func() { _ = s2.Close() }()
+		if ver, err := s2.schemaVersion(ctx); err != nil || ver != 5 {
+			t.Fatalf("reopened schemaVersion = %d, %v, want 5", ver, err)
+		}
+		if _, _, err := loadMutationSigning(ctx, getenv, root, s2, nil); err != nil {
+			t.Fatalf("loadMutationSigning(v5): %v", err)
+		}
+		approvals, err := s2.loadApprovals(ctx, []string{body1.MutationID, body2.MutationID})
+		if err != nil {
+			t.Fatalf("loadApprovals: %v", err)
+		}
+		if approvals[body1.MutationID].approval.Version != agenttools.MutationApprovalVersionV1 ||
+			approvals[body2.MutationID].approval.Version != agenttools.MutationApprovalVersionV2 ||
+			approvals[body2.MutationID].approval.Body.ApprovalMode != agenttools.ApprovalModeGrantFile {
+			t.Fatalf("reopened approvals = %+v", approvals)
+		}
+	})
+
+	t.Run("failed_v2_transaction_rolls_back_to_v4_with_no_v2_row", func(t *testing.T) {
+		t.Parallel()
+		root, dataDir := t.TempDir(), t.TempDir()
+		getenv := testGetenv(dataDir)
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		signer, _, err := loadMutationSigning(ctx, getenv, root, s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Force a mid-transaction quota failure AFTER PRAGMA user_version=5
+		// and INSERT INTO mutation_approvals run inside prepareSignedIntentWithApproval.
+		s.maxPriorBytes = 1
+		rec, body, _ := storeForward(t, s, rand.Text(), "prior-content-exceeding-1-byte")
+		body.AgentID = signer.KeyID()
+		intent, err := agenttools.SignMutationReceipt(ctx, signer, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intentRaw, _ := signing.MarshalCanonical(intent)
+		v2Raw := signTestApprovalV2Raw(t, signer, body, agenttools.ApprovalModeGrantFile)
+		_, _, err = s.prepareSignedIntentWithApproval(ctx, "goal", testNow, rec, intentRaw, v2Raw)
+		if !checkpointQuotaOnly(err) {
+			t.Fatalf("expected checkpoint quota error, got %v", err)
+		}
+		ver, err := s.schemaVersion(ctx)
+		if err != nil || ver != 4 {
+			t.Fatalf("schemaVersion after rolled-back v2 tx = %d, %v, want 4", ver, err)
+		}
+		var rows int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM mutation_approvals`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 0 {
+			t.Fatalf("mutation_approvals count after rollback = %d, want 0", rows)
+		}
+	})
+
+	t.Run("v2_non_grant_file_mode_rejected_keeps_v4", func(t *testing.T) {
 		t.Parallel()
 		root, dataDir := t.TempDir(), t.TempDir()
 		getenv := testGetenv(dataDir)
@@ -1031,17 +1178,13 @@ func TestCheckpointStoreSchemaV6FailsWithSchemaErrorAndV4RejectsV2Write(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		intentRaw, err := signing.MarshalCanonical(intent)
-		if err != nil {
-			t.Fatal(err)
+		intentRaw, _ := signing.MarshalCanonical(intent)
+		badV2Raw := signTestApprovalV2Raw(t, signer, body, agenttools.ApprovalModePrompt)
+		if _, _, err := s.prepareSignedIntentWithApproval(ctx, "goal", testNow, rec, intentRaw, badV2Raw); err == nil {
+			t.Fatal("prepareSignedIntentWithApproval accepted v2 approval for non-grant_file mode")
 		}
-		v2Raw := signTestApprovalV2Raw(t, signer, body, agenttools.ApprovalModeGrantFile)
-		if _, _, err := s.prepareSignedIntentWithApproval(ctx, "goal", testNow, rec, intentRaw, v2Raw); err == nil {
-			t.Fatal("prepareSignedIntentWithApproval accepted v2 approval in #1046 reader-only build")
-		}
-		ver, err := s.schemaVersion(ctx)
-		if err != nil || ver != 4 {
-			t.Fatalf("schemaVersion after refused v2 write = %d, %v, want 4", ver, err)
+		if ver, err := s.schemaVersion(ctx); err != nil || ver != 4 {
+			t.Fatalf("schemaVersion after rejected v2 write = %d, %v, want 4", ver, err)
 		}
 	})
 }

@@ -314,8 +314,8 @@
 // .codex, .opencode, .agent and .agents, and the paths
 // .github/copilot-instructions.md, .github/instructions, .github/prompts,
 // .github/agents, .github/hooks, .github/copilot, .vscode/mcp.json and
-// .vscode/settings.json. The answer a denies and grants nothing, /auto-edits
-// does not cover these files, and an earlier grant never silences the prompt.
+// .vscode/settings.json. The answer a (or f) denies and grants nothing,
+// /auto-edits does not cover these files, and an earlier grant never silences the prompt.
 // Unattended runs deny them: -p with -allow-tool write_file or edit_file
 // prints "golem: denied <tool>: harness file, -allow-tool does not cover it
 // (<reason>)" on stderr, and Agentflow -approve-plan-edits denies. The one

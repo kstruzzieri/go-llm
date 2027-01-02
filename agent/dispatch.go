@@ -295,7 +295,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 
 	effect := tool.Effect()
 	var preview, approvalKey string
-	var prefixGrant *ApprovalCandidate
+	var prefixGrant, fileGrant *ApprovalCandidate
 	if pt, ok := tool.(PlanningTool); ok {
 		plan, err := pt.Plan(ctx, cloneToolCall(call).Function.Arguments)
 		if err != nil {
@@ -306,6 +306,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 		}
 		effect, preview, approvalKey = plan.Effect, plan.Preview, plan.ApprovalKey
 		prefixGrant = cloneApprovalCandidate(plan.PrefixGrant)
+		fileGrant = cloneApprovalCandidate(plan.FileGrant)
 	}
 	effect = normalizeEffect(effect)
 	p.effect = effect // capture now so a denial (which returns before invoke) still carries the effect
@@ -314,7 +315,7 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 	// is raised to it unless it is plain Read or exempt by name. Checked
 	// after Plan, so a per-call effect cannot lower it.
 	if needsApproval(effect.Approval, effect.Class) || (ApprovalsSuspended(ctx) && effect.Class != Read && !strictExempt(ctx, name)) {
-		d, err := approve(ctx, approver, cloneToolCall(call), preview, approvalKey, prefixGrant, ic.snapshot())
+		d, err := approve(ctx, approver, cloneToolCall(call), preview, approvalKey, prefixGrant, fileGrant, ic.snapshot())
 		if err != nil {
 			return p, err // ctx cancel / approver failure propagates
 		}
@@ -416,31 +417,58 @@ func cloneApprovalCandidate(c *ApprovalCandidate) *ApprovalCandidate {
 	return &ApprovalCandidate{Key: c.Key, Label: c.Label}
 }
 
+// sanitizeApprovalCandidate returns a fresh copy of c with Label passed
+// through SanitizePreview and Key unchanged, or nil when c is nil or carries
+// an empty Key.
+func sanitizeApprovalCandidate(c *ApprovalCandidate) *ApprovalCandidate {
+	if c == nil || c.Key == "" {
+		return nil
+	}
+	return &ApprovalCandidate{
+		Key:   c.Key,
+		Label: SanitizePreview(c.Label),
+	}
+}
+
 // approve applies the fail-safe: a nil approver denies any call that reaches it
 // (read-only tools never reach it because needsApproval is false for them).
-// A PrefixApprover receives the optional prefix-scoped ApprovalCandidate
-// alongside the exact ApprovalKey and cumulative RiskReport (ADR 0004); a
-// RiskApprover receives the run's cumulative RiskReport snapshot (#436); a
-// KeyedApprover receives the plan's structural ApprovalKey and returns the full
-// decision; a plain Approver keeps its existing signature, its bare bool
-// lifted into a decision with no grant provenance. The preview and any
-// prefixGrant.Label are display data: every tier receives SanitizePreview
-// (#387), so an embedded approver sees the same inert text as the CLI. The
-// keys, the call and the planned arguments pass through byte-identical.
-func approve(ctx context.Context, approver Approver, call provider.ToolCall, preview, approvalKey string, prefixGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
+// An empty ApprovalKey suppresses every alternative grant candidate
+// (PrefixGrant and FileGrant alike, ADR 0006 §3b). A FileApprover receives an
+// exact-file ApprovalCandidate; a PrefixApprover receives an optional
+// prefix-scoped ApprovalCandidate alongside the exact ApprovalKey and
+// cumulative RiskReport (ADR 0004); a RiskApprover receives the run's
+// cumulative RiskReport snapshot (#436); a KeyedApprover receives the plan's
+// structural ApprovalKey and returns the full decision; a plain Approver keeps
+// its existing signature, its bare bool lifted into a decision with no grant
+// provenance. The preview and any candidate Label are display data: every tier
+// receives SanitizePreview (#387), so an embedded approver sees the same inert
+// text as the CLI. The keys, the call and the planned arguments pass through
+// byte-identical.
+func approve(ctx context.Context, approver Approver, call provider.ToolCall, preview, approvalKey string, prefixGrant, fileGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
 	if approver == nil {
 		return ApprovalDecision{}, nil
 	}
 	preview = SanitizePreview(preview)
-	if pa, ok := approver.(PrefixApprover); ok {
-		var candidate *ApprovalCandidate
-		if prefixGrant != nil && prefixGrant.Key != "" {
-			candidate = &ApprovalCandidate{
-				Key:   prefixGrant.Key,
-				Label: SanitizePreview(prefixGrant.Label),
-			}
+	var prefixCandidate, fileCandidate *ApprovalCandidate
+	if approvalKey != "" {
+		prefixCandidate = sanitizeApprovalCandidate(prefixGrant)
+		fileCandidate = sanitizeApprovalCandidate(fileGrant)
+	}
+	if fileCandidate != nil {
+		if fa, ok := approver.(FileApprover); ok {
+			return fa.ApproveWithFile(ctx, call, preview, approvalKey, fileCandidate, risk)
 		}
-		return pa.ApproveWithPrefix(ctx, call, preview, approvalKey, candidate, risk)
+	}
+	if prefixCandidate != nil {
+		if pa, ok := approver.(PrefixApprover); ok {
+			return pa.ApproveWithPrefix(ctx, call, preview, approvalKey, prefixCandidate, risk)
+		}
+	}
+	if pa, ok := approver.(PrefixApprover); ok {
+		return pa.ApproveWithPrefix(ctx, call, preview, approvalKey, nil, risk)
+	}
+	if fa, ok := approver.(FileApprover); ok {
+		return fa.ApproveWithFile(ctx, call, preview, approvalKey, nil, risk)
 	}
 	if ra, ok := approver.(RiskApprover); ok {
 		return ra.ApproveWithRisk(ctx, call, preview, approvalKey, risk)

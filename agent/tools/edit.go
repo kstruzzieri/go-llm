@@ -124,7 +124,11 @@ func (t *EditFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPla
 	if err != nil {
 		return agent.ToolPlan{Effect: eff}, err
 	}
-	key, reason := t.ws.fileToolApprovalKey(ctx, args.Path)
+	key, fileGrant, reason := t.ws.fileToolApproval(ctx, args.Path)
+	var fileGrantKey string
+	if fileGrant != nil {
+		fileGrantKey = fileGrant.Key
+	}
 	t.store(ctx, ContentHash(raw), pendingPlan{
 		path:         args.Path,
 		priorContent: before,
@@ -134,8 +138,9 @@ func (t *EditFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPla
 		afterHash:    ContentHash(after),
 		summary:      fmt.Sprintf("edit %s", args.Path),
 		approvalKey:  key,
+		fileGrantKey: fileGrantKey,
 	})
-	return agent.ToolPlan{Effect: eff, Preview: harnessPreview(reason, unifiedDiff(args.Path, before, after, true)), ApprovalKey: key}, nil
+	return agent.ToolPlan{Effect: eff, Preview: harnessPreview(reason, unifiedDiff(args.Path, before, after, true)), ApprovalKey: key, FileGrant: fileGrant}, nil
 }
 
 func (t *EditFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
