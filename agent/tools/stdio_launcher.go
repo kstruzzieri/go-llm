@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -353,6 +354,20 @@ func buildStdioWaitError(exitErr, observeErr, signalErr, cleanupErr error) error
 		SignalErr:  signalErr,
 		CleanupErr: cleanupErr,
 	}
+}
+
+// classifyStdioReapErr separates a normal non-zero/signal exit (*exec.ExitError)
+// from an infrastructure reap failure so Wait never masks a failed reap inside
+// ExitErr (where NonExitErr would ignore it).
+func classifyStdioReapErr(reapErr error) (exitErr, observeErr error) {
+	if reapErr == nil {
+		return nil, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(reapErr, &ee) {
+		return reapErr, nil
+	}
+	return nil, fmt.Errorf("reap stdio process: %w", reapErr)
 }
 
 // stdioStderrBuffer is the launcher-owned bounded stderr sink. Write always

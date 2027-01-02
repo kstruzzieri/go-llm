@@ -38,7 +38,8 @@ func requireNativeStdioSandbox(t *testing.T, ws string) SandboxRuntime {
 	t.Helper()
 	rt := nativeStdioRuntime(t)
 	if err := ValidateSandbox(SandboxConfig{Runtime: rt}, ws); err != nil {
-		if os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1" || os.Getenv("GO_LLM_REQUIRE_BWRAP") == "1" {
+		if (rt == SandboxRuntimeSeatbelt && os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1") ||
+			(rt == SandboxRuntimeBwrap && os.Getenv("GO_LLM_REQUIRE_BWRAP") == "1") {
 			t.Fatalf("native sandbox %s required but unavailable: %v", rt, err)
 		}
 		t.Skipf("native sandbox %s unavailable on this host: %v", rt, err)
@@ -228,7 +229,7 @@ func TestStdioLauncherBehavioral(t *testing.T) {
 			Path:        exe,
 			Argv:        []string{exe, "serve"},
 			Dir:         ws,
-			Env:         []string{"PATH=.:/usr/bin::relative:/bin", "EXPLICIT_SECRET=" + explicitSecret, "LARGE_ENV=" + bigVal},
+			Env:         []string{"PATH=.:/usr/bin::relative:/bin", "EXPLICIT_SECRET=" + explicitSecret, "LARGE_ENV=" + bigVal, "EMPTY_VAL=", "FLAG_VAL=--bind"},
 			ExeIdentity: exeInfo,
 			StderrLimit: 4096,
 		})
@@ -250,6 +251,12 @@ func TestStdioLauncherBehavioral(t *testing.T) {
 		if got, _ := envMap["LARGE_ENV"].(string); len(got) != len(bigVal) {
 			t.Fatalf("LARGE_ENV len = %d, want %d", len(got), len(bigVal))
 		}
+		if got, ok := envMap["EMPTY_VAL"]; !ok || got != "" {
+			t.Fatalf("EMPTY_VAL = (%v, %t), want (\"\", true)", got, ok)
+		}
+		if got, _ := envMap["FLAG_VAL"].(string); got != "--bind" {
+			t.Fatalf("FLAG_VAL = %q, want --bind", got)
+		}
 		if got, _ := envMap["PATH"].(string); got != "/usr/bin:/bin" {
 			t.Fatalf("PATH = %q, want /usr/bin:/bin", got)
 		}
@@ -268,11 +275,22 @@ func TestStdioLauncherBehavioral(t *testing.T) {
 		// (no leaked host FDs and no leaked bwrap --args fd 3).
 		assertChildOpenFDAllowlist(t, envResp)
 
-		// On Linux, verify /proc/<pid>/cmdline never exposes env secret values.
+		// On Linux, verify /proc/<pid>/cmdline is readable while live, uses
+		// --args, and never exposes --setenv or env secret values.
 		if runtime.GOOS == "linux" {
 			cmdline, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(proc.PID()), "cmdline"))
-			if err == nil && strings.Contains(string(cmdline), explicitSecret) {
-				t.Fatalf("bwrap /proc/%d/cmdline exposed secret env value", proc.PID())
+			if err != nil {
+				t.Fatalf("read /proc/%d/cmdline: %v", proc.PID(), err)
+			}
+			if len(cmdline) == 0 {
+				t.Fatalf("empty /proc/%d/cmdline for live bwrap process", proc.PID())
+			}
+			cmdStr := string(cmdline)
+			if !strings.Contains(cmdStr, "--args\x003\x00") {
+				t.Fatalf("bwrap /proc/%d/cmdline missing --args 3: %q", proc.PID(), cmdStr)
+			}
+			if strings.Contains(cmdStr, "--setenv") || strings.Contains(cmdStr, explicitSecret) || strings.Contains(cmdStr, bigVal) {
+				t.Fatalf("bwrap /proc/%d/cmdline exposed env arguments or secret value", proc.PID())
 			}
 		}
 

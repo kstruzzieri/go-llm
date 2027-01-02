@@ -247,8 +247,9 @@ func (b *bwrapBackend) startStdioWithHooks(ctx context.Context, rootIdentity os.
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}); err != nil {
-		sigErr, _ := killAndReap()
-		return nil, errors.Join(err, sigErr)
+		sigErr, reapErr := killAndReap()
+		_, reapObsErr := classifyStdioReapErr(reapErr)
+		return nil, errors.Join(err, sigErr, reapObsErr)
 	}
 
 	observeFn := newProcessExitObserver
@@ -266,17 +267,18 @@ func (b *bwrapBackend) startStdioWithHooks(ctx context.Context, rootIdentity os.
 
 	observer, obsErr := observeFn(pid)
 	if obsErr != nil {
-		var sigErr error
+		var sigErr, reapErr error
 		if !errors.Is(obsErr, syscall.ECHILD) {
-			sigErr, _ = killAndReap()
+			sigErr, reapErr = killAndReap()
 		} else {
-			_ = cmd.Wait()
+			reapErr = cmd.Wait()
 			closeStderr()
 			if stderrDone != nil {
 				<-stderrDone
 			}
 		}
-		return nil, errors.Join(fmt.Errorf("tools: observe stdio process exit: %w", obsErr), sigErr)
+		_, reapObsErr := classifyStdioReapErr(reapErr)
+		return nil, errors.Join(fmt.Errorf("tools: observe stdio process exit: %w", obsErr), sigErr, reapObsErr)
 	}
 
 	started = true
@@ -291,7 +293,8 @@ func (b *bwrapBackend) startStdioWithHooks(ctx context.Context, rootIdentity os.
 			if closeObsErr := observer.Close(); closeObsErr != nil {
 				observeErr = errors.Join(observeErr, fmt.Errorf("close exit observer: %w", closeObsErr))
 			}
-			reapErr := cmd.Wait()
+			exitErr, reapObsErr := classifyStdioReapErr(cmd.Wait())
+			observeErr = errors.Join(observeErr, reapObsErr)
 			var stderrErr error
 			if stderrDone != nil {
 				t := time.NewTimer(waitDelay)
@@ -304,7 +307,7 @@ func (b *bwrapBackend) startStdioWithHooks(ctx context.Context, rootIdentity os.
 					stderrErr = fmt.Errorf("tools: stdio stderr drain: %w", exec.ErrWaitDelay)
 				}
 			}
-			waitErr = buildStdioWaitError(reapErr, observeErr, signalErr, stderrErr)
+			waitErr = buildStdioWaitError(exitErr, observeErr, signalErr, stderrErr)
 		})
 		return waitErr
 	}

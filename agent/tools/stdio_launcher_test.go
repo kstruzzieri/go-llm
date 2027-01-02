@@ -555,6 +555,27 @@ func TestStdioWaitErrorSeparation(t *testing.T) {
 	if onlyExit := (&StdioWaitError{ExitErr: exitErr}).NonExitErr(); onlyExit != nil {
 		t.Fatalf("exit-only NonExitErr = %v, want nil", onlyExit)
 	}
+
+	t.Run("classifyStdioReapErr_separates_exit_from_reap_failure", func(t *testing.T) {
+		if ex, obs := classifyStdioReapErr(nil); ex != nil || obs != nil {
+			t.Fatalf("nil reapErr = (%v, %v), want (nil, nil)", ex, obs)
+		}
+		if ex, obs := classifyStdioReapErr(exitErr); ex != exitErr || obs != nil {
+			t.Fatalf("ExitError = (%v, %v), want (%v, nil)", ex, obs, exitErr)
+		}
+		reapFail := errors.New("wait4 ECHILD")
+		ex, obs := classifyStdioReapErr(reapFail)
+		if ex != nil {
+			t.Fatalf("non-exit reap failure populated ExitErr: %v", ex)
+		}
+		if !errors.Is(obs, reapFail) {
+			t.Fatalf("non-exit reap failure ObserveErr = %v, want wrapping %v", obs, reapFail)
+		}
+		we := buildStdioWaitError(ex, obs, nil, nil).(*StdioWaitError)
+		if !errors.Is(we.NonExitErr(), reapFail) {
+			t.Fatalf("NonExitErr = %v, want wrapping %v", we.NonExitErr(), reapFail)
+		}
+	})
 }
 
 func TestStdioStderrBuffer(t *testing.T) {

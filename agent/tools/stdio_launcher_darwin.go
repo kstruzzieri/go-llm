@@ -343,9 +343,13 @@ func startNativeStdioDarwin(
 			if closeObsErr := observer.Close(); closeObsErr != nil {
 				observeErr = errors.Join(observeErr, fmt.Errorf("close exit observer: %w", closeObsErr))
 			}
+			var exitErr error
 			state, reapErr := osProc.Wait()
-			if reapErr == nil && state != nil && !state.Success() {
-				reapErr = &exec.ExitError{ProcessState: state}
+			if reapErr != nil {
+				_, reapObsErr := classifyStdioReapErr(reapErr)
+				observeErr = errors.Join(observeErr, reapObsErr)
+			} else if state != nil && !state.Success() {
+				exitErr = &exec.ExitError{ProcessState: state}
 			}
 			var stderrErr error
 			if stderrDone != nil {
@@ -363,7 +367,7 @@ func startNativeStdioDarwin(
 			if onReap != nil {
 				cleanErr = onReap()
 			}
-			waitErr = buildStdioWaitError(reapErr, observeErr, signalErr, errors.Join(stderrErr, cleanErr))
+			waitErr = buildStdioWaitError(exitErr, observeErr, signalErr, errors.Join(stderrErr, cleanErr))
 		})
 		return waitErr
 	}
