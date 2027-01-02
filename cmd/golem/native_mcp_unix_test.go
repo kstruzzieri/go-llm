@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -21,7 +23,10 @@ import (
 
 func buildCLISandboxMCPFixture(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "sandbox-mcp-fixture")
+	// Keep basename <= 15 bytes (Linux TASK_COMM_LEN-1) so /proc/<pid>/comm
+	// matches without truncation when auditing host-namespace reaping under
+	// Bubblewrap's --unshare-pid namespace.
+	bin := filepath.Join(t.TempDir(), "golem-mcp-fixt")
 	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, "../../mcpclient/testdata/sandbox_mcp_fixture")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -65,6 +70,88 @@ func assertCLIHostPIDReaped(t *testing.T, pid int) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("sandboxed MCP subprocess PID %d still alive after shutdown (last signal-0 err: %v)", pid, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func findLinuxFixtureHostPIDs(fixtureBin string) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	canonBin := fixtureBin
+	if resolved, rerr := filepath.EvalSymlinks(fixtureBin); rerr == nil {
+		canonBin = resolved
+	}
+	wantBase := filepath.Base(fixtureBin)
+	wantUID := uint32(os.Getuid())
+	selfPID := os.Getpid()
+
+	var pids []int
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, perr := strconv.Atoi(ent.Name())
+		if perr != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		procDir := "/proc/" + ent.Name()
+		cmdline, _ := os.ReadFile(procDir + "/cmdline")
+		if len(cmdline) > 0 {
+			if bytes.Contains(cmdline, []byte(fixtureBin)) || bytes.Contains(cmdline, []byte(canonBin)) {
+				pids = append(pids, pid)
+			}
+			continue
+		}
+		info, serr := os.Stat(procDir)
+		if serr != nil {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != wantUID {
+			continue
+		}
+		comm, cerr := os.ReadFile(procDir + "/comm")
+		if cerr != nil {
+			continue
+		}
+		if strings.TrimSpace(string(comm)) == wantBase {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func assertCLISandboxedFixtureReaped(t *testing.T, policy agenttools.SandboxConfig, reportedPID int, fixtureBin string, liveBwrapHostPIDs []int) {
+	t.Helper()
+	if policy.Runtime != agenttools.SandboxRuntimeBwrap {
+		assertCLIHostPIDReaped(t, reportedPID)
+		return
+	}
+	// Under Bubblewrap (--unshare-pid), os.Getpid() inside the MCP server
+	// reports its namespace-local PID (PID 2 under bwrap's PID 1 init), which
+	// collides with host [kthreadd] (PID 2) on Linux hosts if probed directly
+	// via kill(2, 0). Verify PID-namespace isolation via reportedPID and verify
+	// host-namespace reaping using the outer /proc PIDs observed while live.
+	if reportedPID < 1 || reportedPID > 2 {
+		t.Fatalf("expected bwrap PID-namespace child PID in [1,2], got %d", reportedPID)
+	}
+	if len(liveBwrapHostPIDs) == 0 {
+		t.Fatalf("expected to observe live sandboxed MCP process %q in /proc during REPL turn", fixtureBin)
+	}
+	for _, hpid := range liveBwrapHostPIDs {
+		assertCLIHostPIDReaped(t, hpid)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		remaining := findLinuxFixtureHostPIDs(fixtureBin)
+		if len(remaining) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sandboxed MCP fixture %q still present in /proc after shutdown: host PIDs %v", fixtureBin, remaining)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -130,7 +217,11 @@ func TestNativeSandboxMCPBehavioralCLI(t *testing.T) {
 			}
 		}()
 
-		var fsArgsJSON, netArgsJSON string
+		var (
+			fsArgsJSON, netArgsJSON string
+			livePIDsMu              sync.Mutex
+			liveBwrapHostPIDs       []int
+		)
 		cfgPath, rawRoot, requests := fenceWireHarness(t, func(req wireRequest) []string {
 			switch len(req.toolMessages()) {
 			case 0:
@@ -140,6 +231,11 @@ func TestNativeSandboxMCPBehavioralCLI(t *testing.T) {
 			case 2:
 				return sseToolCall("c3", "mcp__sb__probe_env", `{}`)
 			case 3:
+				if policy.Runtime == agenttools.SandboxRuntimeBwrap {
+					livePIDsMu.Lock()
+					liveBwrapHostPIDs = findLinuxFixtureHostPIDs(fixtureBin)
+					livePIDsMu.Unlock()
+				}
 				return sseToolCall("c4", "write_file", `{"path":"post_exposure.txt","content":"should-not-write"}`)
 			default:
 				return sseAnswer("all-probes-complete")
@@ -296,7 +392,10 @@ func TestNativeSandboxMCPBehavioralCLI(t *testing.T) {
 		if err := json.Unmarshal([]byte(unframeWireToolResult(toolMsgs[2].Content)), &envRes); err != nil {
 			t.Fatalf("decode probe_env result %q: %v", toolMsgs[2].Content, err)
 		}
-		assertCLIHostPIDReaped(t, envRes.PID)
+		livePIDsMu.Lock()
+		observedHostPIDs := append([]int(nil), liveBwrapHostPIDs...)
+		livePIDsMu.Unlock()
+		assertCLISandboxedFixtureReaped(t, policy, envRes.PID, fixtureBin, observedHostPIDs)
 
 		wantMCPEntry := "mcp=" + expectedMCPPermissionEntry("sb", policy)
 		if !strings.Contains(errText, wantMCPEntry) {

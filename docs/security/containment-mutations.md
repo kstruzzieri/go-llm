@@ -14813,6 +14813,6 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
    	return servers, nil
    }
   ```
-- Baseline and replay: `TestNativeSandboxMCPBehavioralCLI` passed without the overlay. Mutant failed `TestNativeSandboxMCPBehavioralCLI` (`native_mcp_unix_test.go:198: native inspect connection sandbox = "unconfined", want "runtime=\"seatbelt\""`). Passed again without the overlay.
+- Baseline and replay: `TestNativeSandboxMCPBehavioralCLI` passed without the overlay. Mutant failed `TestNativeSandboxMCPBehavioralCLI` (`native_mcp_unix_test.go:294: native inspect connection sandbox = "unconfined", want "runtime=\"seatbelt\""`). Passed again without the overlay.
 - Kind: guard
 - Notes: Omitting `.WithSandbox(sandbox)` in `withMCPPolicyAndSandbox` leaves `-mcp-stdio` servers unconfined on the host when `-sandbox seatbelt|bwrap` is selected.
