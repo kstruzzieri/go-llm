@@ -247,6 +247,39 @@ type contextAssemblySpan struct {
 	ByOmissionReason map[string]int `json:"by_omission_reason,omitempty"`
 }
 
+// interceptionFindingLite is one content-light finding inside an
+// interceptionSpan (#519). It keeps only bounded identifiers, verdict/risk,
+// and target metadata — never Finding.Detail or any inspected text.
+type interceptionFindingLite struct {
+	Interceptor string `json:"interceptor"`
+	Rule        string `json:"rule"`
+	Verdict     string `json:"verdict"`
+	Risk        int    `json:"risk"`
+	Target      string `json:"target"`
+	ToolCallID  string `json:"tool_call_id,omitempty"`
+}
+
+// interceptionSpan records one interceptor hook invocation that produced
+// findings (#519). A new span kind within SchemaVersion 2: runs with no
+// findings emit zero interception spans and stay byte-identical to before.
+//
+// Strictly content-light: it never serializes Finding.Detail, prompts,
+// assistant text, tool arguments, or tool outputs.
+type interceptionSpan struct {
+	SchemaVersion    int                       `json:"schema_version"`
+	RunID            string                    `json:"run_id"`
+	SpanID           string                    `json:"span_id"`
+	ParentID         string                    `json:"parent_id"`
+	Kind             string                    `json:"kind"` // "interception"
+	Step             int                       `json:"step"`
+	StartedAt        string                    `json:"started_at,omitempty"`
+	Hook             string                    `json:"hook"`
+	Verdict          string                    `json:"verdict"`
+	RiskContribution int                       `json:"risk_contribution"`
+	ToolCallID       string                    `json:"tool_call_id,omitempty"`
+	Findings         []interceptionFindingLite `json:"findings"`
+}
+
 // effectString renders an EffectClass bitset as a stable, content-light label.
 // There is no agent.EffectClass.String(), so agenttrace owns this projection.
 func effectString(c agent.EffectClass) string {

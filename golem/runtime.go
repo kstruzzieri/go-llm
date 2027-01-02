@@ -1371,7 +1371,10 @@ type eventObserver struct {
 	host      agent.Observer
 }
 
-var _ agent.RetrievalPresentationObserver = (*eventObserver)(nil)
+var (
+	_ agent.RetrievalPresentationObserver = (*eventObserver)(nil)
+	_ agent.InterceptionObserver          = (*eventObserver)(nil)
+)
 
 type hostObserverError struct {
 	err error
@@ -1476,6 +1479,16 @@ func (o *eventObserver) OnContextAssembly(ctx context.Context, event agent.Conte
 func (o *eventObserver) OnRetrievalPresentation(ctx context.Context, event agent.RetrievalPresentationEvent) error {
 	if host, ok := o.host.(agent.RetrievalPresentationObserver); ok {
 		return wrapHostObserverError(host.OnRetrievalPresentation(ctx, event))
+	}
+	return nil
+}
+
+// OnInterception forwards interceptor hook findings only to opted-in host
+// observers (such as Golem's content-light telemetry sink); it deliberately
+// has no protocol event equivalent (#519).
+func (o *eventObserver) OnInterception(ctx context.Context, event agent.InterceptionEvent) error {
+	if host, ok := o.host.(agent.InterceptionObserver); ok {
+		return wrapHostObserverError(host.OnInterception(ctx, event))
 	}
 	return nil
 }
