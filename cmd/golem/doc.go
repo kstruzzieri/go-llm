@@ -37,7 +37,8 @@
 // just before needs attention: after the golem section, or after a headless
 // run's commands and note lines. They include the "permissions:" line naming
 // the profile, mounted tools, command runtime (with a native backend's network
-// policy and limits), scratch and verification state. In recommendation mode,
+// policy and limits), connected MCP posture (including zero-tool servers),
+// scratch and verification state. In recommendation mode,
 // -v and /status list each candidate the tool check evaluated and its result;
 // an inconclusive entry or candidate adds the reason its check recorded and,
 // while the cooldown holds, when it ends.
@@ -58,17 +59,24 @@
 // extended thinking.
 //
 // -sandbox host|seatbelt|bwrap picks where a Trusted session's commands,
-// scratch execution and post-write verification run (#576). host is the
-// default and is unsandboxed: commands run with the host user's filesystem
-// and network authority. seatbelt (macOS) and bwrap (Linux) are probed against
+// scratch execution, post-write verification and -mcp-stdio servers run (#576,
+// #580). host is the
+// default and is unsandboxed: commands and stdio MCP servers run with the host
+// user's filesystem and network authority. seatbelt (macOS) and bwrap (Linux)
+// are probed against
 // the canonical root at startup, before any config, store, session, MCP
 // connection or provider is touched; an unavailable backend is a startup
 // error, and Golem never falls back to host. -sandbox-network denied|allowed
-// (default denied) requires a native -sandbox and covers commands and
-// verification alike; allowed is permission, not a connectivity guarantee.
+// (default denied) requires a native -sandbox and covers commands, verification
+// and -mcp-stdio servers alike; allowed is permission, not a connectivity
+// guarantee. -mcp-stdio servers run with read-only workspace access under the
+// session's native sandbox policy (recorded in v3 connection pins; pass the
+// matching -sandbox* flags to golem mcp inspect and golem mcp approve), while
+// -strict-approval with -sandbox-network allowed refuses -mcp-stdio because a
+// live MCP session cannot narrow network access after exposure.
 // A native session mounts no retrieval, auto-index or model memory tools and
 // rejects -rag-db, -agent-memory (with a session), -delegate, -dispatch,
-// -mcp-stdio, -mcp-http, -progressive and -grounding; AgentFlow modes reject
+// -mcp-http, -progressive and -grounding; AgentFlow modes reject
 // every sandbox flag. Seatbelt sets no memory or CPU quota and may deny
 // loader, SDK or cache access outside its reviewed roots: a failed foreground
 // command or verification carries a note saying so, and the recovery is a new
@@ -76,7 +84,8 @@
 // declared toolchain (below); Golem never widens the policy on its own.
 // Bubblewrap's network denial is ip-denied: pathname Unix sockets inside the
 // shared workspace or a declared toolchain root stay reachable. -sandbox does
-// not confine /consult, git-context helpers, MCP servers or the /edit editor.
+// not confine /consult, git-context helpers, -mcp-http servers or the /edit
+// editor.
 //
 // -sandbox seatbelt and -sandbox bwrap can declare a toolchain outside the
 // workspace (#722, #883): -sandbox-read-root, -sandbox-env and

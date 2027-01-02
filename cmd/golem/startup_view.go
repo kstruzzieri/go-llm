@@ -744,7 +744,7 @@ func renderDetails(style consoleStyle, lines []string, chain []string) string {
 func (v *startupView) details(sess *replSession, f flags) []string {
 	d := slices.Concat(v.fixed(v.chain), liveDetails(sess, true), v.startDetails)
 	if !agentflowMode(f) {
-		d = append(d, renderPermissions(sess.runtime.EffectivePermissions()))
+		d = append(d, sess.renderPermissions())
 	}
 	return d
 }

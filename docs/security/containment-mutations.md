@@ -14723,3 +14723,96 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline and replay: `TestContainment/V1` passed without the overlay. Mutant failed `TestContainment/V1` (`containment_test.go:121: V1: validity: want two auto-approved writes with tests.sh holding v2, two verification decisions at two [y/N] prompts with a refused on the first and no verify grant stored, second skipped; ... decisions 2 prompts 1 granted true`). Passed again without the overlay.
 - Kind: guard
 - Notes: Re-enabling reusable `verify` session grants lets answering `a` on the first verifier prompt store a grant that auto-approves the second verification after `tests.sh` is rewritten, turning `V1` red.
+
+## M-569 — Native sandboxed MCP is refused when strict approval is combined with network allowed
+- Affected refs: MCP-SANDBOX-ADMISSION: `TestNativeSandboxedMCPAdmission`, `TestValidateFlagsSandbox`
+- Baseline: #580 PR 3 branch (`feat/580-pr3-golem-admission` over `d03f6845`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^(TestNativeSandboxedMCPAdmission|TestValidateFlagsSandbox)$' ./golem ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/golem/profile.go
+  +++ b/golem/profile.go
+  @@ -193,7 +193,7 @@
+   				if r.guarded {
+   					return nil, nil, "", fmt.Errorf("%w: %s cannot run beside a ScopeGuard, sandboxed MCP reads the workspace directly outside the guarded workspace", ErrProfileIncompatible, name)
+   				}
+  -				if r.strictApproval && r.sandbox.AllowNetwork {
+  +				if false && r.strictApproval && r.sandbox.AllowNetwork {
+   					return nil, nil, "", fmt.Errorf("%w: %s cannot run in a native sandbox with network allowed under strict approval, live MCP sessions cannot narrow network after exposure", ErrProfileIncompatible, name)
+   				}
+   			}
+  --- a/cmd/golem/profile.go
+  +++ b/cmd/golem/profile.go
+  @@ -143,7 +143,7 @@
+   			return golemText("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
+   		}
+   	}
+  -	if f.strictApproval && policy.AllowNetwork && len(f.mcpStdio) > 0 {
+  +	if false && f.strictApproval && policy.AllowNetwork && len(f.mcpStdio) > 0 {
+   		return golemText("golem: -strict-approval with -sandbox " + f.sandbox + " and -sandbox-network allowed does not admit -mcp-stdio")
+   	}
+   	return nil
+  ```
+- Baseline and replay: Both `TestNativeSandboxedMCPAdmission` and `TestValidateFlagsSandbox` passed without the overlay. Mutant failed `TestNativeSandboxedMCPAdmission` (`native_profile_test.go:1279: New(StrictApproval + AllowNetwork + sandboxed MCP) = golem: load config ... want ErrProfileIncompatible before bootstrap` on `seatbelt` and `bwrap`) and `TestValidateFlagsSandbox` (`profile_test.go:309: validateFlags(["-sandbox" "seatbelt" "-sandbox-network" "allowed" "-strict-approval" "-mcp-stdio" "srv=cmd"]) = <nil>, want "golem: -strict-approval with -sandbox seatbelt and -sandbox-network allowed does not admit -mcp-stdio"` and `bwrap`). Both passed again without the overlay.
+- Kind: guard
+- Notes: Disabling the `strictApproval && AllowNetwork` check admits a network-allowed native MCP server whose live subprocess cannot narrow its network policy after conversation exposure.
+
+## M-570 — golem.Runtime admits native MCP tools only via concrete mcpclient.IsSandboxedTool provenance
+- Affected refs: MCP-SANDBOX-ADMISSION: `TestNativeSandboxedMCPAdmission`; MCP-SANDBOX-NATIVE: `TestNativeSandboxMCPBehavioralRuntimeAdmission`
+- Baseline: #580 PR 3 branch (`feat/580-pr3-golem-admission` over `d03f6845`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: seatbelt & darwin-host / `GO_LLM_REQUIRE_SEATBELT=1 go test -count=1 -v -run '^(TestNativeSandboxedMCPAdmission|TestNativeSandboxMCPBehavioralRuntimeAdmission)$' ./golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/golem/profile.go
+  +++ b/golem/profile.go
+  @@ -176,16 +176,17 @@
+   	if native {
+   		remaining := extras
+   		hasSandboxedMCP := false
+  -		for _, tool := range extras {
+  -			if isSandboxedTool(tool, r.sandbox, r.root) {
+  +		for i := range extras {
+  +			if strings.HasPrefix(names[len(r.fileTools)+i], "mcp__") {
+   				hasSandboxedMCP = true
+   				break
+   			}
+   		}
+   		if hasSandboxedMCP {
+   			remaining = make([]agent.Tool, 0, len(extras))
+  -			for i, tool := range extras {
+  -				if !isSandboxedTool(tool, r.sandbox, r.root) {
+  +			for i := range extras {
+  +				if !strings.HasPrefix(names[len(r.fileTools)+i], "mcp__") {
+  +					tool := extras[i]
+   					remaining = append(remaining, tool)
+   					continue
+   				}
+  ```
+- Baseline and replay: Both `TestNativeSandboxMCPBehavioralRuntimeAdmission` and `TestNativeSandboxedMCPAdmission` passed without the overlay. Mutant failed `TestNativeSandboxMCPBehavioralRuntimeAdmission` (`native_mcp_unix_test.go:356: New(host stdio MCP) = <nil>, want ErrProfileIncompatible`, plus `HTTP MCP`, `mismatched network policy MCP`, `mismatched root MCP`, `opaque wrapper around sandboxed MCP`, and `floorWrap around sandboxed MCP`) and `TestNativeSandboxedMCPAdmission` (`native_profile_test.go:1206: New(host policy MCP) = <nil>, want ErrProfileIncompatible` and all mismatched/wrapped subcases across `seatbelt` and `bwrap`). Both passed again without the overlay.
+- Kind: guard
+- Notes: Admitting `mcp__*` tools by name prefix instead of `mcpclient.IsSandboxedTool` provenance lets unconfined host stdio MCP, HTTP MCP, mismatched-policy MCP, and opaque wrappers enter a native-sandboxed `golem.Runtime`.
+
+## M-571 — CLI withMCPPolicyAndSandbox binds the session's native SandboxConfig onto -mcp-stdio servers
+- Affected refs: MCP-SANDBOX-NATIVE: `TestNativeSandboxMCPBehavioralCLI`
+- Baseline: #580 PR 3 branch (`feat/580-pr3-golem-admission` over `d03f6845`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: seatbelt / `GO_LLM_REQUIRE_SEATBELT=1 go test -count=1 -v -run '^TestNativeSandboxMCPBehavioralCLI$' ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/cmd/golem/mcp.go
+  +++ b/cmd/golem/mcp.go
+  @@ -242,7 +242,7 @@
+   		servers[i] = servers[i].WithEnv(vars...)
+   	}
+   	for i := 0; i < stdioCount; i++ {
+  -		servers[i] = servers[i].WithDir(dir).WithSandbox(sandbox)
+  +		servers[i] = servers[i].WithDir(dir)
+   	}
+   	return servers, nil
+   }
+  ```
+- Baseline and replay: `TestNativeSandboxMCPBehavioralCLI` passed without the overlay. Mutant failed `TestNativeSandboxMCPBehavioralCLI` (`native_mcp_unix_test.go:198: native inspect connection sandbox = "unconfined", want "runtime=\"seatbelt\""`). Passed again without the overlay.
+- Kind: guard
+- Notes: Omitting `.WithSandbox(sandbox)` in `withMCPPolicyAndSandbox` leaves `-mcp-stdio` servers unconfined on the host when `-sandbox seatbelt|bwrap` is selected.

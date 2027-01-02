@@ -18,6 +18,7 @@ import (
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -196,9 +197,10 @@ func TestShouldStartAutoIndexSuppressed(t *testing.T) {
 }
 
 // nativeUnadmitted are spec section 3.2's extension requests a native
-// session rejects at validation (#576): MCP, retrieval, model memory,
-// delegate and dispatch. The args reuse trustedSelectors' argv.
-var nativeUnadmitted = []string{"-mcp-stdio", "-mcp-http", "-rag-db", "-agent-memory", "-delegate", "-dispatch", "-progressive", "-grounding"}
+// session rejects at validation (#576, updated by #580 to admit -mcp-stdio):
+// HTTP MCP, retrieval, model memory, delegate and dispatch. The args reuse
+// trustedSelectors' argv.
+var nativeUnadmitted = []string{"-mcp-http", "-rag-db", "-agent-memory", "-delegate", "-dispatch", "-progressive", "-grounding"}
 
 func TestValidateFlagsSandbox(t *testing.T) {
 	type row struct {
@@ -222,6 +224,14 @@ func TestValidateFlagsSandbox(t *testing.T) {
 		{"bwrap", []string{"-sandbox", "bwrap"}, ""},
 		{"seatbelt network denied", []string{"-sandbox", "seatbelt", "-sandbox-network", "denied"}, ""},
 		{"bwrap network allowed", []string{"-sandbox", "bwrap", "-sandbox-network", "allowed"}, ""},
+		{"seatbelt mcp-stdio", []string{"-sandbox", "seatbelt", "-mcp-stdio", "srv=cmd"}, ""},
+		{"bwrap mcp-stdio", []string{"-sandbox", "bwrap", "-mcp-stdio", "srv=cmd"}, ""},
+		{"seatbelt strict denied mcp-stdio", []string{"-sandbox", "seatbelt", "-strict-approval", "-mcp-stdio", "srv=cmd"}, ""},
+		{"bwrap strict denied mcp-stdio", []string{"-sandbox", "bwrap", "-sandbox-network", "denied", "-strict-approval", "-mcp-stdio", "srv=cmd"}, ""},
+		{"seatbelt strict allowed mcp-stdio refused", []string{"-sandbox", "seatbelt", "-sandbox-network", "allowed", "-strict-approval", "-mcp-stdio", "srv=cmd"},
+			"golem: -strict-approval with -sandbox seatbelt and -sandbox-network allowed does not admit -mcp-stdio"},
+		{"bwrap strict allowed mcp-stdio refused", []string{"-sandbox", "bwrap", "-sandbox-network", "allowed", "-strict-approval", "-mcp-stdio", "srv=cmd"},
+			"golem: -strict-approval with -sandbox bwrap and -sandbox-network allowed does not admit -mcp-stdio"},
 		{"trusted seatbelt", []string{"-profile", "trusted", "-sandbox", "seatbelt"}, ""},
 		{"native writes and exec", []string{"-sandbox", "bwrap", "-allow-write", "-allow-exec", "-scratch"}, ""},
 		{"host keeps extensions", []string{"-sandbox", "host", "-delegate", "-rag-db", "x.db"}, ""},
@@ -294,6 +304,7 @@ func TestValidateFlagsSandbox(t *testing.T) {
 				}
 				return
 			}
+			// containment: MCP-SANDBOX-ADMISSION
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("validateFlags(%q) = %v, want %q", tc.args, err, tc.want)
 			}
@@ -404,31 +415,78 @@ func TestRenderPermissionsFormat(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ep   golemruntime.EffectivePermissions
+		mcp  []string
 		want string
 	}{
 		{"inspect", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileInspect, Tools: read,
-			Command: golemruntime.CommandPermissions{Runtime: "n/a", Network: "n/a"}, Verification: golemruntime.Verification{State: "none"}},
+			Command: golemruntime.CommandPermissions{Runtime: "n/a", Network: "n/a"}, Verification: golemruntime.Verification{State: "none"}}, nil,
 			"permissions: profile=inspect tools=read_file,list commands=n/a scratch=off verification=none; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands"},
 		{"host", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
-			Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted", Warning: "W"}, Verification: golemruntime.Verification{State: "armed", Target: "/r"}},
+			Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted", Warning: "W"}, Verification: golemruntime.Verification{State: "armed", Target: "/r"}}, nil,
 			"permissions: profile=trusted tools=read_file,list commands=host (W) scratch=off verification=armed"},
+		{"host with unconfined stdio and http mcp", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
+			Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted", Warning: "W"}, Verification: golemruntime.Verification{State: "none"}},
+			[]string{"fs(stdio,unconfined)", "docs(http)"},
+			"permissions: profile=trusted tools=read_file,list commands=host (W) mcp=fs(stdio,unconfined),docs(http) scratch=off verification=none"},
 		{"native", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
 			Command: golemruntime.CommandPermissions{Runtime: "bwrap", Network: "ip-denied", Limits: []string{"L1", "L2"}},
-			Scratch: true, Verification: golemruntime.Verification{State: "disabled", Target: "/r"}},
+			Scratch: true, Verification: golemruntime.Verification{State: "disabled", Target: "/r"}}, nil,
 			"permissions: profile=trusted tools=read_file,list commands=bwrap network=ip-denied limits=L1; L2 scratch=on verification=disabled"},
+		{"native with zero-tool sandboxed mcp", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
+			Command:      golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied", Limits: []string{"L1"}},
+			Verification: golemruntime.Verification{State: "none"}},
+			[]string{"fs(stdio,seatbelt,workspace=ro,network=denied)"},
+			"permissions: profile=trusted tools=read_file,list commands=seatbelt network=denied limits=L1 mcp=fs(stdio,seatbelt,workspace=ro,network=denied) scratch=off verification=none"},
 		{"native without limits", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
-			Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "allowed"}, Verification: golemruntime.Verification{State: "none"}},
+			Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "allowed"}, Verification: golemruntime.Verification{State: "none"}}, nil,
 			"permissions: profile=trusted tools=read_file,list commands=seatbelt network=allowed limits= scratch=off verification=none"},
 		{"native toolchain", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
 			Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied", Limits: []string{"L1"},
 				ReadOnlyRoots: []string{"/opt/go", "/opt/mod cache"}, DeveloperDirectory: "/Library/Developer/CommandLineTools",
 				Env: []string{"GOCACHE=<private temp>/gocache", "GOPROXY=off"}},
-			Verification: golemruntime.Verification{State: "none"}},
+			Verification: golemruntime.Verification{State: "none"}}, nil,
 			`permissions: profile=trusted tools=read_file,list commands=seatbelt network=denied limits=L1 read-only-roots=["/opt/go", "/opt/mod cache"] developer-dir="/Library/Developer/CommandLineTools" env=["GOCACHE=<private temp>/gocache", "GOPROXY=off"] scratch=off verification=none`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := renderPermissions(tc.ep); got != tc.want {
-				t.Fatalf("renderPermissions =\n %q\nwant\n %q", got, tc.want)
+			if got := renderPermissionsWithMCP(tc.ep, tc.mcp); got != tc.want {
+				t.Fatalf("renderPermissionsWithMCP =\n %q\nwant\n %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectedMCPPermissions(t *testing.T) {
+	mgr := &mcpclient.Manager{}
+	servers := []mcpclient.Server{
+		mcpclient.StdioServer("fs", []string{"/bin/echo"}).WithTools(), // zero selected tools
+		mcpclient.StdioServer("blocked", []string{"/bin/echo"}),
+		mcpclient.HTTPServer("docs", "https://example.test/mcp"),
+	}
+	warns := []error{
+		&mcpclient.FirstPinNotice{Alias: "fs", Digest: "sha256:00"},
+		&mcpclient.AdmissionError{Alias: "blocked", Reason: "pin_missing"},
+	}
+	for _, tc := range []struct {
+		name    string
+		mgr     *mcpclient.Manager
+		sandbox agenttools.SandboxConfig
+		want    []string
+	}{
+		{"nil manager", nil, agenttools.SandboxConfig{}, nil},
+		{"host unconfined + http, blocked excluded, zero-tool connected included", mgr, agenttools.SandboxConfig{},
+			[]string{"fs(stdio,unconfined)", "docs(http)"}},
+		{"seatbelt denied", mgr, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt},
+			[]string{"fs(stdio,seatbelt,workspace=ro,network=denied)", "docs(http)"}},
+		{"seatbelt allowed", mgr, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt, AllowNetwork: true},
+			[]string{"fs(stdio,seatbelt,workspace=ro,network=allowed)", "docs(http)"}},
+		{"bwrap ip-denied", mgr, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap},
+			[]string{"fs(stdio,bwrap,workspace=ro,network=ip-denied)", "docs(http)"}},
+		{"bwrap allowed", mgr, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true},
+			[]string{"fs(stdio,bwrap,workspace=ro,network=allowed)", "docs(http)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := connectedMCPPermissions(servers, 2, tc.mgr, warns, tc.sandbox); !slices.Equal(got, tc.want) {
+				t.Fatalf("connectedMCPPermissions = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -460,7 +518,7 @@ func TestParseFlags_SandboxHelp(t *testing.T) {
 	// The flag package wraps nothing: each usage string is one line after
 	// its "  -name string" header.
 	for _, want := range []string{
-		"  -sandbox string\n    \tcommand sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor\n",
+		"  -sandbox string\n    \tcommand and -mcp-stdio sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; -mcp-stdio gets read-only workspace access; does not confine /consult, git context, -mcp-http or the /edit editor\n",
 		"  -sandbox-network string\n    \tnetwork policy for -sandbox seatbelt|bwrap: denied (default) or allowed\n",
 		"  -sandbox-read-root value\n    \tread-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store\n",
 		"  -sandbox-env value\n    \tset NAME=VALUE for -sandbox seatbelt|bwrap commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false\n",

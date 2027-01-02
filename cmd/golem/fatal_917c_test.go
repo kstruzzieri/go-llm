@@ -2957,7 +2957,7 @@ func TestPromotionCheckInterrupted(t *testing.T) {
 func TestSubcommandRefusalFacts(t *testing.T) {
 	runFatalRows917c(t, []fatalRow917c{
 		{id: "I4-M1 usage", raw: true, args: []string{"mcp"}, exit: 1,
-			want: "golem: usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]"},
+			want: "golem: usage: golem mcp inspect|approve [-root .] [-sandbox host|seatbelt|bwrap [-sandbox-network denied|allowed] [-sandbox-read-root dir] [-sandbox-env NAME=VALUE] [-sandbox-temp-env NAME] [-sandbox-developer-dir]] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]"},
 		{id: "I4-M2 flags", raw: true, args: []string{"mcp", "inspect", "-nope"}, exit: 1, want: "golem: mcp: invalid command flags"},
 		{id: "I4-M3 -mcp-tools", raw: true, args: []string{"mcp", "inspect", "-mcp-tools", "a=x"}, exit: 1,
 			want: "golem: mcp: inspect and approve do not take -mcp-tools; they always review the complete catalog"},

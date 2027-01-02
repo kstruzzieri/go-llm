@@ -80,7 +80,7 @@ func statusDetails(sess *replSession, v *startupView) []string {
 	if last == "" {
 		last = "not yet routed"
 	}
-	return append(d, "last routed: "+displayField(last), renderPermissions(sess.runtime.EffectivePermissions()))
+	return append(d, "last routed: "+displayField(last), sess.renderPermissions())
 }
 
 // projectContextStatus reports the latest observation alongside the last

@@ -3688,6 +3688,72 @@
       "artifacts": []
     },
     {
+      "id": "MCP-SANDBOX-ADMISSION",
+      "source": "issue-580",
+      "requirement": "A native-sandboxed golem.Runtime freezes StrictApproval before initial tool admission, composes mcpclient.IsSandboxedTool with a single agenttools.CheckSandboxBindings pass across New, Replace and ReplaceConfiguration, admits only concrete mcpclient read-only-workspace stdio MCP adapters bound to the exact canonical session root and normalized SandboxConfig (retaining ApprovalAlways, OriginForeign and ReadOnlyTurnTools exclusion), rejects host stdio MCP, HTTP MCP, mismatched-policy MCP, opaque wrappers, ScopeGuard+MCP, and StrictApproval+AllowNetwork+MCP, and the CLI enforces matching -sandbox/-strict-approval/-mcp-http refusals (#580).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./golem",
+          "test": "TestNativeSandboxedMCPAdmission",
+          "file": "golem/native_profile_test.go",
+          "func": "TestNativeSandboxedMCPAdmission"
+        },
+        {
+          "package": "./cmd/golem",
+          "test": "TestValidateFlagsSandbox",
+          "file": "cmd/golem/profile_test.go",
+          "func": "TestValidateFlagsSandbox"
+        }
+      ],
+      "profiles": [
+        "linux-host",
+        "darwin-host"
+      ],
+      "mutations": [
+        "M-569",
+        "M-570"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "MCP-SANDBOX-NATIVE",
+      "source": "issue-580",
+      "requirement": "Under real macOS Seatbelt and Linux Bubblewrap, golem and cmd/golem inspect, approve (writing v3 connection pins binding the normalized sandbox policy), admit and invoke read-only-workspace -mcp-stdio subprocesses with private temp, network policy enforcement, ApprovalAlways, OriginForeign strict-approval exposure, permissions:/status disclosure (including zero-selected-tool connected servers and unconfined host labeling), preflight connection_changed (sandbox) refusal on policy transitions, and clean subprocess reaping on shutdown (#580). Outside this row: long-lived server execution within its sandbox between calls until session close, Bubblewrap ip-denied pathname Unix sockets inside the shared workspace or declared read-only roots, and Seatbelt lack of memory/CPU quotas.",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./golem",
+          "test": "TestNativeSandboxMCPBehavioralRuntimeAdmission",
+          "file": "golem/native_mcp_unix_test.go",
+          "func": "TestNativeSandboxMCPBehavioralRuntimeAdmission"
+        },
+        {
+          "package": "./cmd/golem",
+          "test": "TestNativeSandboxMCPBehavioralCLI",
+          "file": "cmd/golem/native_mcp_unix_test.go",
+          "func": "TestNativeSandboxMCPBehavioralCLI"
+        }
+      ],
+      "profiles": [
+        "seatbelt",
+        "bwrap"
+      ],
+      "mutations": [
+        "M-570",
+        "M-571"
+      ],
+      "artifacts": []
+    },
+    {
       "id": "GUIDANCE-TRUST",
       "source": "issue-452:43",
       "requirement": "Project guidance reaches the model only with matching live consent; a changed or unapproved document is omitted (#431).",

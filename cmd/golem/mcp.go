@@ -195,10 +195,17 @@ var mcpEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // withMCPPolicy applies repeatable -mcp-env 'alias=NAME,...' values (forwarded
 // by name from golem's environment; the CLI never takes values) and runs every
-// stdio server in the canonical workspace root. parseMCPServers places stdio
-// servers first, so servers[:stdioCount] are the stdio ones. Errors name the
-// occurrence and entry by position and never echo supplied text.
+// stdio server in the canonical workspace root without a native sandbox.
 func withMCPPolicy(root string, servers []mcpclient.Server, stdioCount int, envFlags []string) ([]mcpclient.Server, error) {
+	return withMCPPolicyAndSandbox(root, servers, stdioCount, envFlags, agenttools.SandboxConfig{})
+}
+
+// withMCPPolicyAndSandbox applies repeatable -mcp-env 'alias=NAME,...' values,
+// sets the canonical workspace root on every stdio server, and binds sandbox
+// (#580; host zero value leaves stdio servers unconfined). parseMCPServers
+// places stdio servers first, so servers[:stdioCount] are the stdio ones.
+// Errors name the occurrence and entry by position and never echo supplied text.
+func withMCPPolicyAndSandbox(root string, servers []mcpclient.Server, stdioCount int, envFlags []string, sandbox agenttools.SandboxConfig) ([]mcpclient.Server, error) {
 	// The pin store keys a workspace by this same canonical root, so every
 	// spelling of one directory (relative, symlinked, case-flipped) yields
 	// one connection identity.
@@ -235,7 +242,7 @@ func withMCPPolicy(root string, servers []mcpclient.Server, stdioCount int, envF
 		servers[i] = servers[i].WithEnv(vars...)
 	}
 	for i := 0; i < stdioCount; i++ {
-		servers[i] = servers[i].WithDir(dir)
+		servers[i] = servers[i].WithDir(dir).WithSandbox(sandbox)
 	}
 	return servers, nil
 }

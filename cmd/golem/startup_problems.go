@@ -941,6 +941,7 @@ var mcpReasonWords = map[string]string{
 	"incomplete_catalog":  "its tool catalog was incomplete",
 	"invalid_config":      "its server specification is not valid",
 	"launch_invalid":      "its command cannot be launched",
+	"sandbox_unavailable": "its native sandbox is unavailable",
 	"redirect_refused":    "its server redirected golem elsewhere",
 	"destination_refused": "its server is not an allowed destination",
 	"pin_durability":      "its pin may not have been saved",
@@ -978,6 +979,10 @@ type mcpRefusalWording struct {
 // cancellation, caps the names in its lists and starts each later fact
 // lowercase, as it follows "; ".
 func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string) mcpRefusalWording {
+	return mcpRefusalWordsFor(ae, action, restart, again, false)
+}
+
+func mcpRefusalWordsFor(ae *mcpclient.AdmissionError, action, restart, again string, native bool) mcpRefusalWording {
 	alias := field(ae.Alias)
 	name, label := field, func(s string) string { return s }
 	if action != "" {
@@ -1013,6 +1018,7 @@ func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string
 			}
 		}
 	}
+	sandboxInvolved := native || slices.Contains(ae.ConnectionChanges, "sandbox")
 	var w mcpRefusalWording
 	switch {
 	case ae.Reason == "env_unset" && len(ae.Names) > 0:
@@ -1022,6 +1028,16 @@ func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string
 		}
 		words = parts(list(ae.Names), verb)
 		w.fix = parts("set ", list(ae.Names), " for ", alias)
+	case ae.Reason == "sandbox_unavailable":
+		w.fix = parts("check ", keep("-sandbox"), ", ", keep("-sandbox-network"), ", ", keep("-sandbox-read-root"), ", ",
+			keep("-sandbox-developer-dir"), ", ", keep("-sandbox-env"), " and ", keep("-sandbox-temp-env"),
+			" and host sandbox support for ", alias, ", then "+restart)
+	case ae.NeedsReview() && sandboxInvolved:
+		w.fix = parts("review with ", keep("golem mcp inspect"), " using the same ", keep("-root"), ", server, ", keep("-mcp-env"),
+			" and ", keep("-sandbox"), " (", keep("-sandbox-network"), ", ", keep("-sandbox-read-root"), ", ",
+			keep("-sandbox-developer-dir"), ", ", keep("-sandbox-env"), ", ", keep("-sandbox-temp-env"),
+			") arguments and explicit alias=", alias, ", then ", keep("golem mcp approve"),
+			" with those same arguments and the ", keep("-digest"), " and ", keep("-connection"), " it prints")
 	case ae.NeedsReview():
 		w.fix = parts("review with ", keep("golem mcp inspect"), " using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
 			" arguments and explicit alias=", alias, ", then ", keep("golem mcp approve"), " with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
@@ -1080,7 +1096,11 @@ func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string
 // mcpRefusalProblem words an alias the REPL started without as a problem
 // entry, the catalog change listed by name.
 func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
-	w := mcpRefusalWords(ae, "", "restart golem", "run golem again")
+	return mcpRefusalProblemFor(ae, false)
+}
+
+func mcpRefusalProblemFor(ae *mcpclient.AdmissionError, native bool) attentionEntry {
+	w := mcpRefusalWordsFor(ae, "", "restart golem", "run golem again", native)
 	e := attentionEntry{headline: w.headline, consequence: "Golem works without its tools.", fix: w.fix}
 	// Each fact keeps its fields as parts, so wrapping never splits one.
 	addFact := func(fact ...any) {
@@ -1115,11 +1135,15 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 // follows the reason, the catalog change is counts (a tool name is the
 // server's choice) and the repair ends in what to run again.
 func mcpRefusalFacts(ae *mcpclient.AdmissionError, action string) []string {
+	return mcpRefusalFactsFor(ae, action, false)
+}
+
+func mcpRefusalFactsFor(ae *mcpclient.AdmissionError, action string, native bool) []string {
 	retry := "run golem again"
 	if action != "startup" {
 		retry = "run golem mcp " + action + " again"
 	}
-	w := mcpRefusalWords(ae, action, retry, retry)
+	w := mcpRefusalWordsFor(ae, action, retry, retry, native)
 	headline := partsText(w.headline)
 	if rule := ae.ConfigRule(); rule != "" {
 		headline += ": " + rule
@@ -1166,9 +1190,13 @@ func catalogChangeCounts(d mcpclient.CatalogDiff) string {
 // store blocking an alias (that alias's pin_unavailable refusal), in its
 // facts; anything else fixed text.
 func mcpPromptWarning(warning error) string {
+	return mcpPromptWarningFor(warning, false)
+}
+
+func mcpPromptWarningFor(warning error, native bool) string {
 	var refusal *mcpclient.AdmissionError
 	if errors.As(warning, &refusal) {
-		return "warning: mcp: " + strings.Join(mcpRefusalFacts(refusal, "startup"), "; ")
+		return "warning: mcp: " + strings.Join(mcpRefusalFactsFor(refusal, "startup", native), "; ")
 	}
 	return mcpUnknownWarning
 }

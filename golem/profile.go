@@ -9,6 +9,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/mcpclient"
 )
 
 // ErrProfileUnavailable reports a profile this release cannot construct.
@@ -37,12 +38,14 @@ const (
 
 const previewUnavailable = "Preview unavailable: staged-workspace runtime requires #388/#389"
 
-// validateSandbox and checkSandboxBindings are the agenttools functions,
-// replaceable only by this package's tests so a native policy constructs, and
-// golem's own native rules run, on every OS without a real backend.
+// validateSandbox, checkSandboxBindings and isSandboxedTool are the agenttools
+// and mcpclient verifiers, replaceable only by this package's tests so a native
+// policy constructs, and golem's own native rules run, on every OS without a
+// real backend.
 var (
 	validateSandbox      = agenttools.ValidateSandbox
 	checkSandboxBindings = agenttools.CheckSandboxBindings
+	isSandboxedTool      = mcpclient.IsSandboxedTool
 )
 
 // nativeRuntime reports whether cfg selects a sandbox runtime other than host.
@@ -135,10 +138,13 @@ func filterOwned(owned []agent.Tool, ceiling map[string]struct{}) []agent.Tool {
 // nil/name/duplicate checks, and per extra the frozen allowlist ceiling,
 // dispatch's need for all four reads and for every child it carries, and
 // dispatch's incompatibility with a ScopeGuard, and in a native session the
-// sandbox bindings (agenttools.CheckSandboxBindings). Only then are the admitted
-// extras published, a Trusted host's through floorWrap, so every check sees the
-// caller's own tool and the model sees the approval floor. A native session
-// publishes its extras unwrapped: every one is a bound library tool.
+// sandbox bindings: mcpclient.IsSandboxedTool for read-only sandboxed stdio MCP
+// tools (refused beside a ScopeGuard or under strictApproval with AllowNetwork)
+// composed with one agenttools.CheckSandboxBindings call over all remaining
+// extras. Only then are the admitted extras published, a Trusted host's through
+// floorWrap, so every check sees the caller's own tool and the model sees the
+// approval floor. A native session publishes its extras unwrapped: every one is
+// a bound library tool or a verified sandboxed mcpclient adapter.
 //
 // The third result is the scratch identity the native extras carry (always ""
 // on host); New freezes it and admitReplacement enforces it.
@@ -168,7 +174,31 @@ func (r *Runtime) admitTools(extras []agent.Tool) ([]agent.Tool, []ToolPermissio
 	native := nativeRuntime(r.sandbox)
 	var scratchKey string
 	if native {
-		if scratchKey, err = checkSandboxBindings(extras, r.sandbox, r.root, r.scratchKey); err != nil {
+		remaining := extras
+		hasSandboxedMCP := false
+		for _, tool := range extras {
+			if isSandboxedTool(tool, r.sandbox, r.root) {
+				hasSandboxedMCP = true
+				break
+			}
+		}
+		if hasSandboxedMCP {
+			remaining = make([]agent.Tool, 0, len(extras))
+			for i, tool := range extras {
+				if !isSandboxedTool(tool, r.sandbox, r.root) {
+					remaining = append(remaining, tool)
+					continue
+				}
+				name := names[len(r.fileTools)+i]
+				if r.guarded {
+					return nil, nil, "", fmt.Errorf("%w: %s cannot run beside a ScopeGuard, sandboxed MCP reads the workspace directly outside the guarded workspace", ErrProfileIncompatible, name)
+				}
+				if r.strictApproval && r.sandbox.AllowNetwork {
+					return nil, nil, "", fmt.Errorf("%w: %s cannot run in a native sandbox with network allowed under strict approval, live MCP sessions cannot narrow network after exposure", ErrProfileIncompatible, name)
+				}
+			}
+		}
+		if scratchKey, err = checkSandboxBindings(remaining, r.sandbox, r.root, r.scratchKey); err != nil {
 			return nil, nil, "", fmt.Errorf("%w: %w", ErrProfileIncompatible, err)
 		}
 	}
