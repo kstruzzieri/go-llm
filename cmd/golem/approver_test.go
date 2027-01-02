@@ -675,7 +675,12 @@ func TestVerifyGrantsDoNotCrossAuthorize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			grants := newApprovalGrants()
 			grants.grant(grantScope(tc.grantedTool), sharedKey)
-			if !grants.granted(grantScope(tc.grantedTool), sharedKey) {
+			if tc.grantedTool == verifyToolName {
+				// ADR 0006 §1c: post-write verification no longer holds session grants.
+				if grants.granted(grantScopeVerify, sharedKey) {
+					t.Fatal("verify scope must not store a session grant")
+				}
+			} else if !grants.granted(grantScope(tc.grantedTool), sharedKey) {
 				t.Fatal("fixture invalid: the grant was not stored")
 			}
 			// containment: GRANT-VERIFY-PARTITION
@@ -693,7 +698,7 @@ func TestReplApproverVerifyPromptIsPlainAndGrantable(t *testing.T) {
 	ap.grants = newApprovalGrants()
 
 	preview := "post-write verification command:\n  argv:    go test ./...\n"
-	d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), preview, "verify:v2:abc")
+	d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), preview, "verify:v3:abc")
 	if err != nil || !d.Approved {
 		t.Fatalf("approve: d=%+v err=%v", d, err)
 	}
@@ -704,50 +709,54 @@ func TestReplApproverVerifyPromptIsPlainAndGrantable(t *testing.T) {
 	if strings.Contains(rendered, "Apply this change?") {
 		t.Fatalf("verification must not use the diff/edit prompt:\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "Run this verification command?") {
-		t.Fatalf("verification prompt missing:\n%s", rendered)
+	if !strings.Contains(rendered, "Run this verification command? [y/N] ") {
+		t.Fatalf("verification prompt must be [y/N] without a grant legend (ADR 0006 §1c):\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "a=always") {
-		t.Fatalf("a grantable verify prompt must offer the grant legend:\n%s", rendered)
+	if strings.Contains(rendered, "a=always") {
+		t.Fatalf("verification prompt must not offer a reusable grant:\n%s", rendered)
 	}
 }
 
 func TestReplApproverVerifyGrantAutoApprovesTheSameCommandOnly(t *testing.T) {
+	// ADR 0006 §1c: post-write verification no longer offers a reusable grant;
+	// answering "a" is refused and stores nothing, and each verification prompts fresh.
 	var out strings.Builder
 	src := newScannerSource(strings.NewReader("a\n"), &out)
 	ap := newReplApprover(src, &out, false)
 	ap.grants = newApprovalGrants()
 
-	if d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v2:abc"); err != nil || !d.Approved {
-		t.Fatalf("grant turn: d=%+v err=%v", d, err)
+	if d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v3:abc"); err != nil || d.Approved {
+		t.Fatalf("a answer on verify must be refused: d=%+v err=%v", d, err)
 	}
-	if ap.grants.count() != 1 {
-		t.Fatalf("grant not stored, count=%d", ap.grants.count())
+	if ap.grants.count() != 0 {
+		t.Fatalf("verify must store no grant, count=%d", ap.grants.count())
 	}
 
-	// A second batch with the SAME command auto-approves with no input left.
+	// Approving once with y still stores nothing; the next call prompts fresh and EOF denies.
+	ap.src = newScannerSource(strings.NewReader("y\n"), &out)
+	d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v3:abc")
+	if err != nil || !d.Approved || d.ViaGrant {
+		t.Fatalf("y answer must approve once without ViaGrant: d=%+v err=%v", d, err)
+	}
+	if ap.grants.count() != 0 {
+		t.Fatalf("y answer stored a grant, count=%d", ap.grants.count())
+	}
+
 	ap.src = newScannerSource(strings.NewReader(""), &out)
-	d, err := ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v2:abc")
-	if err != nil || !d.Approved || !d.ViaGrant {
-		t.Fatalf("same command must auto-approve via grant: d=%+v err=%v", d, err)
-	}
-
-	// A CHANGED command (different key) must prompt again, and EOF denies.
-	d, err = ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v2:changed")
+	d, err = ap.ApproveKeyed(context.Background(), verifyToolCall(), "preview", "verify:v3:abc")
 	if err != nil || d.Approved {
-		t.Fatalf("a changed verify command must not inherit the grant: d=%+v err=%v", d, err)
+		t.Fatalf("second verify call must prompt fresh (EOF denies): d=%+v err=%v", d, err)
 	}
 }
 
 func TestVerifyGrantsAreClearedWithTheSession(t *testing.T) {
+	// ADR 0006 §1c: the grant store never accepts or lists verify grants.
 	grants := newApprovalGrants()
-	grants.grant(grantScopeVerify, "verify:v2:abc")
-	if grants.count() != 1 {
-		t.Fatalf("count = %d, want 1", grants.count())
+	if id := grants.grantWithLabel(grantScopeVerify, "verify:v3:abc", "verification command"); id != "" {
+		t.Fatalf("verify grant returned id %q, want empty", id)
 	}
-	grants.clear()
-	if grants.count() != 0 || grants.granted(grantScopeVerify, "verify:v2:abc") {
-		t.Fatal("verify grants must not survive a session clear")
+	if grants.count() != 0 || grants.granted(grantScopeVerify, "verify:v3:abc") || len(grants.list()) != 0 {
+		t.Fatalf("grant store must hold no verify grant: count=%d list=%+v", grants.count(), grants.list())
 	}
 }
 

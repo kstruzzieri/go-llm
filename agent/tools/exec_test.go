@@ -248,25 +248,47 @@ func TestRenderExecPreviewClamped(t *testing.T) {
 }
 
 func TestCommandFingerprint(t *testing.T) {
-	base := commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/bin/go")
+	baseM := execMeasurement{
+		resolvedPath:  "/w/bin/go",
+		canonicalPath: "/opt/go/bin/go",
+		hasIdentity:   true,
+		dev:           1,
+		ino:           42,
+		digest:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	base := commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, baseM)
 	if len(base) != 64 { // full sha256 hex: the approval key uses all of it
 		t.Fatalf("len = %d, want 64", len(base))
 	}
-	if base != commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/bin/go") {
+	if base != commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, baseM) {
 		t.Error("must be stable for identical inputs")
 	}
+	otherPath := baseM
+	otherPath.resolvedPath = "/w/other/go"
+	otherReal := baseM
+	otherReal.canonicalPath = "/opt/go2/bin/go"
+	otherDev := baseM
+	otherDev.dev = 2
+	otherIno := baseM
+	otherIno.ino = 43
+	otherDigest := baseM
+	otherDigest.digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	diff := []struct {
 		name string
 		f    string
 	}{
-		{"argv", commandFingerprint([]string{"go", "vet"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/bin/go")},
-		{"cwd", commandFingerprint([]string{"go", "test"}, "/x", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/bin/go")},
-		{"workspace root", commandFingerprint([]string{"go", "test"}, "/w", "/", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/bin/go")},
-		{"env shape", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin", "HOME=/home/x"}, 60*time.Second, 0, "/w/bin/go")},
-		{"env value", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/opt/bin"}, 60*time.Second, 0, "/w/bin/go")},
-		{"timeout", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 30*time.Second, 0, "/w/bin/go")},
-		{"requested timeout", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 60, "/w/bin/go")},
-		{"exe", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, "/w/other/go")},
+		{"argv", commandFingerprint([]string{"go", "vet"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, baseM)},
+		{"cwd", commandFingerprint([]string{"go", "test"}, "/x", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, baseM)},
+		{"workspace root", commandFingerprint([]string{"go", "test"}, "/w", "/", []string{"PATH=/usr/bin"}, 60*time.Second, 0, baseM)},
+		{"env shape", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin", "HOME=/home/x"}, 60*time.Second, 0, baseM)},
+		{"env value", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/opt/bin"}, 60*time.Second, 0, baseM)},
+		{"timeout", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 30*time.Second, 0, baseM)},
+		{"requested timeout", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 60, baseM)},
+		{"exe", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, otherPath)},
+		{"exe_real", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, otherReal)},
+		{"exe_dev", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, otherDev)},
+		{"exe_ino", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, otherIno)},
+		{"exe_sha256", commandFingerprint([]string{"go", "test"}, "/w", "/w", []string{"PATH=/usr/bin"}, 60*time.Second, 0, otherDigest)},
 	}
 	for _, d := range diff {
 		if d.f == base {
@@ -835,7 +857,7 @@ func TestExecPrepareRejectsArgv(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := prepareExecPlan(ws, c.argv, "", execDefaultTimeout, 0, false)
+			_, err := prepareExecPlan(t.Context(), ws, c.argv, "", execDefaultTimeout, 0, false, nil)
 			if err == nil {
 				t.Fatalf("prepareExecPlan(%q) = nil err, want error", c.argv)
 			}
@@ -859,7 +881,7 @@ func TestExecPrepareResolvesDir(t *testing.T) {
 	}
 
 	t.Run("empty dir is workspace root", func(t *testing.T) {
-		p, err := prepareExecPlan(ws, []string{"mycmd"}, "", execDefaultTimeout, 0, false)
+		p, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "", execDefaultTimeout, 0, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -868,7 +890,7 @@ func TestExecPrepareResolvesDir(t *testing.T) {
 		}
 	})
 	t.Run("subdir resolves through workspace", func(t *testing.T) {
-		p, err := prepareExecPlan(ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false)
+		p, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -877,12 +899,12 @@ func TestExecPrepareResolvesDir(t *testing.T) {
 		}
 	})
 	t.Run("escape rejected", func(t *testing.T) {
-		if _, err := prepareExecPlan(ws, []string{"mycmd"}, "../escape", execDefaultTimeout, 0, false); err == nil {
+		if _, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "../escape", execDefaultTimeout, 0, false, nil); err == nil {
 			t.Error("want containment error")
 		}
 	})
 	t.Run("symlink dir rejected", func(t *testing.T) {
-		if _, err := prepareExecPlan(ws, []string{"mycmd"}, "link", execDefaultTimeout, 0, false); err == nil {
+		if _, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "link", execDefaultTimeout, 0, false, nil); err == nil {
 			t.Error("want symlink rejection")
 		}
 	})
@@ -895,7 +917,7 @@ func TestExecPrepareResolvesExecutableAndEnv(t *testing.T) {
 	ws, pathDir := prepWS(t)
 	t.Setenv("SECRET_TOKEN", "shhh")
 
-	p, err := prepareExecPlan(ws, []string{"mycmd", "arg"}, "", execDefaultTimeout, 0, false)
+	p, err := prepareExecPlan(t.Context(), ws, []string{"mycmd", "arg"}, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +939,7 @@ func TestExecPrepareResolvesExecutableAndEnv(t *testing.T) {
 		t.Errorf("secret leaked into plan env: %v", p.env)
 	}
 	t.Run("unresolvable executable errors", func(t *testing.T) {
-		if _, err := prepareExecPlan(ws, []string{"no_such_cmd_xyz"}, "", execDefaultTimeout, 0, false); err == nil {
+		if _, err := prepareExecPlan(t.Context(), ws, []string{"no_such_cmd_xyz"}, "", execDefaultTimeout, 0, false, nil); err == nil {
 			t.Error("want resolve error")
 		}
 	})
@@ -929,7 +951,7 @@ func TestExecPrepareCopiesArgv(t *testing.T) {
 	}
 	ws, _ := prepWS(t)
 	argv := []string{"mycmd", "arg"}
-	p, err := prepareExecPlan(ws, argv, "", execDefaultTimeout, 0, false)
+	p, err := prepareExecPlan(t.Context(), ws, argv, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -950,9 +972,17 @@ func TestExecPrepareFingerprintMatchesForeground(t *testing.T) {
 	argv := []string{"mycmd", "arg"}
 	env, _ := buildExecEnv(os.LookupEnv)
 	wantPath := filepath.Join(pathDir, "mycmd")
-	want := commandFingerprint(argv, ws.root, ws.root, env, 90*time.Second, 90, wantPath)
+	wantFI, err := os.Stat(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantM, err := measureExecutable(t.Context(), wantPath, wantFI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := commandFingerprint(argv, ws.root, ws.root, env, 90*time.Second, 90, wantM)
 
-	p, err := prepareExecPlan(ws, argv, "", 90*time.Second, 90, false)
+	p, err := prepareExecPlan(t.Context(), ws, argv, "", 90*time.Second, 90, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -969,7 +999,7 @@ func TestExecRecheckSuccessReturnsOwnedSpec(t *testing.T) {
 		t.Skip("unix exec semantics")
 	}
 	ws, _ := prepWS(t)
-	pp, err := prepareExecPlan(ws, []string{"mycmd", "arg"}, "", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"mycmd", "arg"}, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -999,7 +1029,7 @@ func TestExecRecheckPreservesEmptySanitizedEnv(t *testing.T) {
 		t.Skip("unix exec semantics")
 	}
 	ws, pathDir := prepWS(t)
-	pp, err := prepareExecPlan(ws, []string{filepath.Join(pathDir, "mycmd")}, "", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{filepath.Join(pathDir, "mycmd")}, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1023,7 +1053,7 @@ func TestExecRecheckDirChanged(t *testing.T) {
 	if err := os.Mkdir(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pp, err := prepareExecPlan(ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1047,7 +1077,7 @@ func TestExecRecheckDirIdentityChanged(t *testing.T) {
 	if err := os.Mkdir(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pp, err := prepareExecPlan(ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "sub", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1073,7 +1103,7 @@ func TestExecRecheckExecutableChanged(t *testing.T) {
 		t.Skip("unix inode/SameFile semantics")
 	}
 	ws, pathDir := prepWS(t)
-	pp, err := prepareExecPlan(ws, []string{"mycmd"}, "", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"mycmd"}, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1098,7 +1128,7 @@ func TestRecheckExecPlanStampsWorkspaceRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp, err := prepareExecPlan(ws, []string{"go", "version"}, "", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"go", "version"}, "", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1135,7 +1165,7 @@ func TestRecheckExecPlanRejectsReplacedWorkspaceRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp, err := prepareExecPlan(ws, []string{"go", "version"}, "sub", execDefaultTimeout, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"go", "version"}, "sub", execDefaultTimeout, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

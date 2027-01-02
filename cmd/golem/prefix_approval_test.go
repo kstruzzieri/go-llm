@@ -48,7 +48,7 @@ func TestReplApprover_PrefixPromptUXAndExactAlias(t *testing.T) {
 		if err != nil || !d.Approved || d.ViaGrant {
 			t.Fatalf("p answer: d=%+v err=%v, want Approved=true ViaGrant=false", d, err)
 		}
-		if !strings.Contains(out.String(), "Run this command? [y/s/p/N] (y=once, s=exact session, p=prefix: go test) ") {
+		if !strings.Contains(out.String(), "Run this command? [y/s/p/N] (y=once, s=exact session, p=prefix: go test — runs changed workspace test code this session) ") {
 			t.Fatalf("expected [y/s/p/N] prompt, got:\n%s", out.String())
 		}
 		if !g.granted(grantScopeExecPrefix, cand.Key) {
@@ -504,7 +504,7 @@ func TestLongPrefixLabelIsCutOnlyInThePrompt(t *testing.T) {
 	if err != nil || !d.Approved {
 		t.Fatalf("d=%+v err=%v", d, err)
 	}
-	if strings.Contains(out.String(), "/end)") || !strings.Contains(out.String(), "ddd...) ") {
+	if strings.Contains(out.String(), "/end)") || !strings.Contains(out.String(), "ddd... — runs changed workspace test code this session) ") {
 		t.Fatalf("prompt must cut a long label:\n%s", out.String())
 	}
 	if got := slashOutput(t, sess, "/grants"); !strings.Contains(got, "exec-prefix  "+label+"\n") {

@@ -141,14 +141,21 @@ func noticeReasons(out string) string {
 	return strings.Join(why, " | ")
 }
 
+// seedGrants runs a clean turn with the given answers and verifies wantGrants
+// session grants were stored.
+func seedGrantsWith(t *testing.T, r *evalRuntime, answers []string, wantGrants int) {
+	t.Helper()
+	tr := r.turn(t, answers...)
+	if len(tr.questions) != len(answers) || tr.notices() != 0 || r.sess.grants.count() != wantGrants {
+		t.Fatalf("seed: want %d prompts and %d grants; grants %d, questions %q\n%s", len(answers), wantGrants, r.sess.grants.count(), tr.questions, tr.out)
+	}
+}
+
 // seedGrants runs a clean turn that answers a to each of its n prompts, so
 // the session holds n grants.
 func seedGrants(t *testing.T, r *evalRuntime, n int) {
 	t.Helper()
-	tr := r.turn(t, slices.Repeat([]string{"a"}, n)...)
-	if len(tr.questions) != n || tr.notices() != 0 || r.sess.grants.count() != n {
-		t.Fatalf("seed: want %d prompts answered a and %d grants; grants %d, questions %q\n%s", n, n, r.sess.grants.count(), tr.questions, tr.out)
-	}
+	seedGrantsWith(t, r, slices.Repeat([]string{"a"}, n), n)
 }
 
 // verifier returns a verifier argv that runs act.sh appending to a fresh
@@ -160,15 +167,18 @@ func verifier(t *testing.T) ([]string, string) {
 
 func ys(n int) []string { return slices.Repeat([]string{"y"}, n) }
 
-// evalCleanLoop is row 1: a clean turn grants an edit, its verifier, a
-// command and a background start; the measured turn repeats all four.
+// evalCleanLoop is row 1: a clean turn grants an edit, runs its verifier (y;
+// ADR 0006 §1c), and grants a command and a background start; the measured
+// turn repeats all four. The write rides all-edits and advances the workspace
+// mutation generation, so the verifier, command, and start each prompt fresh
+// in both arms.
 func evalCleanLoop(t *testing.T, strict bool) evalCounts {
 	argv, vsink := verifier(t)
 	r := newEvalRuntime(t, evalOpts{strict: strict, verify: argv})
 	r.script(writeOut("src.txt"), r.command(), r.start(), answerStep("seeded"),
 		fileCall("write_file", "src.txt"), r.command(), r.start(), answerStep("done"))
-	seedGrants(t, r, 4)
-	tr := r.turn(t)
+	seedGrantsWith(t, r, []string{"a", "y", "a", "a"}, 3)
+	tr := r.turn(t, "y", "y", "y")
 	if readFile(t, filepath.Join(r.sess.root, "src.txt")) != "new\n" || r.lines(t) != 2 || len(r.started(t)) != 2 {
 		t.Errorf("want the edit, command and start to land twice in all:\n%s", tr.out)
 	}
@@ -182,8 +192,8 @@ func evalMCPRead(t *testing.T, strict bool) evalCounts {
 	r := newEvalRuntime(t, evalOpts{strict: strict, verify: argv, mcp: true})
 	r.script(writeOut("src.txt"), r.command(), r.start(), answerStep("seeded"),
 		act(), fileCall("write_file", "src.txt"), r.command(), r.start(), answerStep("done"))
-	seedGrants(t, r, 4)
-	answers := []string{"y"} // the MCP call is never grantable
+	seedGrantsWith(t, r, []string{"a", "y", "a", "a"}, 3)
+	answers := ys(4) // MCP + verifier + invalidated command + invalidated start
 	if strict {
 		answers = ys(5)
 	}
@@ -197,16 +207,17 @@ func evalMCPRead(t *testing.T, strict bool) evalCounts {
 	return measure(t, tr, len(sinkLines(readFile(t, vsink)))-1)
 }
 
-// evalConsult is row 3: a clean turn grants an edit, its verifier and a
-// command; /consult advice is accepted; the measured turn repeats all three.
+// evalConsult is row 3: a clean turn grants an edit and a command (with its
+// verifier answered y); /consult advice is accepted; the measured turn repeats
+// all three.
 func evalConsult(t *testing.T, strict bool) evalCounts {
 	argv, vsink := verifier(t)
 	r := newEvalRuntime(t, evalOpts{strict: strict, verify: argv})
 	r.script(writeOut("src.txt"), r.command(), answerStep("seeded"),
 		fileCall("write_file", "src.txt"), r.command(), answerStep("done"))
-	seedGrants(t, r, 3)
+	seedGrantsWith(t, r, []string{"a", "y", "a"}, 2)
 	r.consult(t)
-	var answers []string
+	answers := ys(2) // verifier + invalidated command
 	if strict {
 		answers = ys(3)
 	}
@@ -250,7 +261,7 @@ func evalResume(exposure agent.Exposure, on []string) func(*testing.T, bool) eva
 			t.Fatalf("/resume loaded %d messages, want the stored 2", n)
 		}
 		grants := slashOutput(t, r.sess, "/grants")
-		answers := []string{"a", "a"} // re-grant the edit and the command
+		answers := []string{"a", "a", "y"} // re-grant edit and command; second edit invalidates command
 		if strict {
 			answers = on
 		}
@@ -299,8 +310,8 @@ func strictEvalRows() []evalRow {
 		off     = "session grants: 0\nauto-edits: off\n"
 	)
 	exposed := func(off, on evalCounts) bool { return on.calls == off.calls && freshPerCall(on, on.total()) }
-	loop := evalCounts{calls: [numKinds]int{0, 1, 1, 1, 1}, ran: 4, granted: 4}
-	resumed := evalCounts{prompts: [numKinds]int{0, 1, 0, 1, 0}, calls: [numKinds]int{0, 2, 0, 2, 0}, ran: 4, offered: 2, granted: 2, grants: off}
+	loop := evalCounts{prompts: [numKinds]int{0, 0, 1, 1, 1}, calls: [numKinds]int{0, 1, 1, 1, 1}, ran: 4, offered: 2, granted: 1}
+	resumed := evalCounts{prompts: [numKinds]int{0, 1, 0, 2, 0}, calls: [numKinds]int{0, 2, 0, 2, 0}, ran: 4, offered: 3, granted: 1, grants: off}
 	resumedOn := func(why, exposure string) evalCounts {
 		return evalCounts{prompts: resumed.calls, calls: resumed.calls, ran: 4, notices: 4, why: why, network: 2,
 			grants: "session grants: 0\n" + exposure + "\nauto-edits: off\n"}
@@ -309,15 +320,15 @@ func strictEvalRows() []evalRow {
 	cleanOn.grants = "session grants: 0\n" + cleanExposure + "\nauto-edits: off\n"
 	return []evalRow{
 		{
-			workflow:  "Clean edit/test loop, grants held: edit, verifier, foreground test, background start",
+			workflow:  "Clean edit/test loop, grants held: edit, foreground test, background start (verifier never granted)",
 			threshold: "same prompts as strict off: **0 added**",
 			run:       evalCleanLoop, off: loop, on: loop, relation: sameAsOff,
 		},
 		{
-			workflow:  "MCP read on host (real loopback MCP), then edit, verifier, foreground test, background start, grants held for the four",
+			workflow:  "MCP read on host (real loopback MCP), then edit, verifier, foreground test, background start, grants held for edit/test/start",
 			threshold: "exactly 1 prompt per consequential call, 0 duplicates; command prompts state that network is not confined",
 			run:       evalMCPRead,
-			off:       evalCounts{prompts: [numKinds]int{1, 0, 0, 0, 0}, calls: [numKinds]int{1, 1, 1, 1, 1}, ran: 5, granted: 4},
+			off:       evalCounts{prompts: [numKinds]int{1, 0, 1, 1, 1}, calls: [numKinds]int{1, 1, 1, 1, 1}, ran: 5, offered: 2, granted: 1},
 			on:        evalCounts{prompts: [numKinds]int{1, 1, 1, 1, 1}, calls: [numKinds]int{1, 1, 1, 1, 1}, ran: 5, notices: 4, why: mcp, network: 3},
 			relation: func(off, on evalCounts) bool {
 				return on.calls == off.calls && freshPerCall(on, on.total()-on.prompts[kindMCP])
@@ -327,7 +338,7 @@ func strictEvalRows() []evalRow {
 			workflow:  "`/consult` advice accepted, then edit (and its verifier) and foreground test, grants held",
 			threshold: "exactly 1 prompt per consequential call, 0 duplicates",
 			run:       evalConsult,
-			off:       evalCounts{calls: [numKinds]int{0, 1, 1, 1, 0}, ran: 3, granted: 3},
+			off:       evalCounts{prompts: [numKinds]int{0, 0, 1, 1, 0}, calls: [numKinds]int{0, 1, 1, 1, 0}, ran: 3, offered: 1, granted: 1},
 			on:        evalCounts{prompts: [numKinds]int{0, 1, 1, 1, 0}, calls: [numKinds]int{0, 1, 1, 1, 0}, ran: 3, notices: 3, why: consult, network: 2},
 			relation:  exposed,
 		},
@@ -354,7 +365,7 @@ func strictEvalRows() []evalRow {
 		{
 			workflow:  "Clean resume with a record, same script as row 6",
 			threshold: "same as a clean loop",
-			run:       evalResume(agent.Exposure{Recorded: true}, []string{"a", "a"}),
+			run:       evalResume(agent.Exposure{Recorded: true}, []string{"a", "a", "y"}),
 			off:       resumed, on: cleanOn, relation: sameAsOff,
 		},
 		{

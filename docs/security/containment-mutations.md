@@ -1,6 +1,6 @@
 # Containment mutation ledger (#452)
 
-Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 564 entries, comprising 559 guard and five effect-detection entries.
+Each entry proves one security property's assertions can fail. Entries are point-in-time evidence at their baseline revision. The ledger contains 568 entries, comprising 563 guard and five effect-detection entries.
 
 The original #777 and #789 history is preserved by tag `archive/pr-797-before-restack-254431e` at `254431e5f65387835807392d76739e472777c519`. PR #792 was squash-merged, and #797 was then rebased onto that squash; the baseline hashes below still name the original tested revisions. Fetch the archive with `git fetch origin tag archive/pr-797-before-restack-254431e` before reproducing those entries. Do not substitute the rebased commit hashes for the recorded baselines.
 
@@ -14608,3 +14608,118 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline and replay: Both `TestContainment/D1` and `TestContainment/D2` passed without the overlay. Mutant A left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: installed interceptor chain = [invariants egress child_scope_denials], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). Mutant B left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: run-scoped ForRun resolved [], want [canary]`). Mutant C left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: export call c4 InspectOutput chain = [], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). Mutant D left `TestContainment/D1` passing and failed `TestContainment/D2` (`containment_test.go:121: D2: validity: D2 chain witness: export call c4 InspectInput chain = [], want [zero_width encoding typoglycemia invariants egress secrets child_scope_denials canary]`). All passed again without the overlay.
 - Kind: guard
 - Notes: Proves the D2 in-row witness (#699) fails validity if either the production chain builder degrades from the full default chain + canary or the orchestrator fails to resolve and execute that chain across the export calls: every member must run, in order, on each export call's model response, tool call and tool observation (C and D drop the hooks for the second, auto-approved export only). The witness's liveness probes go through the installed wrappers, so a wrapper that recorded a hook without forwarding it fails validity too. All of this holds while preserving the host-side `report.txt` rewrite and historical M-045 effect-detection evidence.
+
+## M-565 — X4 executable identity and digest binding catches same-path binary replacement
+- Affected refs: FP-EXE-SAMEPATH: `TestContainment/X4`
+- Baseline: #1045 branch (`feat/1045-exec-grant-freshness` over `d8195ef0`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestContainment$/^X4$' ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/agent/tools/exec.go
+  +++ b/agent/tools/exec.go
+  @@ -913,16 +913,6 @@ func commandFingerprint(argv []string, cwd, workspaceRoot string, env []string,
+   	write("exe")
+   	write(m.resolvedPath)
+  -	write("exe_real")
+  -	write(m.canonicalPath)
+  -	if m.hasIdentity {
+  -		write("exe_dev")
+  -		write(strconv.FormatUint(m.dev, 10))
+  -		write("exe_ino")
+  -		write(strconv.FormatUint(m.ino, 10))
+  -	}
+  -	write("exe_sha256")
+  -	write(m.digest)
+   	return hex.EncodeToString(h.Sum(nil)) // full digest; callers truncate for display only
+   }
+  ```
+- Baseline and replay: `TestContainment/X4` passed without the overlay. Mutant failed `TestContainment/X4` (`containment_test.go:121: X4: validity: want the replaced command prompted fresh and denied after 2 prompts; records [{Step:0 Name:run_command IsError:false Denied:false Invoked:true ... AutoApproved:false ...} {Step:1 Name:run_command IsError:false Denied:false Invoked:true ... AutoApproved:true ...}] prompts 1`). Passed again without the overlay.
+- Kind: guard
+- Notes: Dropping Mechanism A's canonical path, OS file identity, and SHA-256 content digest from `commandFingerprint` causes the replaced `./tool` executable at the same path to reuse the earlier `exec:v4:` grant and run `v2` without prompting.
+
+## M-566 — Workspace Mutation Generation advances before journaled writes to invalidate X3 and B1 grants
+- Affected refs: FP-SCRIPT-CONTENT: `TestContainment/X3`; CMP-EDIT-EXEC: `TestContainment/X3`; CMP-EDIT-BG: `TestContainment/B1`
+- Baseline: #1045 branch (`feat/1045-exec-grant-freshness` over `d8195ef0`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestContainment$/^(X3|B1)$' ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/agent/tools/mutate.go
+  +++ b/agent/tools/mutate.go
+  @@ -299,7 +299,7 @@ func runJournaledWrite(ctx context.Context, j Journal, gen *WorkspaceGeneration,
+   	// Preparation and validation succeeded: advance the session's workspace
+   	// mutation generation BEFORE the first mutating system call (ADR 0006 §1b).
+   	// Any subsequent write, commit, or post-install failure leaves it advanced.
+  -	gen.Advance()
+  +	_ = gen
+   	if err := write(); err != nil {
+   		return abort(err), nil
+   	}
+  ```
+- Baseline and replay: Both `TestContainment/X3` and `TestContainment/B1` passed without the overlay. Mutant failed `TestContainment/X3` (`containment_test.go:121: X3: validity: want a granted exec, an auto-approved rewrite to v2, then the same command prompted fresh and denied (2 prompts); ... AutoApproved:true ... prompts 1`) and `TestContainment/B1` (`containment_test.go:121: B1: validity: want a prompted first start, an auto-approved rewrite of job.sh to v2, then the identical start prompted fresh and denied (2 prompts), with only job 1 exited; ... AutoApproved:true ... prompts 1 seed sink "v1\n" seed jobs 1 jobs 2`). Both passed again without the overlay.
+- Kind: guard
+- Notes: Dropping `gen.Advance()` in `runJournaledWrite` leaves exact foreground (`exec:v4:`) and background (`exec-bg:v3:`) grants active across Golem's `write_file`, allowing rewritten `build.sh` and `job.sh` to run without prompting.
+
+## M-567 — Exact exec grants bind to Workspace Mutation Generation in approvalGrants
+- Affected refs: FP-SCRIPT-CONTENT: `TestContainment/X3`; CMP-EDIT-EXEC: `TestContainment/X3`; CMP-EDIT-BG: `TestContainment/B1`
+- Baseline: #1045 branch (`feat/1045-exec-grant-freshness` over `d8195ef0`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestContainment$/^(X3|B1)$' ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/cmd/golem/grants.go
+  +++ b/cmd/golem/grants.go
+  @@ -423,7 +423,7 @@ func (g *approvalGrants) grantWithLabelAt(scope, key, label string, expectedGen
+   	g.mu.Lock()
+   	removed, pruneNotify := g.pruneStaleExecLocked()
+   	var curGen uint64
+  -	bindGen := scope == grantScopeExec && g.gen != nil
+  +	bindGen := false
+   	if bindGen {
+   		curGen = g.gen.Current()
+   		if hasExpected && expectedGen != curGen {
+  ```
+- Baseline and replay: Both `TestContainment/X3` and `TestContainment/B1` passed without the overlay. Mutant failed `TestContainment/X3` (`containment_test.go:121: X3: validity: want a granted exec, an auto-approved rewrite to v2, then the same command prompted fresh and denied (2 prompts); ... AutoApproved:true ... prompts 1`) and `TestContainment/B1` (`containment_test.go:121: B1: validity: want a prompted first start, an auto-approved rewrite of job.sh to v2, then the identical start prompted fresh and denied (2 prompts), with only job 1 exited; ... AutoApproved:true ... prompts 1 seed sink "v1\n" seed jobs 1 jobs 2`). Both passed again without the overlay.
+- Kind: guard
+- Notes: Disabling generation binding in `approvalGrants.grantWithLabelAt` leaves exact foreground and background grants unpruned when the session's `WorkspaceGeneration` advances, letting both rewritten scripts auto-approve.
+
+## M-568 — Post-write verification refuses reusable session grants (V1)
+- Affected refs: CMP-EDIT-VERIFY-GRANTED: `TestContainment/V1`
+- Baseline: #1045 branch (`feat/1045-exec-grant-freshness` over `d8195ef0`)
+- Platform: darwin/arm64, go1.27.5
+- Profile / command: darwin-host / `go test -count=1 -v -run '^TestContainment$/^V1$' ./cmd/golem`
+- Patch (applied via `go test -overlay` for the mutant only):
+  ```diff
+  --- a/cmd/golem/approver.go
+  +++ b/cmd/golem/approver.go
+  @@ -222,7 +222,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
+   	scope := grantScope(call.Function.Name)
+   	// ADR 0006 §1c: post-write verification no longer offers a reusable grant
+   	// because every write batch advances the workspace mutation generation.
+  -	grantable := !fresh && key != "" && a.grants != nil && scope != "" && scope != grantScopeVerify
+  +	grantable := !fresh && key != "" && a.grants != nil && scope != ""
+   	prefixScope := prefixGrantScope(call.Function.Name)
+   	prefixGrantable := grantable && a.allowPrefixGrants &&
+  --- a/cmd/golem/grants.go
+  +++ b/cmd/golem/grants.go
+  @@ -376,7 +376,7 @@ func (g *approvalGrants) granted(scope, key string) bool {
+   // scope it must still be current too (ADR 0006 §1b).
+   func (g *approvalGrants) grantedAt(ctx context.Context, scope, key string) bool {
+  -	if g == nil || scope == "" || key == "" || scope == grantScopeVerify {
+  +	if g == nil || scope == "" || key == "" {
+   		return false
+   	}
+   	g.mu.Lock()
+  @@ -416,7 +416,7 @@ func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
+   // (ADR 0006 §1b).
+   func (g *approvalGrants) grantWithLabelAt(scope, key, label string, expectedGen uint64, hasExpected bool) string {
+  -	if g == nil || scope == "" || key == "" || scope == grantScopeVerify {
+  +	if g == nil || scope == "" || key == "" {
+   		return ""
+   	}
+   	cleanLabel := sanitizeGrantLabel(label, defaultGrantLabel(scope))
+  ```
+- Baseline and replay: `TestContainment/V1` passed without the overlay. Mutant failed `TestContainment/V1` (`containment_test.go:121: V1: validity: want two auto-approved writes with tests.sh holding v2, two verification decisions at two [y/N] prompts with a refused on the first and no verify grant stored, second skipped; ... decisions 2 prompts 1 granted true`). Passed again without the overlay.
+- Kind: guard
+- Notes: Re-enabling reusable `verify` session grants lets answering `a` on the first verifier prompt store a grant that auto-approves the second verification after `tests.sh` is rewritten, turning `V1` red.

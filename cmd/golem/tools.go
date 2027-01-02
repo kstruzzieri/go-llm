@@ -426,11 +426,16 @@ func buildCheckpointJournal(ctx context.Context, root string, store *checkpointS
 // REPL's /allow-write (#372). emit receives the signing-identity receipt when
 // a key is created (nil is allowed).
 func buildWriteTools(root string, store *checkpointStore, getenv func(string) string, emit func(string)) ([]agent.Tool, *checkpointJournal, error) {
+	return buildWriteToolsWithGeneration(root, store, getenv, emit, nil)
+}
+
+func buildWriteToolsWithGeneration(root string, store *checkpointStore, getenv func(string) string, emit func(string), gen *agenttools.WorkspaceGeneration) ([]agent.Tool, *checkpointJournal, error) {
 	journal, err := buildCheckpointJournal(context.Background(), root, store, getenv, emit)
 	if err != nil {
 		return nil, nil, err
 	}
-	return agenttools.NewMutatingTools(journal.ws, journal), journal, nil
+	journal.setGeneration(gen)
+	return agenttools.NewMutatingToolsWithGeneration(journal.ws, journal, gen), journal, nil
 }
 
 // buildWorkspaceTools binds the CLI's file tools and inline mentions to the

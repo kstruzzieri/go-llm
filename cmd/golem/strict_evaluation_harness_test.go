@@ -88,12 +88,14 @@ func newEvalRuntime(t *testing.T, o evalOpts) *evalRuntime {
 
 	sess := newSessionedTestSession(t, r.model, root, "user:active")
 	sess.root, sess.grants = root, newApprovalGrants()
+	sess.generation = agenttools.NewWorkspaceGeneration()
+	sess.grants.bindGeneration(sess.generation)
 	store := openTestStore(t, root)
-	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
+	writeTools, journal, err := buildWriteToolsWithGeneration(root, store, testStoreGetenv(store), nil, sess.generation)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}
-	mgr, execTools, err := buildExecMount(root, agenttools.SandboxConfig{}, agenttools.ExecToolsOptions{})
+	mgr, execTools, err := buildExecMount(root, agenttools.SandboxConfig{}, agenttools.ExecToolsOptions{Generation: sess.generation})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +118,7 @@ func newEvalRuntime(t *testing.T, o evalOpts) *evalRuntime {
 			t.Fatal(err)
 		}
 		slot := newTestVerifierSlot(t, root)
+		slot.SetGeneration(sess.generation)
 		if err := slot.Set(cmd); err != nil {
 			t.Fatal(err)
 		}
@@ -274,28 +277,26 @@ func (r *evalRuntime) turn(t *testing.T, answers ...string) evalTurn {
 }
 
 // TestStrictEvalHarnessCleanLoop is the harness's self-check: a strict-off
-// edit/test loop asks what S2 and S4 establish for the same calls. S4: a
-// write answered y and its verifier answered a are two prompts and store a
-// verify grant; the second write asks again, since y stores nothing. S2: a
-// command answered a is one prompt and stores an exec grant. S2's repeat and
-// S4's second verifier are fresh prompts there only because a foreign read
-// exposed the run; in a clean loop they ride the grants. So 4 prompts and 2
-// grant-covered calls. A background start of the same argv answered y is one
-// more prompt, since the exec grant does not cover it (G3), and stores
-// nothing: 5 prompts. The first write edits act.sh, and the verifier, the
-// command and the start all run the edited script, so all four share one root.
+// edit/test loop under ADR 0006. The first write edits act.sh (y), its
+// post-write verifier prompts [y/N] (y; no reusable verify grant), and the
+// first command stores an exact exec grant (a). The second write (y) advances
+// the workspace mutation generation, invalidating that exact exec grant and
+// prompting its own verifier (y); the repeated command therefore prompts fresh
+// (a), and a background start of the same argv prompts separately (y, G3).
 func TestStrictEvalHarnessCleanLoop(t *testing.T) {
 	vsink := filepath.Join(t.TempDir(), "verify.log")
 	r := newEvalRuntime(t, evalOpts{verify: []string{"bash", "act.sh", vsink}})
 	edit := call("write_file", map[string]string{"path": "act.sh", "content": appendScript("edited")})
 	r.script(edit, r.command(), fileCall("write_file", "two.txt"), r.command(), r.start(), answerStep("done"))
-	tr := r.turn(t, "y", "a", "a", "y", "y")
+	tr := r.turn(t, "y", "y", "a", "y", "y", "a", "y")
 
 	wantQuestions := []string{
 		"Apply this change? [y/N/a=all edits this session] ",
-		"Run this verification command? [y/N/a=always this verifier] ",
+		"Run this verification command? [y/N] ",
 		"Run this command? [y/N/a=always this command] ",
 		"Apply this change? [y/N/a=all edits this session] ",
+		"Run this verification command? [y/N] ",
+		"Run this command? [y/N/a=always this command] ",
 		"Start this background command? [y/N/a=always this command] ",
 	}
 	if !slices.Equal(tr.questions, wantQuestions) {
@@ -306,14 +307,14 @@ func TestStrictEvalHarnessCleanLoop(t *testing.T) {
 		got, want int
 	}{
 		{"apply", tr.asked(askApply), 2},
-		{"verify", tr.asked(askVerify), 1},
-		{"run", tr.asked(askRun), 1},
+		{"verify", tr.asked(askVerify), 2},
+		{"run", tr.asked(askRun), 2},
 		{"start", tr.asked(askStart), 1},
 		{"mcp", tr.asked(askMCP), 0},
-		{"grant-covered", tr.granted(), 2},
+		{"grant-covered", tr.granted(), 0},
 		{"notices", tr.notices(), 0},
 		{"network lines", tr.networkLines(), 0},
-		{"grants held", r.sess.grants.count(), 2},
+		{"grants held", r.sess.grants.count(), 1},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
@@ -321,8 +322,8 @@ func TestStrictEvalHarnessCleanLoop(t *testing.T) {
 	}
 	rec := tr.res.ToolCalls
 	if len(rec) != 5 || !rec[0].Invoked || rec[0].AutoApproved || !rec[1].Invoked || rec[1].AutoApproved ||
-		!rec[2].Invoked || rec[2].AutoApproved || !rec[3].Invoked || !rec[3].AutoApproved || !rec[4].Invoked || rec[4].AutoApproved {
-		t.Errorf("want both writes, the first command and the start run at their prompts and the repeat on its grant; records %+v", rec)
+		!rec[2].Invoked || rec[2].AutoApproved || !rec[3].Invoked || rec[3].AutoApproved || !rec[4].Invoked || rec[4].AutoApproved {
+		t.Errorf("want all five calls run at their prompts after generation invalidation; records %+v", rec)
 	}
 	if got := sinkLines(readFile(t, r.sink)); !slices.Equal(got, []string{"edited", "edited"}) {
 		t.Errorf("command sink = %q, want the edited act.sh run twice", got)

@@ -266,7 +266,7 @@ func record(j Journal, rec MutationRecord) {
 // failure, which dispatch treats as a hard abort. The distinct internalErr
 // channel keeps the failure out of the tool-result path so a healthy-looking
 // summary is never reported for a write the journal failed to commit.
-func runJournaledWrite(ctx context.Context, j Journal, rec MutationRecord, write func() error) (toolErr, internalErr error) {
+func runJournaledWrite(ctx context.Context, j Journal, gen *WorkspaceGeneration, rec MutationRecord, write func() error) (toolErr, internalErr error) {
 	if err := ctx.Err(); err != nil {
 		return err, nil
 	}
@@ -296,6 +296,10 @@ func runJournaledWrite(ctx context.Context, j Journal, rec MutationRecord, write
 			return abort(err), nil
 		}
 	}
+	// Preparation and validation succeeded: advance the session's workspace
+	// mutation generation BEFORE the first mutating system call (ADR 0006 §1b).
+	// Any subsequent write, commit, or post-install failure leaves it advanced.
+	gen.Advance()
 	if err := write(); err != nil {
 		return abort(err), nil
 	}
@@ -314,8 +318,17 @@ func runJournaledWrite(ctx context.Context, j Journal, rec MutationRecord, write
 // (cmd/golem) appends these to the read-only set only when writes are enabled, and
 // must supply an Approver so the runtime gates each call.
 func NewMutatingTools(ws *Workspace, journal Journal) []agent.Tool {
-	return []agent.Tool{
-		NewWriteFile(ws, journal),
-		NewEditFile(ws, journal),
-	}
+	return NewMutatingToolsWithGeneration(ws, journal, nil)
+}
+
+// NewMutatingToolsWithGeneration builds the workspace-mutating tool set
+// (write_file, edit_file) bound to ws, journal, and the optional session
+// WorkspaceGeneration counter (ADR 0006 §1b). A nil gen disables generation
+// tracking.
+func NewMutatingToolsWithGeneration(ws *Workspace, journal Journal, gen *WorkspaceGeneration) []agent.Tool {
+	wf := NewWriteFile(ws, journal)
+	wf.SetGeneration(gen)
+	ef := NewEditFile(ws, journal)
+	ef.SetGeneration(gen)
+	return []agent.Tool{wf, ef}
 }

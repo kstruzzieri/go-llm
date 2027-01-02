@@ -251,7 +251,7 @@ func TestRunCommandSandboxApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "exec:v3:" + rc.sandbox.keyComponent; !strings.HasPrefix(plan.ApprovalKey, want) {
+	if want := "exec:v4:" + rc.sandbox.keyComponent; !strings.HasPrefix(plan.ApprovalKey, want) {
 		t.Fatalf("key = %q, want prefix %q", plan.ApprovalKey, want)
 	}
 	if !strings.Contains(plan.Preview, "sandbox: "+rc.sandbox.preview) {
@@ -321,7 +321,7 @@ func TestStartCommandDerivesSandboxApprovalFromManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "exec-bg:v2:" + backend.approval.keyComponent; !strings.HasPrefix(plan.ApprovalKey, want) {
+	if want := "exec-bg:v3:" + backend.approval.keyComponent; !strings.HasPrefix(plan.ApprovalKey, want) {
 		t.Fatalf("key = %q, want prefix %q", plan.ApprovalKey, want)
 	}
 	if !strings.Contains(plan.Preview, "sandbox:  "+backend.approval.preview) {

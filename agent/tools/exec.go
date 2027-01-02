@@ -30,14 +30,15 @@ const (
 )
 
 // execApprovalKeyPrefix namespaces exec grant keys (#341) so a command
-// fingerprint can never collide with another tool class's key. The v3 tag
-// names the fingerprint recipe (argv, cwd, canonical workspace root, env
-// NAME=value pairs, effective and requested timeouts, resolved exe path), so
-// any future recipe change is an explicit migration. v2 -> v3 (#442): the
-// workspace root bounds a sandbox backend's write allowance, so it is part of
-// the approved identity.
+// fingerprint can never collide with another tool class's key. The v4 tag
+// names the ADR 0006 fingerprint recipe (argv, cwd, canonical workspace root,
+// env NAME=value pairs, effective and requested timeouts, resolved and
+// canonical executable paths, verified OS file identity on Linux/Darwin, and
+// bounded SHA-256 executable content digest), so any future recipe change is
+// an explicit migration. v3 -> v4 (#1045 / ADR 0006): adds descriptor-based
+// executable identity and content measurement.
 // Unexported: the key is opaque to consumers.
-const execApprovalKeyPrefix = "exec:v3:"
+const execApprovalKeyPrefix = "exec:v4:"
 
 var (
 	defaultExecEnvAllowlist = []string{"PATH", "HOME", "LANG", "USER", "TMPDIR"}
@@ -145,6 +146,10 @@ type execPending struct {
 	timeout           time.Duration
 	requestedTO       int
 	clamped           bool
+	measured          bool
+	measurement       execMeasurement
+	generation        uint64
+	hasGeneration     bool
 	fingerprint       string
 	sandbox           sandboxApproval // stamped by the owning tool, NOT by prepareExecPlan
 	scratch           scratchApproval // stamped by the owning tool (#443); zero = disabled
@@ -204,6 +209,8 @@ type RunCommand struct {
 	// scratchRT is the shared scratch engine (#443); nil = scratch disabled
 	// and behavior is byte-identical to pre-#443.
 	scratchRT *scratchRuntime
+	// gen is the optional session WorkspaceGeneration counter (ADR 0006 §1b).
+	gen *WorkspaceGeneration
 	execPlanCache
 }
 
@@ -211,21 +218,31 @@ func NewRunCommand(ws *Workspace, runner commandRunner) *RunCommand {
 	return &RunCommand{ws: ws, runner: runner}
 }
 
+// SetGeneration attaches an optional session WorkspaceGeneration counter for
+// pre-launch freshness enforcement (ADR 0006 §1b). Nil disables tracking.
+func (t *RunCommand) SetGeneration(gen *WorkspaceGeneration) {
+	if t != nil {
+		t.gen = gen
+	}
+}
+
 // NewExecTools builds the foreground-only exec tool set bound to one Workspace
 // over root, using the platform's real runner. Retained for existing callers;
 // cmd/golem registers NewExecToolsWithBackground under -allow-exec.
 func NewExecTools(root string) ([]agent.Tool, error) {
-	return newExecTools(root, 0)
+	return newExecTools(root, 0, nil)
 }
 
 // newExecTools is NewExecTools with a credential screen budget (zero: the
-// default).
-func newExecTools(root string, budget time.Duration) ([]agent.Tool, error) {
+// default) and optional workspace mutation generation counter.
+func newExecTools(root string, budget time.Duration, gen *WorkspaceGeneration) ([]agent.Tool, error) {
 	ws, err := newBudgetedWorkspace(root, budget)
 	if err != nil {
 		return nil, err
 	}
-	return []agent.Tool{NewRunCommand(ws, newPlatformRunner())}, nil
+	rc := NewRunCommand(ws, newPlatformRunner())
+	rc.gen = gen
+	return []agent.Tool{rc}, nil
 }
 
 // NewSandboxedExecTools builds the foreground-only exec tool set with the
@@ -234,12 +251,12 @@ func newExecTools(root string, budget time.Duration) ([]agent.Tool, error) {
 // combined foreground+background set, build a NewSandboxedBackgroundManager
 // and pass it to NewExecToolsWithBackground instead.
 func NewSandboxedExecTools(root string, cfg SandboxConfig) ([]agent.Tool, error) {
-	return newSandboxedExecTools(root, cfg, 0)
+	return newSandboxedExecTools(root, cfg, 0, nil)
 }
 
 // newSandboxedExecTools is NewSandboxedExecTools with a credential screen
-// budget (zero: the default).
-func newSandboxedExecTools(root string, cfg SandboxConfig, budget time.Duration) ([]agent.Tool, error) {
+// budget (zero: the default) and optional workspace mutation generation counter.
+func newSandboxedExecTools(root string, cfg SandboxConfig, budget time.Duration, gen *WorkspaceGeneration) ([]agent.Tool, error) {
 	backend, err := newExecBackend(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("tools: build exec tools: %w: %w", ErrSandboxPolicy, err)
@@ -253,6 +270,7 @@ func newSandboxedExecTools(root string, cfg SandboxConfig, budget time.Duration)
 	}
 	rc := NewRunCommand(ws, backend)
 	rc.sandbox = backend.approval
+	rc.gen = gen
 	return []agent.Tool{rc}, nil
 }
 
@@ -271,7 +289,7 @@ func NewExecToolsWithOptions(root string, opts ExecToolsOptions) ([]agent.Tool, 
 		if opts.PromotionJournal != nil {
 			return nil, fmt.Errorf("tools: promotion journal requires an enabled scratch config")
 		}
-		return newExecTools(root, opts.CredentialScreenBudget)
+		return newExecTools(root, opts.CredentialScreenBudget, opts.Generation)
 	}
 	ws, err := newBudgetedWorkspace(root, opts.CredentialScreenBudget)
 	if err != nil {
@@ -283,9 +301,12 @@ func NewExecToolsWithOptions(root string, opts ExecToolsOptions) ([]agent.Tool, 
 	}
 	rc := NewRunCommand(ws, newPlatformRunner())
 	rc.scratchRT = rt
+	rc.gen = opts.Generation
 	tools := []agent.Tool{rc, ScratchChanges{rt: rt}}
 	if opts.PromotionJournal != nil {
-		tools = append(tools, NewPromoteArtifact(ws, rt))
+		pa := NewPromoteArtifact(ws, rt)
+		pa.SetGeneration(opts.Generation)
+		tools = append(tools, pa)
 	}
 	return tools, nil
 }
@@ -302,7 +323,7 @@ func NewSandboxedExecToolsWithOptions(root string, sandbox SandboxConfig, opts E
 		if opts.PromotionJournal != nil {
 			return nil, fmt.Errorf("tools: promotion journal requires an enabled scratch config")
 		}
-		return newSandboxedExecTools(root, sandbox, opts.CredentialScreenBudget)
+		return newSandboxedExecTools(root, sandbox, opts.CredentialScreenBudget, opts.Generation)
 	}
 	backend, err := newExecBackend(sandbox)
 	if err != nil {
@@ -322,9 +343,12 @@ func NewSandboxedExecToolsWithOptions(root string, sandbox SandboxConfig, opts E
 	rc := NewRunCommand(ws, backend)
 	rc.sandbox = backend.approval
 	rc.scratchRT = rt
+	rc.gen = opts.Generation
 	tools := []agent.Tool{rc, ScratchChanges{rt: rt}}
 	if opts.PromotionJournal != nil {
-		tools = append(tools, NewPromoteArtifact(ws, rt))
+		pa := NewPromoteArtifact(ws, rt)
+		pa.SetGeneration(opts.Generation)
+		tools = append(tools, pa)
 	}
 	return tools, nil
 }
@@ -383,7 +407,7 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	if err != nil {
 		return agent.ToolPlan{Effect: eff}, err
 	}
-	p, err := prepareExecPlan(t.ws, args.Argv, args.Dir, timeout, requested, clamped)
+	p, err := prepareExecPlan(ctx, t.ws, args.Argv, args.Dir, timeout, requested, clamped, t.gen)
 	if err != nil {
 		return agent.ToolPlan{Effect: eff}, err
 	}
@@ -398,8 +422,12 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
-	prefixGrant, prefixRealExe := buildExecPrefixGrant(t.ws, p)
-	p.prefixRealExe = prefixRealExe
+	var approvalKey string
+	var prefixGrant *agent.ApprovalCandidate
+	if p.measured {
+		approvalKey = execApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint
+		prefixGrant, p.prefixRealExe = buildExecPrefixGrant(t.ws, p)
+	}
 	t.store(ctx, ContentHash(raw), p)
 	// The credential screen's pre-run walk is bounded by its budget, which is
 	// added here and never to the fingerprinted timeout.
@@ -416,17 +444,18 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	return agent.ToolPlan{
 		Effect:      eff,
 		Preview:     renderExecPreview(p, args.Argv[0]),
-		ApprovalKey: execApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint,
+		ApprovalKey: approvalKey,
 		PrefixGrant: prefixGrant,
 	}, nil
 }
 
 // prepareExecPlan is the ONE place command preparation happens, shared by the
-// foreground run_command Plan and the background start_command tool (#346): argv
-// validation (empty/blank/NUL), dir resolution through the Workspace chokepoint,
-// sanitized-env construction, executable resolution, owned slice copies, and the
-// canonical approval fingerprint. Timeout parsing stays with the callers.
-func prepareExecPlan(ws *Workspace, argv []string, dir string, timeout time.Duration, requestedTimeout int, clamped bool) (execPending, error) {
+// foreground run_command Plan, the background start_command tool (#346), and
+// post-write verification (#347, ADR 0006): argv validation (empty/blank/NUL),
+// dir resolution through the Workspace chokepoint, sanitized-env construction,
+// executable resolution and descriptor-based measurement, owned slice copies,
+// and the canonical approval fingerprint. Timeout parsing stays with callers.
+func prepareExecPlan(ctx context.Context, ws *Workspace, argv []string, dir string, timeout time.Duration, requestedTimeout int, clamped bool, gen *WorkspaceGeneration) (execPending, error) {
 	if len(argv) == 0 {
 		return execPending{}, fmt.Errorf("argv is required and must be non-empty")
 	}
@@ -437,6 +466,12 @@ func prepareExecPlan(ws *Workspace, argv []string, dir string, timeout time.Dura
 		if strings.IndexByte(a, 0) >= 0 {
 			return execPending{}, fmt.Errorf("argv must not contain NUL bytes")
 		}
+	}
+	var genVal uint64
+	hasGen := gen != nil
+	if hasGen {
+		genVal = gen.Current()
+		gen.recordCall(ctx, genVal)
 	}
 	cwd, dirLabel, dirIdentity, err := resolveExecDir(ws, dir)
 	if err != nil {
@@ -452,25 +487,42 @@ func prepareExecPlan(ws *Workspace, argv []string, dir string, timeout time.Dura
 		return execPending{}, fmt.Errorf("resolve %q: %w", argv[0], err)
 	}
 	owned := append([]string(nil), argv...) // caller may mutate its slice after Plan
+	m, merr := measureExecutable(ctx, path, fi)
+	if merr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(merr, ctxErr) {
+			return execPending{}, merr
+		}
+		return execPending{
+			path: path, identity: fi, argv: owned, dir: cwd, dirLabel: dirLabel,
+			dirIdentity: dirIdentity, workspaceRoot: ws.root, workspaceIdentity: rootIdentity,
+			env: env, envNames: envNames, timeout: timeout,
+			requestedTO: requestedTimeout, clamped: clamped,
+			generation: genVal, hasGeneration: hasGen,
+		}, nil
+	}
 	return execPending{
 		path: path, identity: fi, argv: owned, dir: cwd, dirLabel: dirLabel,
 		dirIdentity: dirIdentity, workspaceRoot: ws.root, workspaceIdentity: rootIdentity,
 		env: env, envNames: envNames, timeout: timeout,
 		requestedTO: requestedTimeout, clamped: clamped,
-		fingerprint: commandFingerprint(owned, cwd, ws.root, env, timeout, requestedTimeout, path),
+		measured:      true,
+		measurement:   m,
+		generation:    genVal,
+		hasGeneration: hasGen,
+		fingerprint:   commandFingerprint(owned, cwd, ws.root, env, timeout, requestedTimeout, m),
 	}, nil
 }
 
 // recheckExecPlan re-resolves and re-checks the approved cwd, workspace root,
-// and executable (path equality + os.SameFile identity) before setup/launch,
-// so an escape/symlink, root substitution, or binary swap introduced after
-// approval is caught at this check. It is not atomic with the spawn: a swap
-// after the check, and any change that keeps the identity (an in-place
-// rewrite, or a delete-and-recreate that reuses the inode number), remain
-// the documented residual (#484). On success it returns an owned execSpec
-// snapshot carrying the compared identities for the later scratch and
+// and executable (path equality, os.SameFile identity, and for measured plans
+// canonical target, OS file identity, and SHA-256 digest) before setup/launch,
+// so an escape/symlink, root substitution, binary swap, or in-place rewrite
+// before this check is caught. It is not atomic with spawn: a swap or rewrite
+// after the check (or an in-place change to an unmeasurable one-time command)
+// remains the documented launch residual (#484). On success it returns an
+// owned execSpec snapshot carrying the compared identities for scratch and
 // backend checks; on mismatch a descriptive error the caller renders
-// model-visible. Shared by foreground Invoke and the background tool (#346).
+// model-visible. Shared by foreground Invoke, background start, and verifier.
 // After the identity checks it builds the spec's output screen from the
 // workspace's credential files: a done ctx is returned wrapped, and a root
 // that was replaced or cannot be opened or listed means the command must not
@@ -488,6 +540,18 @@ func recheckExecPlan(ctx context.Context, ws *Workspace, pp execPending) (execSp
 	path, fi, rerr := resolveExecutable(ws, pp.dir, pp.argv[0], pathFromEnv(pp.env))
 	if rerr != nil || path != pp.path || !os.SameFile(fi, pp.identity) {
 		return execSpec{}, errors.New("executable changed since approval; retry")
+	}
+	if pp.measured {
+		m, merr := measureExecutable(ctx, path, fi)
+		if merr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(merr, ctxErr) {
+				return execSpec{}, merr
+			}
+			return execSpec{}, errors.New("executable changed since approval; retry")
+		}
+		if !m.equal(pp.measurement) {
+			return execSpec{}, errors.New("executable changed since approval; retry")
+		}
 	}
 	if pp.prefixRealExe != "" {
 		rechecked := pp
@@ -567,6 +631,9 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.Too
 		return errResult(err.Error()), nil
 	}
 	defer spec.Screen.release()
+	if err := checkGenerationFresh(t.gen, pp); err != nil {
+		return errResult(err.Error()), nil
+	}
 	if t.scratchRT != nil {
 		return t.invokeScratched(ctx, pp, spec)
 	}
@@ -817,17 +884,14 @@ func customLookPath(pathValue, name string) (string, os.FileInfo, error) {
 }
 
 // commandFingerprint is a stable hash over the approval-relevant inputs of the
-// exact command (#341 v3 recipe): argv, resolved cwd, the canonical workspace
-// root (#442 — it bounds a sandbox backend's allowances, so nested workspaces
-// sharing a cwd must not share grants), the sanitized env as NAME=value pairs
-// (values are keyed — a changed PATH/HOME/LANG/TMPDIR/USER value changes
-// behavior even when the shape is identical), effective and requested
-// timeouts, and the resolved executable path (resolution can change under an
-// identical env when a new binary shadows an earlier PATH directory).
-// Returns the FULL digest — the approval key uses all of it; display call sites
-// truncate to fingerprintLen. Uses NUL separators so field boundaries cannot
-// be forged by embedded content.
-func commandFingerprint(argv []string, cwd, workspaceRoot string, env []string, timeout time.Duration, requestedTimeout int, exePath string) string {
+// exact command (#341, #442, ADR 0006 v4 recipe): argv, resolved cwd, the
+// canonical workspace root, the sanitized env as NAME=value pairs, effective
+// and requested timeouts, and the descriptor-verified executable measurement
+// (resolved path, canonical symlink target, OS file identity on Linux/Darwin,
+// and bounded SHA-256 content digest). Returns the FULL digest — the approval
+// key uses all of it; display call sites truncate to fingerprintLen. Uses NUL
+// separators so field boundaries cannot be forged by embedded content.
+func commandFingerprint(argv []string, cwd, workspaceRoot string, env []string, timeout time.Duration, requestedTimeout int, m execMeasurement) string {
 	h := sha256.New()
 	write := func(s string) { _, _ = h.Write([]byte(s)); _, _ = h.Write([]byte{0}) }
 	write("argv")
@@ -847,7 +911,17 @@ func commandFingerprint(argv []string, cwd, workspaceRoot string, env []string, 
 	write("requested_timeout")
 	write(strconv.Itoa(requestedTimeout))
 	write("exe")
-	write(exePath)
+	write(m.resolvedPath)
+	write("exe_real")
+	write(m.canonicalPath)
+	if m.hasIdentity {
+		write("exe_dev")
+		write(strconv.FormatUint(m.dev, 10))
+		write("exe_ino")
+		write(strconv.FormatUint(m.ino, 10))
+	}
+	write("exe_sha256")
+	write(m.digest)
 	return hex.EncodeToString(h.Sum(nil)) // full digest; callers truncate for display only
 }
 
@@ -915,7 +989,9 @@ func renderExecPreview(p execPending, originalArgv0 string) string {
 	// The stored fingerprint is the full digest (the approval key uses all of
 	// it); the id line stays the short display form.
 	id := p.fingerprint
-	if len(id) > fingerprintLen {
+	if id == "" {
+		id = "unmeasured"
+	} else if len(id) > fingerprintLen {
 		id = id[:fingerprintLen]
 	}
 	fmt.Fprintf(&b, "  id:      %s\n", id)

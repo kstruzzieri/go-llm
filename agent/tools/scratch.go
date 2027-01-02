@@ -28,7 +28,7 @@ import (
 const (
 	// scratchRecipeVersion names the scratch policy recipe inside the scr:
 	// digest. A semantic policy change bumps this literal; the outer key
-	// prefixes (exec:v3:, exec-bg:v2:) stay untouched because the command
+	// prefixes (exec:v4:, exec-bg:v3:) stay untouched because the command
 	// fingerprint recipe itself is unchanged.
 	scratchRecipeVersion = "scratch-recipe-v2"
 
@@ -98,6 +98,10 @@ type ExecToolsOptions struct {
 	// Host policy: never take it from a model or a
 	// workspace file.
 	CredentialScreenBudget time.Duration
+	// Generation is the optional session WorkspaceGeneration counter (ADR 0006
+	// §1b) shared across write, promotion, and execution tools. Nil disables
+	// generation tracking.
+	Generation *WorkspaceGeneration
 }
 
 // normalizeScratchConfig validates and defaults a ScratchConfig. Disabled

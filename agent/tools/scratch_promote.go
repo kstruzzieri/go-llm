@@ -21,8 +21,9 @@ import (
 // canonical write it makes carries a write-ahead intent and a tracked
 // after-mode for /undo.
 type PromoteArtifact struct {
-	ws *Workspace
-	rt *scratchRuntime
+	ws  *Workspace
+	rt  *scratchRuntime
+	gen *WorkspaceGeneration
 	// install is the filesystem commit seam; production uses
 	// installPromotedCreate and tests inject post-install failures.
 	install func(string, scratchChange) (bool, error)
@@ -43,6 +44,14 @@ type promotePending struct {
 // NewPromoteArtifact builds the promotion tool over the shared runtime.
 func NewPromoteArtifact(ws *Workspace, rt *scratchRuntime) *PromoteArtifact {
 	return &PromoteArtifact{ws: ws, rt: rt, install: installPromotedCreate}
+}
+
+// SetGeneration attaches an optional session WorkspaceGeneration counter that
+// advances before each promoted create installs into the workspace (ADR 0006 §1b).
+func (t *PromoteArtifact) SetGeneration(gen *WorkspaceGeneration) {
+	if t != nil {
+		t.gen = gen
+	}
 }
 
 type promoteArtifactArgs struct {
@@ -187,7 +196,7 @@ func (t *PromoteArtifact) Invoke(ctx context.Context, raw json.RawMessage) (agen
 		AfterMode:   p.change.mode.Perm(),
 	}
 	var postInstallErr error
-	toolErr, internalErr := runJournaledWrite(ctx, t.rt.journal, rec, func() error {
+	toolErr, internalErr := runJournaledWrite(ctx, t.rt.journal, t.gen, rec, func() error {
 		installed, err := t.install(t.ws.root, p.change)
 		if installed {
 			postInstallErr = err

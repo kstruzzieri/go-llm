@@ -9,18 +9,17 @@ import (
 	"time"
 )
 
-// verifyApprovalKeyPrefix namespaces post-write verification grants (#347) so
-// a verify key can never be mistaken for an exec grant, and vice versa. The v2
-// tag (#576) names the recipe for every runtime, host included:
+// verifyApprovalKeyPrefix namespaces post-write verification keys (#347, #576,
+// ADR 0006) so a verify key can never be mistaken for an exec grant, and vice
+// versa. The v3 tag names the ADR 0006 recipe for every runtime, host included:
 // verifyKeyDigest over the complete normalized sandboxFingerprint and the
-// prepared-command fingerprint (canonical root, argv, resolved executable,
-// cwd, environment values, timeout). v1 keyed the command fingerprint alone,
-// which was sound only while verification was host-only; v1 grants are not
-// reusable. Changing the recipe is an explicit migration. The key binds no
-// script bytes: an approved command still runs whatever the workspace holds.
-const verifyApprovalKeyPrefix = "verify:v2:"
+// prepared-command fingerprint including descriptor-based executable identity
+// and bounded SHA-256 digest. Post-write verification no longer offers a
+// reusable session grant; the key remains so Permission Mode auto can
+// distinguish measurable verifiers from unmeasurable ones (empty key).
+const verifyApprovalKeyPrefix = "verify:v3:"
 
-// verifyKeyDigest is the labeled, NUL-terminated digest behind a verify:v2
+// verifyKeyDigest is the labeled, NUL-terminated digest behind a verify:v3:
 // key: hex sha256("sandbox\0" + sandboxDigest + "\0command\0" + commandDigest + "\0").
 func verifyKeyDigest(sandboxDigest, commandDigest string) string {
 	h := sha256.New()
@@ -60,10 +59,11 @@ type VerifyResult struct {
 // process-group kill and the output caps — but it is NOT a model-visible tool:
 // nothing registers it, and the model can neither call it nor see it.
 //
-// The plan is prepared ONCE, at construction, and frozen. Every Run re-checks
-// it before launch, so a cwd escape or a binary swap between approval and
-// that check fails closed. A swap after the check, or an in-place rewrite,
-// remains the documented launch residual (#484).
+// Construction validates and prepares an initial snapshot; VerifierSlot.Verify
+// re-snapshots per invocation after backend narrowing (ADR 0006 §1c). Every
+// Run re-checks cwd, workspace root, executable identity/digest, and workspace
+// generation before launch; a swap or rewrite after that re-check remains the
+// documented launch residual (#484).
 //
 // Each Run first walks the workspace, and the command's output is screened
 // for the values of the workspace's credential files; a failed or bounded
@@ -72,6 +72,10 @@ type VerifyCommand struct {
 	ws      *Workspace
 	runner  resolvedExecBackend
 	sandbox SandboxConfig // normalized; its approval metadata is pending.sandbox
+	argv    []string      // immutable constructor argv for per-invocation snapshots
+	dir     string        // immutable constructor dir
+	timeout time.Duration // immutable constructor timeout
+	gen     *WorkspaceGeneration
 	pending execPending
 	argv0   string
 }
@@ -80,6 +84,12 @@ type VerifyCommand struct {
 // NewSandboxedVerifyCommand with the host policy, SandboxConfig{}.
 func NewVerifyCommand(ws *Workspace, argv []string, dir string, timeout time.Duration) (*VerifyCommand, error) {
 	return NewSandboxedVerifyCommand(ws, SandboxConfig{}, argv, dir, timeout)
+}
+
+// NewVerifyCommandWithGeneration prepares a host verification command over ws
+// bound to the optional session WorkspaceGeneration counter (ADR 0006 §1b/§1c).
+func NewVerifyCommandWithGeneration(ws *Workspace, argv []string, dir string, timeout time.Duration, gen *WorkspaceGeneration) (*VerifyCommand, error) {
+	return NewSandboxedVerifyCommandWithGeneration(ws, SandboxConfig{}, argv, dir, timeout, gen)
 }
 
 // NewSandboxedVerifyCommand prepares a verification command over ws that
@@ -94,12 +104,19 @@ func NewVerifyCommand(ws *Workspace, argv []string, dir string, timeout time.Dur
 // its private temp, outside /undo, and its preview says so.
 func NewSandboxedVerifyCommand(ws *Workspace, sandbox SandboxConfig, argv []string, dir string,
 	timeout time.Duration) (*VerifyCommand, error) {
+	return NewSandboxedVerifyCommandWithGeneration(ws, sandbox, argv, dir, timeout, nil)
+}
+
+// NewSandboxedVerifyCommandWithGeneration prepares a sandboxed verification
+// command bound to an optional session WorkspaceGeneration counter (ADR 0006).
+func NewSandboxedVerifyCommandWithGeneration(ws *Workspace, sandbox SandboxConfig, argv []string, dir string,
+	timeout time.Duration, gen *WorkspaceGeneration) (*VerifyCommand, error) {
 
 	backend, err := newExecBackend(sandbox)
 	if err != nil {
 		return nil, fmt.Errorf("tools: verify command backend: %w: %w", ErrSandboxPolicy, err)
 	}
-	return newVerifyCommandWithBackend(ws, backend, argv, dir, timeout)
+	return newVerifyCommandWithBackendAndGeneration(ws, backend, argv, dir, timeout, gen)
 }
 
 // newVerifyCommandWithBackend is the backend-injecting constructor the tests
@@ -107,6 +124,11 @@ func NewSandboxedVerifyCommand(ws *Workspace, sandbox SandboxConfig, argv []stri
 // normalized config.
 func newVerifyCommandWithBackend(ws *Workspace, backend resolvedExecBackend, argv []string, dir string,
 	timeout time.Duration) (*VerifyCommand, error) {
+	return newVerifyCommandWithBackendAndGeneration(ws, backend, argv, dir, timeout, nil)
+}
+
+func newVerifyCommandWithBackendAndGeneration(ws *Workspace, backend resolvedExecBackend, argv []string, dir string,
+	timeout time.Duration, gen *WorkspaceGeneration) (*VerifyCommand, error) {
 
 	if err := backend.approval.validateWorkspace(ws.root); err != nil {
 		return nil, fmt.Errorf("tools: verify command: %w: %w", ErrSandboxPolicy, err)
@@ -115,17 +137,55 @@ func newVerifyCommandWithBackend(ws *Workspace, backend resolvedExecBackend, arg
 		return nil, fmt.Errorf("tools: verify timeout must be positive and at most %s, got %s",
 			execMaxTimeout, timeout)
 	}
-	pending, err := prepareExecPlan(ws, argv, dir, timeout, int(timeout/time.Second), false)
+	pending, err := prepareExecPlan(context.Background(), ws, argv, dir, timeout, int(timeout/time.Second), false, gen)
 	if err != nil {
 		return nil, fmt.Errorf("tools: verify command: %w", err)
 	}
 	pending.sandbox = backend.approval
-	return &VerifyCommand{ws: ws, runner: backend, sandbox: backend.sandbox, pending: pending, argv0: argv[0]}, nil
+	ownedArgv := append([]string(nil), argv...)
+	return &VerifyCommand{
+		ws:      ws,
+		runner:  backend,
+		sandbox: backend.sandbox,
+		argv:    ownedArgv,
+		dir:     dir,
+		timeout: timeout,
+		gen:     gen,
+		pending: pending,
+		argv0:   ownedArgv[0],
+	}, nil
+}
+
+// snapshot builds one immutable per-invocation authorization snapshot under
+// v's already-selected backend policy, re-running prepareExecPlan (including
+// executable measurement) and capturing the current WorkspaceGeneration
+// (ADR 0006 §1c).
+func (v *VerifyCommand) snapshot(ctx context.Context, gen *WorkspaceGeneration) (verifyExecutor, error) {
+	effectiveGen := gen
+	if effectiveGen == nil {
+		effectiveGen = v.gen
+	}
+	if err := v.runner.approval.validateWorkspace(v.ws.root); err != nil {
+		return nil, err
+	}
+	pending, err := prepareExecPlan(ctx, v.ws, v.argv, v.dir, v.timeout, int(v.timeout/time.Second), false, effectiveGen)
+	if err != nil {
+		return nil, err
+	}
+	pending.sandbox = v.runner.approval
+	snap := *v
+	snap.gen = effectiveGen
+	snap.pending = pending
+	return &snap, nil
 }
 
 // ApprovalKey is the opaque structural identity of this exact command under
-// its frozen sandbox policy, for session-scoped approval grants (#341).
+// its frozen sandbox policy, or "" when the executable could not be measured
+// (ADR 0006 §1a, §1c).
 func (v *VerifyCommand) ApprovalKey() string {
+	if !v.pending.measured {
+		return ""
+	}
 	return verifyApprovalKeyPrefix + verifyKeyDigest(sandboxFingerprint(v.sandbox), v.pending.fingerprint)
 }
 
@@ -194,7 +254,9 @@ func (v *VerifyCommand) Preview() string {
 		names[i] = n + "(parent)"
 	}
 	id := v.pending.fingerprint
-	if len(id) > fingerprintLen {
+	if id == "" {
+		id = "unmeasured"
+	} else if len(id) > fingerprintLen {
 		id = id[:fingerprintLen]
 	}
 
@@ -239,6 +301,9 @@ func (v *VerifyCommand) Run(ctx context.Context) (VerifyResult, error) {
 		return VerifyResult{}, err
 	}
 	defer spec.Screen.release()
+	if err := checkGenerationFresh(v.gen, v.pending); err != nil {
+		return VerifyResult{}, err
+	}
 	cctx, cancel := context.WithTimeout(ctx, v.pending.timeout)
 	defer cancel()
 

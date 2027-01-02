@@ -20,8 +20,9 @@ import (
 // implements agent.KeyedApprover or agent.RiskApprover sees the key; a host
 // with a plain agent.Approver never receives it, so the rule does not cover it.
 type WriteFile struct {
-	ws *Workspace
-	j  Journal
+	ws  *Workspace
+	j   Journal
+	gen *WorkspaceGeneration
 	mutatingBase
 }
 
@@ -29,6 +30,14 @@ type WriteFile struct {
 // to journal (may be nil).
 func NewWriteFile(ws *Workspace, journal Journal) *WriteFile {
 	return &WriteFile{ws: ws, j: journal}
+}
+
+// SetGeneration attaches an optional session WorkspaceGeneration counter that
+// advances before each mutating write (ADR 0006 §1b). Nil disables tracking.
+func (t *WriteFile) SetGeneration(gen *WorkspaceGeneration) {
+	if t != nil {
+		t.gen = gen
+	}
 }
 
 type writeFileArgs struct {
@@ -151,7 +160,7 @@ func (t *WriteFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.Tool
 	if pp.priorExists {
 		expected.Hash = pp.beforeHash // never pass the private absentHash marker
 	}
-	toolErr, internalErr := runJournaledWrite(ctx, t.j, rec, func() error {
+	toolErr, internalErr := runJournaledWrite(ctx, t.j, t.gen, rec, func() error {
 		return t.ws.WriteFileAtomicIfMatch(pp.path, pp.afterContent, expected)
 	})
 	if internalErr != nil {

@@ -228,6 +228,10 @@ type replSession struct {
 	// in grant-free contexts (methods are nil-safe; the /auto-edits and
 	// /grants commands lazily initialize it).
 	grants *approvalGrants
+	// generation is the session's monotonic Workspace Mutation Generation
+	// counter (ADR 0006 §1b), shared across write/promote tools, checkpoint
+	// undo/rewind restores, exec tools, post-write verification, and grants.
+	generation *tools.WorkspaceGeneration
 	// destAdmission is the destination-consent surface (#477). Its lifetime
 	// is deliberately different from grants: conversation resets (/new,
 	// /clear, /resume) leave destination authority standing, while
@@ -347,6 +351,7 @@ func (s *replSession) bindJournalCallbacks(j *checkpointJournal) {
 	if s == nil || j == nil {
 		return
 	}
+	j.setGeneration(s.generation)
 	j.setOnCommitted(s.changeTracker().recordMutation)
 	j.setOnUndoApplied(s.recordDecisionUndoApplied)
 }
@@ -1558,11 +1563,13 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	case "/context":
 		handleContext(out, sess, fields)
 	case "/clear":
-		// Reset semantics (#341 D8, ADR 0003): approval grants drop and
-		// mutating Permission Modes (edit/auto) reset to ask unconditionally,
-		// before the session branch — under --no-session a live approver can
-		// still hold grants or an active mutating mode.
+		// Reset semantics (#341 D8, ADR 0003, ADR 0006 §1b): approval grants
+		// drop, the workspace mutation generation advances, and mutating
+		// Permission Modes (edit/auto) reset to ask unconditionally, before
+		// the session branch — under --no-session a live approver can still
+		// hold grants or an active mutating mode.
 		sess.grants.clear()
+		sess.generation.Advance()
 		if sess.resetMutatingMode() {
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
@@ -1586,9 +1593,11 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 		}
 	case "/new":
-		// Session switch (#341 D8, ADR 0003): grants never outlive the session
-		// they were given in, and mutating Permission Modes reset to ask.
+		// Session switch (#341 D8, ADR 0003, ADR 0006 §1b): grants never
+		// outlive the session they were given in, the workspace mutation
+		// generation advances, and mutating Permission Modes reset to ask.
 		sess.grants.clear()
+		sess.generation.Advance()
 		if sess.resetMutatingMode() {
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
@@ -2321,7 +2330,7 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 }
 
 // strictExposureView is the single-read -strict-approval view for /grants
-// (#584, #412): the top-level exposure line, whether tool/verifier grants are
+// (#584, #412): the top-level exposure line, whether tool grants are
 // suspended, and the bounded control-safe suspension reason for each suspended
 // grant row. Strict off returns "", false, ""; without a session each turn
 // starts clean. Neither reads the record. An unreadable record shows as
@@ -2419,10 +2428,10 @@ const golemHelp = `commands:
 any other line is sent to the agent as a goal.
 inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
 approval prompts offering "a" or "s" grant for the rest of this session;
-the prompt names the scope: s/a=exact command (not the contents of scripts
-it runs), p=bounded session prefix (interactive TTY run_command only, e.g.
-workspace-local go test), and a=all edits this session enables auto-approval
-for every write/edit (same as /auto-edits on).
+the prompt names the scope: s/a=exact command (invalidated by golem writes),
+p=bounded session prefix (interactive TTY run_command only, e.g.
+workspace-local go test; survives golem writes), and a=all edits this session
+enables auto-approval for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {

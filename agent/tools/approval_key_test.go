@@ -48,8 +48,8 @@ func TestExecApprovalKeyStableAndNamespaced(t *testing.T) {
 	// White-box namespace + recipe pin: an exec key must never be
 	// constructible as a class key, and the recipe tag makes any future
 	// fingerprint change an explicit migration.
-	if !strings.HasPrefix(k1, "exec:v3:") {
-		t.Fatalf("exec key %q must be namespaced with \"exec:v3:\"", k1)
+	if !strings.HasPrefix(k1, "exec:v4:") {
+		t.Fatalf("exec key %q must be namespaced with \"exec:v4:\"", k1)
 	}
 }
 
@@ -106,8 +106,8 @@ func TestBackgroundApprovalKeyVariesByWorkspaceRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(outerPlan.ApprovalKey, "exec-bg:v2:") {
-		t.Fatalf("background key %q must be namespaced with \"exec-bg:v2:\"", outerPlan.ApprovalKey)
+	if !strings.HasPrefix(outerPlan.ApprovalKey, "exec-bg:v3:") {
+		t.Fatalf("background key %q must be namespaced with \"exec-bg:v3:\"", outerPlan.ApprovalKey)
 	}
 	if outerPlan.ApprovalKey == innerPlan.ApprovalKey {
 		t.Fatalf("nested workspaces with one cwd must not share a background key (%q)", outerPlan.ApprovalKey)

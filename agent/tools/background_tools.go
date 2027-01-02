@@ -12,13 +12,13 @@ import (
 )
 
 // Background model-tool constants (#346, frozen contract). The approval-key
-// namespace is DISTINCT from run_command's "exec:v3:" so a foreground grant can
-// never authorize a background start; the v2 tag names the fingerprint recipe
-// (commandFingerprint with zero effective and requested timeouts — the process
-// lifetime is manager-owned, no timeout participates). v1 -> v2 (#442): the
-// underlying commandFingerprint recipe gained the canonical workspace root.
+// namespace is DISTINCT from run_command's "exec:v4:" so a foreground grant can
+// never authorize a background start; the v3 tag names the ADR 0006 fingerprint
+// recipe (commandFingerprint with zero effective and requested timeouts — the
+// process lifetime is manager-owned, no timeout participates — plus
+// descriptor-based executable identity and content measurement).
 const (
-	bgExecApprovalKeyPrefix = "exec-bg:v2:"
+	bgExecApprovalKeyPrefix = "exec-bg:v3:"
 	bgToolTimeout           = 10 * time.Second // tool-call bound, never the job lifetime
 	bgSmallOutputCap        = 4096
 	bgTailOutputCap         = 20 * 1024
@@ -55,12 +55,13 @@ type commandTailArgs struct {
 // runtimes. The existing NewExecTools(root) remains the foreground-only
 // host constructor.
 func NewExecToolsWithBackground(root string, manager *BackgroundManager) ([]agent.Tool, error) {
-	return newExecToolsWithBackground(root, manager, 0)
+	return newExecToolsWithBackground(root, manager, 0, nil)
 }
 
 // newExecToolsWithBackground is NewExecToolsWithBackground with a credential
-// screen budget (zero: the default).
-func newExecToolsWithBackground(root string, manager *BackgroundManager, budget time.Duration) ([]agent.Tool, error) {
+// screen budget (zero: the default) and optional workspace mutation generation
+// counter.
+func newExecToolsWithBackground(root string, manager *BackgroundManager, budget time.Duration, gen *WorkspaceGeneration) ([]agent.Tool, error) {
 	if manager == nil || manager.backend.execBackend == nil {
 		return nil, fmt.Errorf("tools: build exec tools: background manager must have a resolved backend")
 	}
@@ -73,9 +74,12 @@ func newExecToolsWithBackground(root string, manager *BackgroundManager, budget 
 	}
 	rc := NewRunCommand(ws, manager.backend)
 	rc.sandbox = manager.backend.approval
+	rc.gen = gen
+	sc := NewStartCommand(ws, manager)
+	sc.gen = gen
 	return []agent.Tool{
 		rc,
-		NewStartCommand(ws, manager),
+		sc,
 		NewCommandStatus(manager),
 		NewCommandTail(manager),
 		NewStopCommand(manager),
@@ -97,7 +101,7 @@ func NewExecToolsWithBackgroundOptions(root string, manager *BackgroundManager, 
 		if opts.PromotionJournal != nil {
 			return nil, fmt.Errorf("tools: promotion journal requires an enabled scratch config")
 		}
-		return newExecToolsWithBackground(root, manager, opts.CredentialScreenBudget)
+		return newExecToolsWithBackground(root, manager, opts.CredentialScreenBudget, opts.Generation)
 	}
 	if manager == nil || manager.backend.execBackend == nil {
 		return nil, fmt.Errorf("tools: build exec tools: background manager must have a resolved backend")
@@ -116,8 +120,10 @@ func NewExecToolsWithBackgroundOptions(root string, manager *BackgroundManager, 
 	rc := NewRunCommand(ws, manager.backend)
 	rc.sandbox = manager.backend.approval
 	rc.scratchRT = rt
+	rc.gen = opts.Generation
 	sc := NewStartCommand(ws, manager)
 	sc.scratchRT = rt
+	sc.gen = opts.Generation
 	tools := []agent.Tool{
 		rc,
 		sc,
@@ -127,7 +133,9 @@ func NewExecToolsWithBackgroundOptions(root string, manager *BackgroundManager, 
 		ScratchChanges{rt: rt},
 	}
 	if opts.PromotionJournal != nil {
-		tools = append(tools, NewPromoteArtifact(ws, rt))
+		pa := NewPromoteArtifact(ws, rt)
+		pa.SetGeneration(opts.Generation)
+		tools = append(tools, pa)
 	}
 	return tools, nil
 }
@@ -156,6 +164,8 @@ type StartCommand struct {
 	// scratchRT is the shared scratch engine (#443); nil = scratch disabled
 	// and behavior is byte-identical to pre-#443.
 	scratchRT *scratchRuntime
+	// gen is the optional session WorkspaceGeneration counter (ADR 0006 §1b).
+	gen *WorkspaceGeneration
 	execPlanCache
 }
 
@@ -163,6 +173,14 @@ type StartCommand struct {
 // and manager.
 func NewStartCommand(ws *Workspace, manager *BackgroundManager) *StartCommand {
 	return &StartCommand{ws: ws, manager: manager}
+}
+
+// SetGeneration attaches an optional session WorkspaceGeneration counter for
+// pre-launch freshness enforcement (ADR 0006 §1b). Nil disables tracking.
+func (t *StartCommand) SetGeneration(gen *WorkspaceGeneration) {
+	if t != nil {
+		t.gen = gen
+	}
 }
 
 // Spec returns the model-facing schema for start_command.
@@ -224,7 +242,7 @@ func (t *StartCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.Too
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return agent.ToolPlan{Effect: eff}, fmt.Errorf("invalid arguments: %w", err)
 	}
-	p, err := prepareExecPlan(t.ws, args.Argv, args.Dir, 0, 0, false)
+	p, err := prepareExecPlan(ctx, t.ws, args.Argv, args.Dir, 0, 0, false, t.gen)
 	if err != nil {
 		return agent.ToolPlan{Effect: eff}, err
 	}
@@ -241,6 +259,10 @@ func (t *StartCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.Too
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
+	var approvalKey string
+	if p.measured {
+		approvalKey = bgExecApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint
+	}
 	t.store(ctx, ContentHash(raw), p)
 	if t.scratchRT != nil {
 		// Outer budget: setup + admission/publication + capture allowance +
@@ -255,7 +277,7 @@ func (t *StartCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.Too
 	return agent.ToolPlan{
 		Effect:      eff,
 		Preview:     renderStartPreview(p, args.Argv[0]),
-		ApprovalKey: bgExecApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint,
+		ApprovalKey: approvalKey,
 	}, nil
 }
 
@@ -280,6 +302,10 @@ func (t *StartCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.T
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return startCanceled(err), nil
 		}
+		return errResult(err.Error()), nil
+	}
+	if err := checkGenerationFresh(t.gen, pp); err != nil {
+		spec.Screen.release()
 		return errResult(err.Error()), nil
 	}
 	if t.scratchRT != nil {
@@ -379,7 +405,9 @@ func renderStartPreview(p execPending, originalArgv0 string) string {
 		fmt.Fprintf(&b, "  scratch:  %s\n", p.scratch.preview)
 	}
 	id := p.fingerprint
-	if len(id) > fingerprintLen {
+	if id == "" {
+		id = "unmeasured"
+	} else if len(id) > fingerprintLen {
 		id = id[:fingerprintLen]
 	}
 	fmt.Fprintf(&b, "  id:       %s\n", id)

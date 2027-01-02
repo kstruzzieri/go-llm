@@ -137,7 +137,7 @@ func (a *replApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall,
 // demand for a human (#725): a harness target or a spelling the tool could
 // not verify. It prompts [y/N] with a notice line after the diff.
 func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, nil, risk, harnessFileCall(call.Function.Name, key), false, nil)
+	return a.ask(ctx, call, preview, key, nil, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveWithPrefix is the agent.PrefixApprover entry (ADR 0004): like
@@ -148,7 +148,7 @@ func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCa
 // && prefixGrant.Key != ""); non-TTY sessions, ungrantable calls, other tools,
 // and calls without a candidate stay on the exact-only or [y/N] prompt.
 func (a *replApprover) ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, prefixGrant, risk, harnessFileCall(call.Function.Name, key), false, nil)
+	return a.ask(ctx, call, preview, key, prefixGrant, risk, harnessFileCall(call.Function.Name, key), unmeasuredExecCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveFresh is the agent.FreshApprover entry (#584): a strict run whose
@@ -159,8 +159,8 @@ func (a *replApprover) ApproveWithPrefix(ctx context.Context, call provider.Tool
 // grants (exact or prefix) nor Permission Mode auto-approval are consulted or
 // stored, the question is [y/N], and "a", "s", and "p" are refused (re-prompting
 // with [y/N] choices only and failing closed on empty/n/no/EOF/retry cap). keyed decides
-// only the #725 harness notice: a file-tool call that planned without a key
-// keeps it, by the same conservative rule as harnessFileCall.
+// only the #725 harness notice and ADR 0006 §1a unmeasured-executable notice:
+// a call that planned without a key keeps its reason line.
 func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall, preview string, keyed bool, risk agent.RiskReport, exposure agent.Exposure) (bool, error) {
 	notice := []string{suspendedNotice(exposure)}
 	scope := grantScope(call.Function.Name)
@@ -168,7 +168,8 @@ func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall,
 		notice = append(notice, "network is not confined")
 	}
 	harness := scope == grantScopeFiles && !keyed
-	d, err := a.ask(ctx, call, preview, "", nil, risk, harness, true, notice)
+	unmeasured := (scope == grantScopeExec || scope == grantScopeVerify) && !keyed
+	d, err := a.ask(ctx, call, preview, "", nil, risk, harness, unmeasured, true, notice)
 	return d.Approved, err
 }
 
@@ -215,10 +216,13 @@ func exposureSource(e agent.Exposure) (kind, label string) {
 
 // ask is the one prompt body behind ApproveWithPrefix, ApproveWithRisk, and
 // ApproveFresh. notice lines print after beforeWrite and before the preview;
-// harness adds the #725 notice after a diff.
-func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport, harness, fresh bool, notice []string) (agent.ApprovalDecision, error) {
+// harness adds the #725 notice after a diff; unmeasured adds the ADR 0006 §1a
+// fixed notice after an exec/background/verify preview.
+func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, prefixGrant *agent.ApprovalCandidate, risk agent.RiskReport, harness, unmeasured, fresh bool, notice []string) (agent.ApprovalDecision, error) {
 	scope := grantScope(call.Function.Name)
-	grantable := !fresh && key != "" && a.grants != nil && scope != ""
+	// ADR 0006 §1c: post-write verification no longer offers a reusable grant
+	// because every write batch advances the workspace mutation generation.
+	grantable := !fresh && key != "" && a.grants != nil && scope != "" && scope != grantScopeVerify
 	prefixScope := prefixGrantScope(call.Function.Name)
 	prefixGrantable := grantable && a.allowPrefixGrants &&
 		prefixScope != "" && prefixGrant != nil && prefixGrant.Key != ""
@@ -226,9 +230,14 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	if prefixGrantable {
 		prefixLabel = shortGrantLabel(sanitizeGrantLabel(prefixGrant.Label, defaultGrantLabel(prefixScope)))
 	}
+	var planGen uint64
+	var hasPlanGen bool
+	if grantable && scope == grantScopeExec {
+		planGen, hasPlanGen = a.grants.captureGeneration(ctx)
+	}
 	// Decided before anything prints, so a failed flush knows whether a
 	// question would have followed.
-	exactCovered := grantable && a.grants.granted(scope, key)
+	exactCovered := grantable && a.grants.grantedAt(ctx, scope, key)
 	prefixCovered := !exactCovered && prefixGrantable && a.grants.granted(prefixScope, prefixGrant.Key)
 	covered := exactCovered || prefixCovered
 	modeCovered := !fresh && !covered && modeAutoApproves(a.mode, call.Function.Name, key)
@@ -263,14 +272,21 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		a.renderPlain(preview)
 		question = "Lock this plan? [y/N] "
 	case isVerify:
-		// #347: an argv and a cwd, not a diff — rendered plain like exec. The
-		// grant covers this exact verifier for the session.
+		// #347, ADR 0006 §1c: an argv and a cwd, not a diff — rendered plain
+		// like exec. Post-write verification never offers a reusable grant, so
+		// the prompt stays [y/N].
 		a.renderPlain(preview)
-		question = grantQuestion("Run this verification command?", grantable, "a=always this verifier")
+		if unmeasured {
+			_, _ = fmt.Fprintln(a.out, agenttools.UnmeasuredExecApprovalNotice)
+		}
+		question = "Run this verification command? [y/N] "
 	case isExec:
 		a.renderPlain(preview)
+		if unmeasured {
+			_, _ = fmt.Fprintln(a.out, agenttools.UnmeasuredExecApprovalNotice)
+		}
 		if grantable && prefixGrantable {
-			question = fmt.Sprintf("Run this command? [y/s/p/N] (y=once, s=exact session, p=prefix: %s) ", prefixLabel)
+			question = fmt.Sprintf("Run this command? [y/s/p/N] (y=once, s=exact session, p=prefix: %s — runs changed workspace test code this session) ", prefixLabel)
 		} else {
 			question = grantQuestion("Run this command?", grantable, "a=always this command")
 		}
@@ -278,6 +294,9 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		// #346: the grant covers this exact background command (the exec-bg
 		// key), one-time approval otherwise.
 		a.renderPlain(preview)
+		if unmeasured {
+			_, _ = fmt.Fprintln(a.out, agenttools.UnmeasuredExecApprovalNotice)
+		}
 		question = grantQuestion("Start this background command?", grantable, "a=always this command")
 	case isStop:
 		// stop_command's ApprovalKey is "" by frozen contract, so grantable is
@@ -399,7 +418,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			return agent.ApprovalDecision{}, err
 		case "s", "session":
 			if grantable && prefixGrantable {
-				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.grants.grantWithLabelAt(scope, key, exactGrantLabel(call, scope), planGen, hasPlanGen)
 				a.notifyDecision(ctx, approvalEvent{Call: call, Approved: true, Fresh: fresh})
 				return agent.ApprovalDecision{Approved: true}, nil
 			}
@@ -408,7 +427,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 			// ONLY the exact session key so operator muscle memory never widens
 			// scope to a prefix (ADR 0004).
 			if grantable {
-				a.grants.grantWithLabel(scope, key, exactGrantLabel(call, scope))
+				a.grants.grantWithLabelAt(scope, key, exactGrantLabel(call, scope), planGen, hasPlanGen)
 				a.notifyDecision(ctx, approvalEvent{
 					Call:         call,
 					Approved:     true,

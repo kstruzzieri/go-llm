@@ -523,19 +523,19 @@
 // several steps pays for it several times: prefer a fast check, a build over a
 // full test suite. Only the first few kilobytes reach the model, stderr first.
 //
-// Because a repository-supplied argv is still arbitrary execution, the
-// resolved command and cwd are approved once per session at first use, under
-// their own verify:v2 grant namespace, bound to the session's full sandbox
-// policy and the prepared command (canonical root, argv, resolved executable,
-// cwd, environment values, timeout): a verification grant can never authorize
-// run_command or start_command, or the reverse, and a changed runtime or
-// network setting prompts again. Grants are session-local, so verify:v1
-// grants from earlier builds do not carry over and nothing migrates. The key
-// binds no script bytes: an approved verifier runs whatever the workspace
-// holds. The command is resolved and frozen when writes are enabled, so
-// editing .golem.json after that point changes nothing until the next run; a
-// malformed file disables verification, listed under needs attention, rather
-// than failing the session.
+// Because a repository-supplied argv is still arbitrary execution, each
+// verification builds a fresh per-invocation authorization snapshot after
+// strict-mode network narrowing (ADR 0006 §1c), measuring the resolved
+// executable's identity and bounded SHA-256 digest under its own verify:v3:
+// key namespace (separate from run_command and start_command). Post-write
+// verification no longer offers or stores a reusable session grant: every
+// write batch advances the workspace mutation generation, so in ask/edit mode
+// verification prompts [y/N] once per mutating batch (refusing a), while
+// Permission Mode auto uses verify:v3: to auto-approve measurable verifiers
+// and prompts [y/N] if the executable cannot be measured. The argv declaration
+// in .golem.json is read when writes are enabled, so editing .golem.json after
+// that point changes nothing until the next run; a malformed file disables
+// verification, listed under needs attention, rather than failing the session.
 //
 // Verification runs under the session's -sandbox policy, also in a
 // write-only session, and always checks the canonical workspace: its approval

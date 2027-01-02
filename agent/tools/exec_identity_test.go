@@ -26,7 +26,7 @@ func TestRecheckExecPlanCarriesIdentities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp, err := prepareExecPlan(ws, []string{"./tool.sh"}, "dir", time.Minute, 0, false)
+	pp, err := prepareExecPlan(t.Context(), ws, []string{"./tool.sh"}, "dir", time.Minute, 0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
