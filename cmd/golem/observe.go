@@ -166,11 +166,15 @@ func composeObserver(rend agent.Observer, sink *agenttrace.TelemetrySink, extras
 
 // multiObserver fans every callback out to its children in order, propagating
 // the first error. It implements the optional ToolResultObserver, Thinking-
-// Observer, PressureObserver, and ContextAssemblyObserver extensions, forwarding
-// each callback only to children that implement it.
+// Observer, PressureObserver, ContextAssemblyObserver,
+// RetrievalPresentationObserver, and InterceptionObserver extensions,
+// forwarding each callback only to children that implement it.
 type multiObserver struct{ children []agent.Observer }
 
-var _ agent.RetrievalPresentationObserver = (*multiObserver)(nil)
+var (
+	_ agent.RetrievalPresentationObserver = (*multiObserver)(nil)
+	_ agent.InterceptionObserver          = (*multiObserver)(nil)
+)
 
 func (m *multiObserver) OnStep(ctx context.Context, e agent.StepEvent) error {
 	for _, c := range m.children {
@@ -253,6 +257,17 @@ func (m *multiObserver) OnRetrievalPresentation(ctx context.Context, e agent.Ret
 	for _, c := range m.children {
 		if rpo, ok := c.(agent.RetrievalPresentationObserver); ok {
 			if err := rpo.OnRetrievalPresentation(ctx, e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *multiObserver) OnInterception(ctx context.Context, e agent.InterceptionEvent) error {
+	for _, c := range m.children {
+		if io, ok := c.(agent.InterceptionObserver); ok {
+			if err := io.OnInterception(ctx, e); err != nil {
 				return err
 			}
 		}
