@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +20,7 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
-func loadAllStoredApprovals(t *testing.T, store *checkpointStore) map[string]agenttools.MutationApproval {
+func loadAllStoredApprovals(t *testing.T, store *checkpointStore) map[string]agenttools.MutationApprovalRecord {
 	t.Helper()
 	ctx := context.Background()
 	entries, err := store.scanReceipts(ctx, 0, 100)
@@ -34,7 +35,7 @@ func loadAllStoredApprovals(t *testing.T, store *checkpointStore) map[string]age
 	if err != nil {
 		t.Fatalf("loadApprovals: %v", err)
 	}
-	out := make(map[string]agenttools.MutationApproval, len(approvals))
+	out := make(map[string]agenttools.MutationApprovalRecord, len(approvals))
 	for id, a := range approvals {
 		out[id] = a.approval
 	}
@@ -479,8 +480,8 @@ func TestLegacyV3AuditAndMigrationShowsUnknownApprovalMode(t *testing.T) {
 		t.Fatalf("openCheckpointStore v3->v4: %v", err)
 	}
 	ver, err := migrated.schemaVersion(ctx)
-	if err != nil || ver != checkpointSchemaVersion {
-		t.Fatalf("migrated version = %d, %v, want %d", ver, err, checkpointSchemaVersion)
+	if err != nil || ver != checkpointMigrateSchemaVersion {
+		t.Fatalf("migrated version = %d, %v, want %d", ver, err, checkpointMigrateSchemaVersion)
 	}
 	if err := migrated.Close(); err != nil {
 		t.Fatal(err)
@@ -647,4 +648,558 @@ func TestChangesViewAndUnverifiedBlanketShortList(t *testing.T) {
 			t.Fatalf("after new blanket edit:\n%s", got)
 		}
 	})
+}
+
+func signTestApprovalV2Raw(t *testing.T, signer signing.Signer, body agenttools.MutationReceiptBody, mode string) []byte {
+	t.Helper()
+	approval, err := agenttools.SignMutationApprovalV2(context.Background(), signer, agenttools.MutationApprovalBodyV2{
+		Version:       agenttools.MutationApprovalVersionV2,
+		MutationID:    body.MutationID,
+		WorkspaceHash: body.WorkspaceHash,
+		Path:          body.Path,
+		AfterHash:     body.AfterHash,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+		AgentID:       signer.KeyID(),
+		ApprovalMode:  mode,
+	})
+	if err != nil {
+		t.Fatalf("SignMutationApprovalV2: %v", err)
+	}
+	raw, err := signing.MarshalCanonical(approval)
+	if err != nil {
+		t.Fatalf("MarshalCanonical(v2): %v", err)
+	}
+	return raw
+}
+
+func TestMutationApprovalV2MixedV5StoreAndOfflineAudit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newAuditWorkspaceFixture(t)
+
+	// 1. Legacy receipt with no mutation_approvals row -> unknown.
+	legacyBody := f.body("legacy.txt", "absent", auditHashABC)
+	f.add(legacyBody, true)
+	f.write("legacy.txt", "abc")
+
+	// 2. v1 approval row -> prompt.
+	v1Body := f.body("v1.txt", "absent", auditHashABC)
+	f.add(v1Body, true)
+	f.write("v1.txt", "abc")
+	v1Approval, err := agenttools.SignMutationApproval(ctx, f.signer, agenttools.MutationApprovalBody{
+		MutationID:    v1Body.MutationID,
+		WorkspaceHash: v1Body.WorkspaceHash,
+		Path:          v1Body.Path,
+		AfterHash:     v1Body.AfterHash,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+		AgentID:       f.signer.KeyID(),
+		ApprovalMode:  agenttools.ApprovalModePrompt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Raw, err := signing.MarshalCanonical(v1Approval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, v1Body.MutationID, string(v1Raw))
+
+	// 3. v2 approval row -> grant_file, store marked schema v5.
+	v2Body := f.body("v2.txt", "absent", auditHashNew)
+	f.add(v2Body, true)
+	f.write("v2.txt", "new")
+	v2Raw := signTestApprovalV2Raw(t, f.signer, v2Body, agenttools.ApprovalModeGrantFile)
+	checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, v2Body.MutationID, string(v2Raw))
+	checkpointSQL(t, f.store.db, `PRAGMA user_version = 5`)
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	getenv := testGetenv(f.dataDir)
+
+	// Reopening the v5 store succeeds, keeps user_version = 5, and passes loadMutationSigning.
+	reopened, err := openCheckpointStore(ctx, getenv, f.root)
+	if err != nil {
+		t.Fatalf("openCheckpointStore(v5): %v", err)
+	}
+	ver, err := reopened.schemaVersion(ctx)
+	if err != nil || ver != 5 {
+		_ = reopened.Close()
+		t.Fatalf("v5 schemaVersion = %d, %v, want 5", ver, err)
+	}
+	if _, _, err := loadMutationSigning(ctx, getenv, f.root, reopened, nil); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("loadMutationSigning(mixed v5): %v", err)
+	}
+	approvals := loadAllStoredApprovals(t, reopened)
+	if len(approvals) != 2 {
+		_ = reopened.Close()
+		t.Fatalf("loaded approvals = %d, want 2", len(approvals))
+	}
+	if approvals[v1Body.MutationID].Version != agenttools.MutationApprovalVersionV1 ||
+		approvals[v1Body.MutationID].Body.ApprovalMode != agenttools.ApprovalModePrompt {
+		_ = reopened.Close()
+		t.Fatalf("v1 approval mismatch: %+v", approvals[v1Body.MutationID])
+	}
+	if approvals[v2Body.MutationID].Version != agenttools.MutationApprovalVersionV2 ||
+		approvals[v2Body.MutationID].Body.ApprovalMode != agenttools.ApprovalModeGrantFile {
+		_ = reopened.Close()
+		t.Fatalf("v2 approval mismatch: %+v", approvals[v2Body.MutationID])
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only snapshot peeking also accepts schema v5.
+	sum := peekCheckpointSummary(ctx, getenv, f.root)
+	if sum.state != checkpointSummaryAvailable {
+		t.Fatalf("peekCheckpointSummary(v5) = %+v, want available", sum)
+	}
+
+	// Offline workspace audit succeeds with accurate counts for grant_file, prompt, and unknown.
+	res := auditWorkspaceWithEnv(ctx, f.root, getenv)
+	assertAuditWorkspace(t, res, "valid", 3, 3, "")
+	if res.approvalModes[agenttools.ApprovalModeGrantFile] != 1 ||
+		res.approvalModes[agenttools.ApprovalModePrompt] != 1 ||
+		res.approvalModes["unknown"] != 1 {
+		t.Fatalf("approvalModes = %v, want grant_file=1 prompt=1 unknown=1", res.approvalModes)
+	}
+	var rendered strings.Builder
+	renderAuditResult(&rendered, res)
+	if !strings.Contains(rendered.String(), `approvals="grant_file=1,prompt=1,unknown=1"`) {
+		t.Fatalf("rendered = %q, want approvals=\"grant_file=1,prompt=1,unknown=1\"", rendered.String())
+	}
+}
+
+func TestMutationApprovalV2InV4StoreFailsClosedAndEmptyV5Valid(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("v2_row_in_v4_store_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		f := newAuditWorkspaceFixture(t)
+		body := f.body("badv4.txt", "absent", auditHashABC)
+		f.add(body, true)
+		f.write("badv4.txt", "abc")
+		v2Raw := signTestApprovalV2Raw(t, f.signer, body, agenttools.ApprovalModeGrantFile)
+		// Store remains at schema v4: a v2 row here must fail closed everywhere.
+		checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(v2Raw))
+
+		getenv := testGetenv(f.dataDir)
+		_, _, err := loadMutationSigning(ctx, getenv, f.root, f.store, nil)
+		var histErr mutationHistoryError
+		if !errors.As(err, &histErr) {
+			t.Fatalf("loadMutationSigning(v2 in v4) = %v, want mutationHistoryError", err)
+		}
+		if err := f.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		res := auditWorkspaceWithEnv(ctx, f.root, getenv)
+		assertAuditWorkspace(t, res, "violation", 0, 0, "approval-invalid")
+		if !res.earlyStop {
+			t.Fatal("v2 row in v4 store did not early-stop audit")
+		}
+	})
+
+	t.Run("v5_store_with_zero_v2_rows_passes", func(t *testing.T) {
+		t.Parallel()
+		f := newAuditWorkspaceFixture(t)
+		body := f.body("v1only.txt", "absent", auditHashABC)
+		f.add(body, true)
+		f.write("v1only.txt", "abc")
+		v1Approval, err := agenttools.SignMutationApproval(ctx, f.signer, agenttools.MutationApprovalBody{
+			MutationID:    body.MutationID,
+			WorkspaceHash: body.WorkspaceHash,
+			Path:          body.Path,
+			AfterHash:     body.AfterHash,
+			Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+			AgentID:       f.signer.KeyID(),
+			ApprovalMode:  agenttools.ApprovalModePrompt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1Raw, err := signing.MarshalCanonical(v1Approval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(v1Raw))
+		checkpointSQL(t, f.store.db, `PRAGMA user_version = 5`)
+
+		getenv := testGetenv(f.dataDir)
+		if _, _, err := loadMutationSigning(ctx, getenv, f.root, f.store, nil); err != nil {
+			t.Fatalf("loadMutationSigning(v5 without v2 rows): %v", err)
+		}
+		if err := f.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		res := auditWorkspaceWithEnv(ctx, f.root, getenv)
+		assertAuditWorkspace(t, res, "valid", 1, 1, "")
+		if res.approvalModes[agenttools.ApprovalModePrompt] != 1 {
+			t.Fatalf("approvalModes = %v, want prompt=1", res.approvalModes)
+		}
+	})
+
+	t.Run("empty_v5_store_passes", func(t *testing.T) {
+		t.Parallel()
+		f := newAuditWorkspaceFixture(t)
+		checkpointSQL(t, f.store.db, `PRAGMA user_version = 5`)
+		getenv := testGetenv(f.dataDir)
+		if _, _, err := loadMutationSigning(ctx, getenv, f.root, f.store, nil); err != nil {
+			t.Fatalf("loadMutationSigning(empty v5): %v", err)
+		}
+		if err := f.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertAuditWorkspace(t, auditWorkspaceWithEnv(ctx, f.root, getenv), "valid", 0, 0, "")
+	})
+}
+
+func TestMutationApprovalV2InvalidRowsFailAuditAndSigning(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name            string
+		wantAuditCode   string
+		wantSigningKeyE bool
+		setup           func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody)
+	}{
+		{
+			name:          "tampered_v2_mode",
+			wantAuditCode: "approval-invalid",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				raw := signTestApprovalV2Raw(t, f.signer, body, agenttools.ApprovalModeGrantFile)
+				tampered := bytes.Replace(raw, []byte(`"grant_file"`), []byte(`"prompt"`), 1)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(tampered))
+			},
+		},
+		{
+			name:          "cross_domain_v2_signed_under_v1",
+			wantAuditCode: "approval-invalid",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				v2Body := agenttools.MutationApprovalBodyV2{
+					Version:       agenttools.MutationApprovalVersionV2,
+					MutationID:    body.MutationID,
+					WorkspaceHash: body.WorkspaceHash,
+					Path:          body.Path,
+					AfterHash:     body.AfterHash,
+					Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+					AgentID:       f.signer.KeyID(),
+					ApprovalMode:  agenttools.ApprovalModeGrantFile,
+				}
+				payload, err := signing.MarshalCanonical(v2Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sig, err := f.signer.Sign(ctx, agenttools.MutationApprovalDomain, payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := signing.MarshalCanonical(agenttools.MutationApprovalV2{Body: v2Body, Signature: sig})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(raw))
+			},
+		},
+		{
+			name:          "noncanonical_v2_json",
+			wantAuditCode: "approval-invalid",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				raw := signTestApprovalV2Raw(t, f.signer, body, agenttools.ApprovalModeGrantFile)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, " "+string(raw))
+			},
+		},
+		{
+			name:            "wrong_key_v2",
+			wantAuditCode:   "approval-invalid",
+			wantSigningKeyE: true,
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				other, _, err := signing.LoadOrCreateEd25519(filepath.Join(t.TempDir(), "signing", "other.pem"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := signTestApprovalV2Raw(t, other, body, agenttools.ApprovalModeGrantFile)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(raw))
+			},
+		},
+		{
+			name:          "unbound_path_v2",
+			wantAuditCode: "approval-binding",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				wrong := body
+				wrong.Path = "different.txt"
+				raw := signTestApprovalV2Raw(t, f.signer, wrong, agenttools.ApprovalModeGrantFile)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, body.MutationID, string(raw))
+			},
+		},
+		{
+			name:          "grant_file_on_inverse_receipt",
+			wantAuditCode: "approval-binding",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				inv := storeInverse(body, rand.Text())
+				f.add(inv, true)
+				if err := os.Remove(filepath.Join(f.root, body.Path)); err != nil {
+					t.Fatal(err)
+				}
+				raw := signTestApprovalV2Raw(t, f.signer, inv, agenttools.ApprovalModeGrantFile)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, inv.MutationID, string(raw))
+			},
+		},
+		{
+			name:          "orphaned_v2_row",
+			wantAuditCode: "approval-binding",
+			setup: func(t *testing.T, f *auditWorkspaceFixture, body agenttools.MutationReceiptBody) {
+				orphan := body
+				orphan.MutationID = rand.Text()
+				raw := signTestApprovalV2Raw(t, f.signer, orphan, agenttools.ApprovalModeGrantFile)
+				checkpointSQL(t, f.store.db, `PRAGMA foreign_keys = OFF`)
+				checkpointSQL(t, f.store.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, orphan.MutationID, string(raw))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuditWorkspaceFixture(t)
+			body := f.body("file.txt", "absent", auditHashABC)
+			f.add(body, true)
+			f.write("file.txt", "abc")
+			checkpointSQL(t, f.store.db, `PRAGMA user_version = 5`)
+			tc.setup(t, f, body)
+
+			getenv := testGetenv(f.dataDir)
+			_, _, err := loadMutationSigning(ctx, getenv, f.root, f.store, nil)
+			if tc.wantSigningKeyE {
+				var keyErr *signingKeyError
+				if !errors.As(err, &keyErr) {
+					t.Fatalf("loadMutationSigning(%s) = %v, want *signingKeyError", tc.name, err)
+				}
+			} else {
+				var histErr mutationHistoryError
+				if !errors.As(err, &histErr) {
+					t.Fatalf("loadMutationSigning(%s) = %v, want mutationHistoryError", tc.name, err)
+				}
+			}
+
+			if err := f.store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			res := auditWorkspaceWithEnv(ctx, f.root, getenv)
+			if res.outcome != "violation" || len(res.diagnostics) == 0 || res.diagnostics[0].code != tc.wantAuditCode {
+				t.Fatalf("audit(%s) = %+v, want violation/%s", tc.name, res, tc.wantAuditCode)
+			}
+		})
+	}
+
+	// An orphaned v2 approval row in a receipt-empty v5 store must fail before creating a key.
+	t.Run("orphaned_v2_row_without_receipts_does_not_create_key", func(t *testing.T) {
+		t.Parallel()
+		root, data := t.TempDir(), t.TempDir()
+		getenv := testGetenv(data)
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		tempSigner, _, err := signing.LoadOrCreateEd25519(filepath.Join(t.TempDir(), "signing", "temp.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanBody := agenttools.MutationReceiptBody{
+			Kind:          "intent",
+			MutationID:    rand.Text(),
+			WorkspaceHash: s.workspaceHash,
+			Path:          "orphan.txt",
+			BeforeHash:    "absent",
+			AfterHash:     auditHashABC,
+			Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+			AgentID:       tempSigner.KeyID(),
+		}
+		raw := signTestApprovalV2Raw(t, tempSigner, orphanBody, agenttools.ApprovalModeGrantFile)
+		checkpointSQL(t, s.db, `PRAGMA user_version = 5`)
+		checkpointSQL(t, s.db, `PRAGMA foreign_keys = OFF`)
+		checkpointSQL(t, s.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, orphanBody.MutationID, string(raw))
+
+		_, _, err = loadMutationSigning(ctx, getenv, root, s, nil)
+		var histErr mutationHistoryError
+		if !errors.As(err, &histErr) {
+			t.Fatalf("loadMutationSigning(orphan in empty store) = %v, want mutationHistoryError", err)
+		}
+		keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+		if _, statErr := os.Lstat(keyPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("orphan v2 row created signing key: %v", statErr)
+		}
+	})
+}
+
+func TestMutationApprovalV2NoBumpAndUndoRewindOnV5Store(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+
+	t.Run("v4_live_write_and_reopen_stays_v4_with_zero_decision_ledger_bytes", func(t *testing.T) {
+		root, data := t.TempDir(), t.TempDir()
+		getenv := testGetenv(data)
+		sess, store := newWriteProvenanceSession(t, root, data, writeCallScript("stayv4.txt", "hello\n"), modeAsk, nil)
+		var out bytes.Buffer
+		src := newScannerSource(strings.NewReader("y\n"), &out)
+		if _, err := runOnce(ctx, &out, nil, sess, "write stayv4.txt", src); err != nil {
+			t.Fatalf("runOnce: %v\n%s", err, out.String())
+		}
+		ver, err := store.schemaVersion(ctx)
+		if err != nil || ver != 4 {
+			t.Fatalf("after live write schemaVersion = %d, %v, want 4", ver, err)
+		}
+		approvals := loadAllStoredApprovals(t, store)
+		if len(approvals) != 1 {
+			t.Fatalf("approvals = %d, want 1", len(approvals))
+		}
+		for _, a := range approvals {
+			if a.Version != agenttools.MutationApprovalVersionV1 {
+				t.Fatalf("live write emitted v%d approval, want v1", a.Version)
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopening keeps user_version = 4.
+		reopened, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatalf("reopen v4: %v", err)
+		}
+		ver, err = reopened.schemaVersion(ctx)
+		if err != nil || ver != 4 {
+			_ = reopened.Close()
+			t.Fatalf("reopened schemaVersion = %d, %v, want 4", ver, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Ledger-disabled zero-byte-change invariant: no decisions directory or DB created.
+		dbPath, err := decisionLedgerDBPath(getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Dir(dbPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("decision ledger directory created when disabled: %v", err)
+		}
+	})
+
+	for _, cmd := range []string{"/undo", "/rewind"} {
+		t.Run("v5_grant_file_checkpoint_"+strings.TrimPrefix(cmd, "/"), func(t *testing.T) {
+			root, data := t.TempDir(), t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			getenv := testGetenv(data)
+			seedStore, err := openCheckpointStore(ctx, getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer, _, err := loadMutationSigning(ctx, getenv, root, seedStore, nil)
+			if err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+
+			// Seed one completed checkpoint backed by a v2 grant_file approval in a v5 store.
+			prior := []byte("before\n")
+			after := []byte("after\n")
+			if err := os.WriteFile(filepath.Join(root, "scoped.txt"), after, 0o600); err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			mutID := rand.Text()
+			intentBody := agenttools.MutationReceiptBody{
+				Kind:          "intent",
+				MutationID:    mutID,
+				WorkspaceHash: seedStore.workspaceHash,
+				Path:          "scoped.txt",
+				BeforeHash:    agenttools.ContentHash(prior),
+				AfterHash:     agenttools.ContentHash(after),
+				Timestamp:     now,
+				AgentID:       signer.KeyID(),
+			}
+			intentReceipt, err := agenttools.SignMutationReceipt(ctx, signer, intentBody)
+			if err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+			intentRaw, err := signing.MarshalCanonical(intentReceipt)
+			if err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+			appliedBody := intentBody
+			appliedBody.Kind = "applied"
+			appliedReceipt, err := agenttools.SignMutationReceipt(ctx, signer, appliedBody)
+			if err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+			appliedRaw, err := signing.MarshalCanonical(appliedReceipt)
+			if err != nil {
+				_ = seedStore.Close()
+				t.Fatal(err)
+			}
+			v2Raw := signTestApprovalV2Raw(t, signer, intentBody, agenttools.ApprovalModeGrantFile)
+
+			checkpointSQL(t, seedStore.db, `INSERT INTO mutation_receipts(mutation_id, intent_json, applied_json) VALUES (?, ?, ?)`, mutID, string(intentRaw), string(appliedRaw))
+			checkpointSQL(t, seedStore.db, `INSERT INTO mutation_approvals(mutation_id, approval_json) VALUES (?, ?)`, mutID, string(v2Raw))
+			checkpointSQL(t, seedStore.db, `INSERT INTO checkpoints(id, created_at, goal, state) VALUES (1, ?, 'edit scoped.txt', 'completed')`, now)
+			checkpointSQL(t, seedStore.db, `INSERT INTO checkpoint_files(checkpoint_id, path, prior_content, prior_hash, existed, after_hash, summary, at, applied, restored, forward_mutation_id) VALUES (1, 'scoped.txt', ?, ?, 1, ?, 'edit', ?, 1, 0, ?)`, prior, intentBody.BeforeHash, intentBody.AfterHash, now, mutID)
+			checkpointSQL(t, seedStore.db, `PRAGMA user_version = 5`)
+			if err := seedStore.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen through the live Golem session path and execute /undo or /rewind.
+			sess, store := newWriteProvenanceSession(t, root, data, &scriptCaller{}, modeAsk, nil)
+			if cmd == "/rewind" {
+				sess.input = &scriptedRewindSource{answers: []string{"1", "y"}}
+			}
+			var out bytes.Buffer
+			dispatchSlash(ctx, &out, sess, cmd)
+			gotBytes, err := os.ReadFile(filepath.Join(root, "scoped.txt"))
+			if err != nil {
+				t.Fatalf("read restored file: %v\noutput:\n%s", err, out.String())
+			}
+			if string(gotBytes) != string(prior) {
+				t.Fatalf("after %s content = %q, want %q\noutput:\n%s", cmd, string(gotBytes), string(prior), out.String())
+			}
+			ver, err := store.schemaVersion(ctx)
+			if err != nil || ver != 5 {
+				t.Fatalf("after %s schemaVersion = %d, %v, want 5", cmd, ver, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Offline audit passes on the v5 store with grant_file=1 and undo=1.
+			res := auditWorkspaceWithEnv(ctx, root, getenv)
+			assertAuditWorkspace(t, res, "valid", 2, 1, "")
+			if res.approvalModes[agenttools.ApprovalModeGrantFile] != 1 || res.approvalModes[agenttools.ApprovalModeUndo] != 1 {
+				t.Fatalf("audit approvalModes = %v, want grant_file=1 undo=1", res.approvalModes)
+			}
+			var rendered strings.Builder
+			renderAuditResult(&rendered, res)
+			if !strings.Contains(rendered.String(), `approvals="grant_file=1,undo=1"`) {
+				t.Fatalf("rendered = %q, want approvals=\"grant_file=1,undo=1\"", rendered.String())
+			}
+
+			// Decision ledger stays completely untouched when disabled.
+			dbPath, err := decisionLedgerDBPath(getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Dir(dbPath)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("decision ledger directory created when disabled: %v", err)
+			}
+		})
+	}
 }

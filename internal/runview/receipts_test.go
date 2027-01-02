@@ -317,6 +317,37 @@ func TestReadReceiptsActiveJournalSchemaVersionAndCacheInvalidation(t *testing.T
 		}
 	})
 
+	t.Run("schema v4 and v5 accepted and v6 refused as schema_unsupported", func(t *testing.T) {
+		for _, ver := range []int{4, 5} {
+			dataDir := t.TempDir()
+			wsDir := t.TempDir()
+			dbPath, wsHash := createCheckpointDB(t, dataDir, wsDir, ver)
+			signer, _ := makeSignerAt(t, dataDir)
+			t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			h1 := agenttools.ContentHash([]byte("a"))
+			id1, int1, app1 := signReceiptPair(t, signer, wsHash, "a.go", "absent", h1, "", t0)
+			insertReceiptRow(t, dbPath, id1, int1, &app1)
+
+			r := NewReader(Options{DataDirBase: dataDir, WorkspaceRoot: wsDir})
+			snap := r.Snapshot(context.Background(), opsview.Snapshot{})
+			if snap.Receipts.State != LedgerStateOK || snap.Receipts.Counts.VerifiedApplied != 1 {
+				t.Fatalf("schema v%d: state=%q counts=%+v, want ok with 1 verified_applied", ver, snap.Receipts.State, snap.Receipts.Counts)
+			}
+		}
+
+		dataDir := t.TempDir()
+		wsDir := t.TempDir()
+		createCheckpointDB(t, dataDir, wsDir, 6)
+		r := NewReader(Options{DataDirBase: dataDir, WorkspaceRoot: wsDir})
+		snap := r.Snapshot(context.Background(), opsview.Snapshot{})
+		if snap.Receipts.State != LedgerStateSchemaUnsupported {
+			t.Fatalf("schema v6 State = %q, want schema_unsupported", snap.Receipts.State)
+		}
+		if !strings.Contains(snap.Display.ReceiptsSummary, "v3-v5") {
+			t.Fatalf("schema v6 ReceiptsSummary = %q, want v3-v5", snap.Display.ReceiptsSummary)
+		}
+	})
+
 	t.Run("cache hit and invalidation on key or db change", func(t *testing.T) {
 		dataDir := t.TempDir()
 		wsDir := t.TempDir()

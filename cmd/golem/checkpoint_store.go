@@ -43,16 +43,23 @@ const (
 	defaultMaxPriorBytes  = 64 << 20 // 64 MiB of prior content
 )
 
-// checkpointSchemaVersion is the newest schema this binary understands. The
-// schema is internal: #347 consumes the semantic mutation/turn contract, never
-// these tables.
+// checkpointSchemaVersion is the newest schema this binary understands and
+// opens. checkpointMigrateSchemaVersion is the version new stores are created
+// at and older (v0..v3) stores migrate to: a store stays at v4 until a v2
+// mutation-approval row is written (#1047, ADR 0006). The schema is internal:
+// #347 consumes the semantic mutation/turn contract, never these tables.
 // v2 (#443) adds the nullable checkpoint_files.after_mode column: the exact
 // tracked permission bits of a promoted create, NULL for every legacy and
 // write/edit row.
 // v3 (#445) adds an independent receipt ledger and nullable unique references.
 // v4 (#850, ADR 0005) adds an additive mutation_approvals table for adjacent
 // signed write-approval provenance records, leaving mutation_receipts v1 intact.
-const checkpointSchemaVersion = 4
+// v5 (#1046/#1047, ADR 0006) keeps the v4 tables unchanged and marks a store
+// that may contain "go-llm/mutation-approval/v2" rows.
+const (
+	checkpointSchemaVersion        = 5
+	checkpointMigrateSchemaVersion = 4
+)
 
 // checkpointLeaseHeldText is the shared human sentence for a held checkpoint
 // lease: used by the sentinel, failure_view's sentinel table, and the
@@ -310,7 +317,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 	if version > checkpointSchemaVersion {
 		return &checkpointSchemaError{path: s.dbPath, version: version, newest: checkpointSchemaVersion}
 	}
-	if version == checkpointSchemaVersion {
+	if version >= checkpointMigrateSchemaVersion {
 		return nil
 	}
 	var stmts []string
@@ -378,7 +385,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 			approval_json TEXT NOT NULL
 		)`,
 	)
-	stmts = append(stmts, fmt.Sprintf("PRAGMA user_version = %d", checkpointSchemaVersion))
+	stmts = append(stmts, fmt.Sprintf("PRAGMA user_version = %d", checkpointMigrateSchemaVersion))
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("golem: checkpoint migrate begin: %w", err)
@@ -632,7 +639,10 @@ func (s *checkpointStore) prepareSignedIntentWithApproval(ctx context.Context, g
 		if err != nil {
 			return 0, 0, err
 		}
-		if err := agenttools.BindMutationApproval(intent, approval); err != nil {
+		if approval.Version != agenttools.MutationApprovalVersionV1 {
+			return 0, 0, fmt.Errorf("golem: mutation approval v%d writes are not enabled", approval.Version)
+		}
+		if err := agenttools.BindMutationApprovalAny(intent, approval); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -1077,7 +1087,8 @@ const (
 // existing .lock file, never creating or chmodding any file. It reuses
 // audit_store.go's identity, regular-file, and nonempty WAL/journal checks,
 // adds private mode/ownership and outside-workspace checks, skips
-// integrity_check, verifies schema v3, and rejects concurrent store mutation.
+// integrity_check, verifies supported schema v3..v5, and rejects concurrent
+// store mutation.
 func withCheckpointSnapshot(ctx context.Context, getenv func(string) string, root string, fn func(*checkpointStore) error) (checkpointSnapshotStatus, error) {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -1193,7 +1204,7 @@ func withCheckpointSnapshotTarget(ctx context.Context, path, canonical string, b
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return checkpointSnapshotUnavailable, err
 	}
-	if version != 3 && version != checkpointSchemaVersion {
+	if version < 3 || version > checkpointSchemaVersion {
 		return checkpointSnapshotUnavailable, &checkpointSchemaError{path: t.Disk, version: version, newest: checkpointSchemaVersion}
 	}
 	snap := &checkpointStore{
@@ -1316,24 +1327,24 @@ func scanCheckpointReceipt(row interface{ Scan(...any) error }) (checkpointRecei
 }
 
 // checkpointApproval holds one stored adjacent write-approval provenance
-// envelope keyed by mutation_id (ADR 0005).
+// envelope (v1 or v2) keyed by mutation_id (ADR 0005, ADR 0006).
 type checkpointApproval struct {
 	mutationID   string
 	approvalJSON []byte
-	approval     agenttools.MutationApproval
+	approval     agenttools.MutationApprovalRecord
 }
 
-func decodeStoredMutationApproval(raw []byte) (agenttools.MutationApproval, error) {
-	approval, err := agenttools.DecodeMutationApproval(raw)
+func decodeStoredMutationApproval(raw []byte) (agenttools.MutationApprovalRecord, error) {
+	approval, err := agenttools.DecodeMutationApprovalAny(raw)
 	if err != nil {
-		return agenttools.MutationApproval{}, err
+		return agenttools.MutationApprovalRecord{}, err
 	}
 	canonical, err := signing.MarshalCanonical(approval)
 	if err != nil {
-		return agenttools.MutationApproval{}, err
+		return agenttools.MutationApprovalRecord{}, err
 	}
 	if !bytes.Equal(raw, canonical) {
-		return agenttools.MutationApproval{}, errors.New("golem: noncanonical stored mutation approval")
+		return agenttools.MutationApprovalRecord{}, errors.New("golem: noncanonical stored mutation approval")
 	}
 	return approval, nil
 }
@@ -1354,14 +1365,36 @@ func (s *checkpointStore) hasApprovalTable(ctx context.Context) (bool, error) {
 	return version >= 4, nil
 }
 
-// loadApprovals fetches adjacent approval provenance records for a bounded
-// page of mutation IDs. Missing IDs (legacy v1 receipts) are omitted.
+// validateApprovalTableStructure verifies that every retained
+// mutation_approvals row has valid key/payload types, unique mutation_id,
+// and binds an existing mutation_receipts row.
+func (s *checkpointStore) validateApprovalTableStructure(ctx context.Context) error {
+	var bad bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mutation_approvals WHERE typeof(mutation_id)!='text' OR approval_json IS NULL)
+ OR EXISTS(SELECT 1 FROM mutation_approvals GROUP BY mutation_id HAVING COUNT(*)>1)
+ OR EXISTS(SELECT 1 FROM mutation_approvals a LEFT JOIN mutation_receipts r ON r.mutation_id=a.mutation_id WHERE r.mutation_id IS NULL)`).Scan(&bad)
+	if err != nil {
+		return err
+	}
+	if bad {
+		return errors.New("golem: mutation approvals contain orphaned or invalid rows")
+	}
+	return nil
+}
+
+// loadApprovals fetches adjacent approval provenance records (v1 or v2) for a
+// bounded page of mutation IDs. Missing IDs (legacy v1 receipts) are omitted.
+// A v2 row found in a store below schema v5 fails closed (ADR 0006).
 func (s *checkpointStore) loadApprovals(ctx context.Context, ids []string) (map[string]checkpointApproval, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	if len(ids) > 1000 {
 		return nil, errors.New("golem: approval lookup requires at most 1000 IDs")
+	}
+	version, err := s.schemaVersion(ctx)
+	if err != nil {
+		return nil, err
 	}
 	args := make([]any, len(ids))
 	for i, id := range ids {
@@ -1383,6 +1416,9 @@ func (s *checkpointStore) loadApprovals(ctx context.Context, ids []string) (map[
 		approval, err := decodeStoredMutationApproval(entry.approvalJSON)
 		if err != nil {
 			return nil, err
+		}
+		if approval.Version > agenttools.MutationApprovalVersionV1 && version < checkpointSchemaVersion {
+			return nil, fmt.Errorf("golem: mutation approval v%d requires checkpoint schema v%d (store is v%d)", approval.Version, checkpointSchemaVersion, version)
 		}
 		if approval.Body.MutationID != entry.mutationID {
 			return nil, errors.New("golem: ledger approval identity mismatch")
@@ -1615,7 +1651,10 @@ func (s *checkpointStore) prepareInverseIntentWithApproval(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		if err := agenttools.BindMutationApproval(inverse, approval); err != nil {
+		if approval.Version != agenttools.MutationApprovalVersionV1 {
+			return fmt.Errorf("golem: mutation approval v%d writes are not enabled", approval.Version)
+		}
+		if err := agenttools.BindMutationApprovalAny(inverse, approval); err != nil {
 			return err
 		}
 	}

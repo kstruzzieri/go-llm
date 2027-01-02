@@ -21,7 +21,7 @@ import (
 
 const (
 	minSupportedCheckpointSchemaVersion = 3
-	maxSupportedCheckpointSchemaVersion = 4
+	maxSupportedCheckpointSchemaVersion = 5
 )
 
 type auditStoreObservation struct {
