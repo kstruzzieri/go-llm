@@ -168,7 +168,7 @@ func TestEmptyKeyReadersAudit(t *testing.T) {
 	})
 }
 
-func TestGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing.T) {
+func TestWorkspaceGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable semantics")
 	}
@@ -189,6 +189,11 @@ func TestGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing
 	gen := agenttools.NewWorkspaceGeneration()
 	grants := newApprovalGrants()
 	grants.bindGeneration(gen)
+	type grantChange struct{ action, id, scope string }
+	var changes []grantChange
+	grants.onChange = func(action, id, scope string) {
+		changes = append(changes, grantChange{action: action, id: id, scope: scope})
+	}
 
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
@@ -208,12 +213,13 @@ func TestGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing
 	}
 
 	// Store exact go test, prefix go test, and exact pytest grants.
-	grants.grantWithLabel(grantScopeExec, goPlan.ApprovalKey, "run_command: go test ./...")
+	goExactID := grants.grantWithLabel(grantScopeExec, goPlan.ApprovalKey, "run_command: go test ./...")
 	grants.grantWithLabel(grantScopeExecPrefix, goPlan.PrefixGrant.Key, goPlan.PrefixGrant.Label)
-	grants.grantWithLabel(grantScopeExec, pyPlan.ApprovalKey, "run_command: pytest")
+	pyExactID := grants.grantWithLabel(grantScopeExec, pyPlan.ApprovalKey, "run_command: pytest")
 	if grants.count() != 3 {
 		t.Fatalf("count = %d, want 3", grants.count())
 	}
+	changes = nil
 
 	// Tracked write advances generation -> exact go test AND exact pytest are removed; go test prefix survives!
 	wf := agenttools.NewWriteFile(ws, nil)
@@ -224,6 +230,14 @@ func TestGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing
 	}
 	if res, err := wf.Invoke(t.Context(), rawW); err != nil || res.IsError {
 		t.Fatalf("WriteFile.Invoke: %+v err=%v", res, err)
+	}
+
+	wantChanges := []grantChange{
+		{action: "revoked", id: goExactID, scope: grantScopeExec},
+		{action: "revoked", id: pyExactID, scope: grantScopeExec},
+	}
+	if len(changes) != len(wantChanges) || changes[0] != wantChanges[0] || changes[1] != wantChanges[1] {
+		t.Fatalf("grant revocation events = %+v, want %+v", changes, wantChanges)
 	}
 
 	if grants.granted(grantScopeExec, goPlan.ApprovalKey) {
@@ -255,7 +269,7 @@ func TestGenerationInvalidatesExactExecGrantsAndPreservesGoTestPrefix(t *testing
 	}
 }
 
-func TestGenerationUndoRewindAndSessionResets(t *testing.T) {
+func TestWorkspaceGenerationUndoRewindAndSessionResets(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable semantics")
 	}
@@ -319,6 +333,43 @@ func TestGenerationUndoRewindAndSessionResets(t *testing.T) {
 	if grants.granted(grantScopeExec, "exec:v4:after-write") || grants.count() != 0 {
 		t.Fatalf("/undo did not invalidate exact exec grant: count=%d", grants.count())
 	}
+
+	// Perform another checkpointed write so /rewind (rewindGroups) also proves generation advancement and grant revocation.
+	if err := journal.beginTurn(t.Context(), "create rewind target", func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.Plan(t.Context(), rawW); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := wf.Invoke(t.Context(), rawW); err != nil || res.IsError {
+		t.Fatalf("WriteFile for rewind: %+v err=%v", res, err)
+	}
+	sealedRewind, err := journal.sealTurn(t.Context())
+	if err != nil || sealedRewind.id == 0 {
+		t.Fatalf("sealTurn for rewind: sealed=%+v err=%v", sealedRewind, err)
+	}
+	var rewindRevoked []string
+	grants.onChange = func(action, id, scope string) {
+		if action == "revoked" && scope == grantScopeExec {
+			rewindRevoked = append(rewindRevoked, id)
+		}
+	}
+	rewindGrantID := grants.grantWithLabel(grantScopeExec, "exec:v4:before-rewind", "run_command: bash build.sh")
+	var rewindOut strings.Builder
+	genBeforeRewind := gen.Current()
+	if !journal.rewindGroups(t.Context(), &rewindOut, []int64{sealedRewind.id}, false) {
+		t.Fatalf("rewindGroups failed: %s", rewindOut.String())
+	}
+	if gen.Current() <= genBeforeRewind {
+		t.Fatalf("/rewind did not advance generation: before=%d after=%d", genBeforeRewind, gen.Current())
+	}
+	if grants.granted(grantScopeExec, "exec:v4:before-rewind") || grants.count() != 0 {
+		t.Fatalf("/rewind did not invalidate exact exec grant: count=%d", grants.count())
+	}
+	if len(rewindRevoked) != 1 || rewindRevoked[0] != rewindGrantID {
+		t.Fatalf("/rewind revoked events = %v, want [%s]", rewindRevoked, rewindGrantID)
+	}
+	grants.onChange = nil
 
 	// Session resets (/clear, /new) clear grants and advance generation.
 	sess := newExposureSession(t)
@@ -389,7 +440,7 @@ func (h *hookLineSource) ReadAnswer(ctx context.Context, prompt string) (string,
 	return h.lineSource.ReadAnswer(ctx, prompt)
 }
 
-func TestMidApprovalGenerationAdvanceBlocksGrantStorageAndLaunchInAskAndAuto(t *testing.T) {
+func TestWorkspaceGenerationMidApprovalAdvanceBlocksGrantStorageAndLaunchInAskAndAuto(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable semantics")
 	}
@@ -454,7 +505,7 @@ func TestMidApprovalGenerationAdvanceBlocksGrantStorageAndLaunchInAskAndAuto(t *
 	}
 }
 
-func TestApprovalGrantsConcurrentGenerationAdvanceNoDeadlockOrRace(t *testing.T) {
+func TestWorkspaceGenerationConcurrentAdvanceNoDeadlockOrRace(t *testing.T) {
 	gen := agenttools.NewWorkspaceGeneration()
 	grants := newApprovalGrants()
 	grants.bindGeneration(gen)
@@ -474,10 +525,13 @@ func TestApprovalGrantsConcurrentGenerationAdvanceNoDeadlockOrRace(t *testing.T)
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
 				key := fmt.Sprintf("exec:v4:k-%d-%d", worker, j%5)
-				grants.grantWithLabel(grantScopeExec, key, "run_command: echo")
+				id := grants.grantWithLabel(grantScopeExec, key, "run_command: echo")
 				_ = grants.granted(grantScopeExec, key)
 				_ = grants.list()
 				_ = grants.count()
+				if j%7 == 0 && id != "" {
+					_, _ = grants.revokeByID(id)
+				}
 				if j%3 == 0 {
 					gen.Advance()
 				}
@@ -485,4 +539,76 @@ func TestApprovalGrantsConcurrentGenerationAdvanceNoDeadlockOrRace(t *testing.T)
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestVerifierSlotWithReplApproverModeAutoAndUnmeasurable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable semantics")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses execute-only 0111 read restrictions")
+	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeBytes, err := os.ReadFile(selfExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "check-bin")
+	if err := os.WriteFile(bin, exeBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := agenttools.NewVerifyCommand(ws, []string{"./check-bin", "-test.run=^$"}, "", 10_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, err := agenttools.NewVerifierSlot(root, agenttools.SandboxConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := agenttools.NewWorkspaceGeneration()
+	slot.SetGeneration(gen)
+	if err := slot.Set(cmd); err != nil {
+		t.Fatal(err)
+	}
+
+	// Measurable verifier auto-approves in /mode auto without prompting or storing a grant.
+	var out strings.Builder
+	grants := newApprovalGrants()
+	grants.bindGeneration(gen)
+	ap := newReplApprover(&promptFatalSource{t: t}, &out, false)
+	ap.grants = grants
+	ap.mode = modeAuto
+	obs, err := slot.Verify(t.Context(), ap)
+	if err != nil || !strings.Contains(obs, "status: passed") {
+		t.Fatalf("mode auto measurable Verify: obs=%q err=%v", obs, err)
+	}
+	if grants.count() != 0 {
+		t.Fatalf("mode auto stored %d grants for verifier", grants.count())
+	}
+
+	// Unmeasurable (0111 native binary) verifier prompts [y/N] with fixed notice even in /mode auto, and runs once when approved with y.
+	if err := os.Chmod(bin, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o755) })
+	out.Reset()
+	apPrompt := newReplApprover(newScannerSource(strings.NewReader("y\n"), &out), &out, false)
+	apPrompt.grants = grants
+	apPrompt.mode = modeAuto
+	obs2, err := slot.Verify(t.Context(), apPrompt)
+	if err != nil || !strings.Contains(obs2, "status: passed") {
+		t.Fatalf("mode auto unmeasurable Verify(y): obs=%q err=%v", obs2, err)
+	}
+	if !strings.Contains(out.String(), agenttools.UnmeasuredExecApprovalNotice) ||
+		!strings.Contains(out.String(), "Run this verification command? [y/N] ") {
+		t.Fatalf("expected unmeasured notice and [y/N] prompt in mode auto:\n%s", out.String())
+	}
 }

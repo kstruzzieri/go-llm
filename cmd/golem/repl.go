@@ -2330,7 +2330,7 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 }
 
 // strictExposureView is the single-read -strict-approval view for /grants
-// (#584, #412): the top-level exposure line, whether tool/verifier grants are
+// (#584, #412): the top-level exposure line, whether tool grants are
 // suspended, and the bounded control-safe suspension reason for each suspended
 // grant row. Strict off returns "", false, ""; without a session each turn
 // starts clean. Neither reads the record. An unreadable record shows as
@@ -2428,10 +2428,10 @@ const golemHelp = `commands:
 any other line is sent to the agent as a goal.
 inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
 approval prompts offering "a" or "s" grant for the rest of this session;
-the prompt names the scope: s/a=exact command (not the contents of scripts
-it runs), p=bounded session prefix (interactive TTY run_command only, e.g.
-workspace-local go test), and a=all edits this session enables auto-approval
-for every write/edit (same as /auto-edits on).
+the prompt names the scope: s/a=exact command (invalidated by golem writes),
+p=bounded session prefix (interactive TTY run_command only, e.g.
+workspace-local go test; survives golem writes), and a=all edits this session
+enables auto-approval for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {

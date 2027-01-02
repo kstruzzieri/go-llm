@@ -491,15 +491,18 @@ func (g *approvalGrants) revokeMatching(lookup func() *grantEntry) (grantRecord,
 		return grantRecord{}, false
 	}
 	g.mu.Lock()
+	pruned, pruneNotify := g.pruneStaleExecLocked()
 	entry := lookup()
 	if entry == nil {
 		g.mu.Unlock()
+		notifyPrunedGrants(pruneNotify, pruned)
 		return grantRecord{}, false
 	}
 	delete(g.byID, entry.id)
 	delete(g.keys, entry.key)
 	onChange := g.onChange
 	g.mu.Unlock()
+	notifyPrunedGrants(pruneNotify, pruned)
 	if onChange != nil {
 		onChange("revoked", entry.id, entry.key.scope)
 	}
@@ -514,10 +517,12 @@ func (g *approvalGrants) clear() {
 		return
 	}
 	g.mu.Lock()
+	pruned, pruneNotify := g.pruneStaleExecLocked()
 	removed, onChange := g.keys, g.onChange
 	g.keys = make(map[grantID]*grantEntry)
 	g.byID = make(map[string]*grantEntry)
 	g.mu.Unlock()
+	notifyPrunedGrants(pruneNotify, pruned)
 	if onChange != nil {
 		for _, entry := range orderedGrants(removed) {
 			onChange("cleared", entry.id, entry.key.scope)

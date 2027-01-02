@@ -514,15 +514,15 @@ func prepareExecPlan(ctx context.Context, ws *Workspace, argv []string, dir stri
 }
 
 // recheckExecPlan re-resolves and re-checks the approved cwd, workspace root,
-// and executable (path equality + os.SameFile identity) before setup/launch,
-// so an escape/symlink, root substitution, or binary swap introduced after
-// approval is caught at this check. It is not atomic with the spawn: a swap
-// after the check, and any change that keeps the identity (an in-place
-// rewrite, or a delete-and-recreate that reuses the inode number), remain
-// the documented residual (#484). On success it returns an owned execSpec
-// snapshot carrying the compared identities for the later scratch and
+// and executable (path equality, os.SameFile identity, and for measured plans
+// canonical target, OS file identity, and SHA-256 digest) before setup/launch,
+// so an escape/symlink, root substitution, binary swap, or in-place rewrite
+// before this check is caught. It is not atomic with spawn: a swap or rewrite
+// after the check (or an in-place change to an unmeasurable one-time command)
+// remains the documented launch residual (#484). On success it returns an
+// owned execSpec snapshot carrying the compared identities for scratch and
 // backend checks; on mismatch a descriptive error the caller renders
-// model-visible. Shared by foreground Invoke and the background tool (#346).
+// model-visible. Shared by foreground Invoke, background start, and verifier.
 // After the identity checks it builds the spec's output screen from the
 // workspace's credential files: a done ctx is returned wrapped, and a root
 // that was replaced or cannot be opened or listed means the command must not

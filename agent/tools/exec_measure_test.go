@@ -17,7 +17,7 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
-func TestExecKeysBindExecutableIdentityAndBytes(t *testing.T) {
+func TestMeasureExecutableKeysBindIdentityAndBytes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable semantics")
 	}
@@ -175,7 +175,7 @@ func TestMeasureExecutableSwappedToFIFODirOrDifferentFileAndCanceledCtx(t *testi
 	}
 }
 
-func TestUnmeasurableExecutableEmitsEmptyKeyAndStillRunsOnce(t *testing.T) {
+func TestMeasureExecutableUnmeasurableEmitsEmptyKeyAndStillRunsOnce(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix execute-only permission semantics")
 	}
@@ -237,7 +237,7 @@ func TestUnmeasurableExecutableEmitsEmptyKeyAndStillRunsOnce(t *testing.T) {
 	}
 }
 
-func TestRecheckExecPlanCatchesInPlaceRewriteBetweenPlanAndInvoke(t *testing.T) {
+func TestMeasureExecutableRecheckCatchesInPlaceRewriteBetweenPlanAndInvoke(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable semantics")
 	}
@@ -428,7 +428,7 @@ func (f failingPrepareJournal) Prepare(MutationRecord) (PreparedMutation, error)
 	return failingCommitPrepared{commitErr: f.commitErr}, nil
 }
 
-func TestRunJournaledWriteAdvancesBeforeMutatingSyscall(t *testing.T) {
+func TestWorkspaceGenerationRunJournaledWriteAdvancesBeforeMutatingSyscall(t *testing.T) {
 	t.Run("Prepare failure does not advance generation", func(t *testing.T) {
 		gen := NewWorkspaceGeneration()
 		pj := failingPrepareJournal{prepareErr: errors.New("quota")}
@@ -635,7 +635,7 @@ func TestMeasureExecutable256MiBCeilingCost(t *testing.T) {
 	}
 }
 
-func TestPromoteArtifactAdvancesGenerationIncludingPostInstallFailure(t *testing.T) {
+func TestWorkspaceGenerationPromoteArtifactAdvancesIncludingPostInstallFailure(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("scratch promotion requires linux or darwin")
 	}

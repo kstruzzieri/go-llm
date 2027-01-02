@@ -312,6 +312,7 @@ func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool
 	// Accepts above means Set should not refuse it now; if it ever does, the
 	// writes are already published, so the slot is disabled visibly rather
 	// than left looking absent.
+	sess.verifier.SetGeneration(sess.generation)
 	if reason == "" {
 		if err := setVerifierFn(sess.verifier, verifier); err != nil {
 			reason, vline = "verification disabled: "+err.Error(), "write access is on; post-write verification is off for this session"
@@ -557,6 +558,7 @@ func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSessio
 	sess.allowWrite = true
 	sess.bgManager, sess.lateManager, sess.allowExec = manager, manager, true
 	sess.lateStop = context.AfterFunc(ctx, manager.Shutdown)
+	sess.verifier.SetGeneration(sess.generation)
 	if reason == "" {
 		if err := setVerifierFn(sess.verifier, verifier); err != nil {
 			reason, vline = "verification disabled: "+err.Error(), "write access is on; post-write verification is off for this session"

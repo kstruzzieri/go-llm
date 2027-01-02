@@ -19,7 +19,7 @@ import (
 // distinguish measurable verifiers from unmeasurable ones (empty key).
 const verifyApprovalKeyPrefix = "verify:v3:"
 
-// verifyKeyDigest is the labeled, NUL-terminated digest behind a verify:v2
+// verifyKeyDigest is the labeled, NUL-terminated digest behind a verify:v3:
 // key: hex sha256("sandbox\0" + sandboxDigest + "\0command\0" + commandDigest + "\0").
 func verifyKeyDigest(sandboxDigest, commandDigest string) string {
 	h := sha256.New()
@@ -59,10 +59,11 @@ type VerifyResult struct {
 // process-group kill and the output caps — but it is NOT a model-visible tool:
 // nothing registers it, and the model can neither call it nor see it.
 //
-// The plan is prepared ONCE, at construction, and frozen. Every Run re-checks
-// it before launch, so a cwd escape or a binary swap between approval and
-// that check fails closed. A swap after the check, or an in-place rewrite,
-// remains the documented launch residual (#484).
+// Construction validates and prepares an initial snapshot; VerifierSlot.Verify
+// re-snapshots per invocation after backend narrowing (ADR 0006 §1c). Every
+// Run re-checks cwd, workspace root, executable identity/digest, and workspace
+// generation before launch; a swap or rewrite after that re-check remains the
+// documented launch residual (#484).
 //
 // Each Run first walks the workspace, and the command's output is screened
 // for the values of the workspace's credential files; a failed or bounded
