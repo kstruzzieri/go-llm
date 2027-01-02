@@ -18,6 +18,9 @@ type embeddedWriteFile struct {
 
 func TestFloorStripsFileGrantFromNonWriteEditTools(t *testing.T) {
 	wsRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(wsRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(wsRoot, "a.go"), []byte("package a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
