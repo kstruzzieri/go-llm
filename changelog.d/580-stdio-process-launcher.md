@@ -1,0 +1,8 @@
+### Added — Read-only native stdio process launcher in `agent/tools` (#580)
+
+Added `StdioProcessLauncher`, `StdioProcessSpec`, `StdioProcess`, `StdioWaitError`, and pure `SandboxPolicyEqual` in `agent/tools` to launch interactive stdio subprocesses under macOS Seatbelt and Linux Bubblewrap with read-only workspace access and backend-owned private temporary storage.
+
+- Fails closed wrapping `ErrSandboxPolicy` when the selected runtime is host, invalid, unsupported on the OS, unavailable, or cannot bound the workspace.
+- Shares preparation and admission helpers with the existing Seatbelt and Bubblewrap backends, retaining canonical workspace validation, executable identity checks, pre-spawn workspace identity verification, inheritable-FD audits, Seatbelt Mach-port clearing, `#923` linked-library admission, private temp cleanup, Darwin low-FD guards, and Linux `prlimit` memory caps.
+- Enforces launcher-owned bounded stderr capture or discard (never an arbitrary caller `io.Writer`) and one explicit environment merge policy across both platforms: `#578` `PATH` filtering, rejection of explicit additions conflicting with `TMPDIR` or `SandboxConfig.EffectiveEnv`, rejection of loader-control variables (`LD_*`, `DYLD_*`, etc.), and Linux `bwrap --args` FD delivery with write-error accounting so forwarded env values never appear in `/proc/<pid>/cmdline`.
+- Reports exit status, exit-observation failures, signal failures, and cleanup failures separately via `StdioWaitError` without masking cleanup errors behind expected exit codes, with explicit platform shutdown contracts (macOS Seatbelt process-group `SIGTERM` -> `SIGKILL`; Linux Bubblewrap stdin EOF -> forced PID-namespace teardown, surviving `runtime.LockOSThread` callers).

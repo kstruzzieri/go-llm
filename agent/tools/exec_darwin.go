@@ -427,6 +427,153 @@ func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, fu
 	return b.prepareContext(context.Background(), spec)
 }
 
+// createSeatbeltPrivateTemp creates a private 0700 per-invocation temp
+// directory under tempBase, verifies its canonical parent and inode identity,
+// and returns its canonical base, canonical temp path, and guarded remover.
+// Shared by exec preparation and the read-only stdio launcher.
+func createSeatbeltPrivateTemp(tempBase string) (canonBase, canonTemp string, cleanup func() error, err error) {
+	canonBase, err = filepath.EvalSymlinks(tempBase)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("tools: seatbelt temp base: %w", err)
+	}
+	tempDir, err := os.MkdirTemp(tempBase, "go-llm-seatbelt-*")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("tools: seatbelt private temp: %w", err)
+	}
+	created, err := os.Lstat(tempDir)
+	if err != nil {
+		_ = os.Remove(tempDir)
+		return "", "", nil, fmt.Errorf("tools: seatbelt private temp identity: %w", err)
+	}
+	cleanup = seatbeltTempCleanup(tempDir, created)
+	fail := func(err error) (string, string, func() error, error) {
+		return "", "", nil, withCleanupNote(err, cleanupNote(cleanup()))
+	}
+	canonTemp, err = filepath.EvalSymlinks(tempDir)
+	if err != nil {
+		return fail(fmt.Errorf("tools: seatbelt private temp: %w", err))
+	}
+	if !posixCleanAbs(canonTemp) || seatbeltBroadRoot(canonTemp) || filepath.Dir(canonTemp) != canonBase {
+		return fail(fmt.Errorf("tools: seatbelt private temp %q has an unexpected parent", canonTemp))
+	}
+	if canonTemp != tempDir {
+		// The guard identity was recorded on the created spelling; cleanup
+		// targets that spelling, so the profile must use the same directory.
+		fi, err := os.Lstat(canonTemp)
+		if err != nil || !os.SameFile(fi, created) {
+			return fail(fmt.Errorf("tools: seatbelt private temp %q lost its identity", canonTemp))
+		}
+	}
+	return canonBase, canonTemp, cleanup, nil
+}
+
+// resolveSeatbeltExe resolves the approved executable spelling and confirms its
+// target still matches expected by file identity (#553). A nil expected
+// identity is refused, never skipped.
+func resolveSeatbeltExe(spelled string, expected os.FileInfo) (string, os.FileInfo, error) {
+	canonExe, err := filepath.EvalSymlinks(spelled)
+	if err != nil {
+		return "", nil, fmt.Errorf("tools: seatbelt resolve executable target: %w", err)
+	}
+	exeInfo, err := os.Stat(canonExe)
+	if err != nil {
+		return "", nil, fmt.Errorf("tools: seatbelt inspect executable target: %w", err)
+	}
+	if expected == nil || !os.SameFile(exeInfo, expected) {
+		return "", nil, errors.New("executable changed since approval; retry")
+	}
+	return canonExe, exeInfo, nil
+}
+
+// seatbeltReadSurface computes the read roots, metadata traversal ancestors,
+// and #923 linked-library grant candidates for one Seatbelt invocation.
+func (b *seatbeltBackend) seatbeltReadSurface(
+	ctx context.Context,
+	exeSpelled, canonExe string,
+	exeIdentity os.FileInfo,
+	wsRoot string,
+	rootIdentity os.FileInfo,
+	canonBase, canonTemp string,
+) (readRoots, ancestors []string, libs seatbeltLibraries, err error) {
+	sysRoots, err := b.systemRoots(wsRoot)
+	if err != nil {
+		return nil, nil, seatbeltLibraries{}, err
+	}
+	// Declared roots (#722) get what the system roots get: read and exec
+	// subpaths and their traversal spines, never a write.
+	readRoots = slices.Concat(sysRoots, b.roots)
+	ancestorSources := append(slices.Clone(readRoots),
+		wsRoot, canonTemp, canonExe,
+		"/dev/null", "/dev/random", "/dev/urandom")
+	var literals []string // exact metadata literals beyond the ancestors
+	if canonExe != exeSpelled && posixCleanAbs(exeSpelled) {
+		// sandbox-exec's execvp reads every link on the approved spelling's
+		// chain, so each link node gets a metadata literal and its own
+		// traversal spine; the content allowance stays on canonExe alone.
+		// The chain is walked here: a change before launch is the
+		// documented pathname-launch residual, still inside the profile.
+		links, err := seatbeltSymlinkChain(exeSpelled, canonExe)
+		if err != nil {
+			return nil, nil, seatbeltLibraries{}, err
+		}
+		ancestorSources = append(append(ancestorSources, exeSpelled), links...)
+		literals = links
+	}
+	if b.toolchain.DeveloperDirectory != "" {
+		// The xcode-select shim reads the selection by these spellings
+		// (#722 A0 F4): each gets a metadata literal and its spine.
+		ancestorSources = append(ancestorSources, seatbeltDeveloperLiterals...)
+		literals = append(literals, seatbeltDeveloperLiterals...)
+	}
+	ancestors, err = seatbeltMetadataAncestors(ancestorSources)
+	if err != nil {
+		return nil, nil, seatbeltLibraries{}, err
+	}
+	ancestors = append(ancestors, literals...)
+	// The approved program's own linked libraries (#923): a file literal for
+	// each library, a metadata literal for each link on the way that today's
+	// profile lacks, nothing for anything the walk refuses. No usable home
+	// means no grant.
+	known := make(map[string]bool, len(ancestors))
+	for _, a := range ancestors {
+		known[a] = true
+	}
+	home, _ := os.UserHomeDir()
+	libs = seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
+		exeSpelled: exeSpelled, canonExe: canonExe, exeIdentity: exeIdentity,
+		workspaceRoot: wsRoot, rootIdentity: rootIdentity, tempBase: canonBase,
+		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv, knownLinks: known,
+	})
+	return readRoots, ancestors, libs, nil
+}
+
+// seatbeltApplyLibraries extends baseProfile with #923 linked-library literals
+// only when they add a literal and the wrapped launch stays within
+// seatbeltLaunchBudget. Otherwise baseProfile is returned unchanged with a nil
+// admission recheck.
+func seatbeltApplyLibraries(
+	policy seatbeltPolicy,
+	baseProfile string,
+	baseAncestors []string,
+	libs seatbeltLibraries,
+	launchArgv func(prof string) []string,
+	env []string,
+) (string, func(context.Context) bool) {
+	if len(libs.files)+len(libs.links) == 0 {
+		return baseProfile, nil
+	}
+	policy.metadataAncestors = append(slices.Clone(baseAncestors), libs.links...)
+	policy.libraryPaths = libs.files
+	with, err := buildSeatbeltProfile(policy)
+	if err == nil && with != baseProfile && seatbeltLaunchSize(launchArgv(with), env) <= seatbeltLaunchBudget {
+		if len(libs.routes) > 0 {
+			return with, libs.unchanged
+		}
+		return with, nil
+	}
+	return baseProfile, nil
+}
+
 // prepareContext is prepare under ctx: a wait for another job's post-run
 // check, and the before-walk itself, end with ctx's error once ctx ends. On
 // failure the pin is closed and the private temp cleaned.
@@ -448,102 +595,25 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 			return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
 		}
 	}
-	canonBase, err := filepath.EvalSymlinks(b.tempBase)
+	canonBase, canonTemp, cleanup, err := createSeatbeltPrivateTemp(b.tempBase)
 	if err != nil {
-		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt temp base: %w", err)
+		return execSpec{}, sandboxGitLayout{}, nil, err
 	}
-	tempDir, err := os.MkdirTemp(b.tempBase, "go-llm-seatbelt-*")
-	if err != nil {
-		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt private temp: %w", err)
-	}
-	created, err := os.Lstat(tempDir)
-	if err != nil {
-		_ = os.Remove(tempDir)
-		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt private temp identity: %w", err)
-	}
-	cleanup := seatbeltTempCleanup(tempDir, created)
 	var layout sandboxGitLayout // its pin, once taken, closes on every failure
 	fail := func(err error) (execSpec, sandboxGitLayout, func() error, error) {
 		closePin(layout)
 		return execSpec{}, sandboxGitLayout{}, nil, withCleanupNote(err, cleanupNote(cleanup()))
 	}
-	canonTemp, err := filepath.EvalSymlinks(tempDir)
-	if err != nil {
-		return fail(fmt.Errorf("tools: seatbelt private temp: %w", err))
-	}
-	if !posixCleanAbs(canonTemp) || seatbeltBroadRoot(canonTemp) || filepath.Dir(canonTemp) != canonBase {
-		return fail(fmt.Errorf("tools: seatbelt private temp %q has an unexpected parent", canonTemp))
-	}
-	if canonTemp != tempDir {
-		// The guard identity was recorded on the created spelling; cleanup
-		// targets that spelling, so the profile must use the same directory.
-		fi, err := os.Lstat(canonTemp)
-		if err != nil || !os.SameFile(fi, created) {
-			return fail(fmt.Errorf("tools: seatbelt private temp %q lost its identity", canonTemp))
-		}
-	}
-	canonExe, err := filepath.EvalSymlinks(spec.Path)
-	if err != nil {
-		return fail(fmt.Errorf("tools: seatbelt resolve executable target: %w", err))
-	}
-	// The profile's read allowance is about to name canonExe; confine it to
-	// the approved object (#553). A nil identity is refused, never skipped.
-	exeInfo, err := os.Stat(canonExe)
-	if err != nil {
-		return fail(fmt.Errorf("tools: seatbelt inspect executable target: %w", err))
-	}
-	if spec.ExeIdentity == nil || !os.SameFile(exeInfo, spec.ExeIdentity) {
-		return fail(errors.New("executable changed since approval; retry"))
-	}
-	sysRoots, err := b.systemRoots(spec.WorkspaceRoot)
+	canonExe, _, err := resolveSeatbeltExe(spec.Path, spec.ExeIdentity)
 	if err != nil {
 		return fail(err)
 	}
-	// Declared roots (#722) get what the system roots get: read and exec
-	// subpaths and their traversal spines, never a write.
-	readRoots := slices.Concat(sysRoots, b.roots)
-	ancestorSources := append(slices.Clone(readRoots),
-		spec.WorkspaceRoot, canonTemp, canonExe,
-		"/dev/null", "/dev/random", "/dev/urandom")
-	var literals []string // exact metadata literals beyond the ancestors
-	if canonExe != spec.Path && posixCleanAbs(spec.Path) {
-		// sandbox-exec's execvp reads every link on the approved spelling's
-		// chain, so each link node gets a metadata literal and its own
-		// traversal spine; the content allowance stays on canonExe alone.
-		// The chain is walked here: a change before launch is the
-		// documented pathname-launch residual, still inside the profile.
-		links, err := seatbeltSymlinkChain(spec.Path, canonExe)
-		if err != nil {
-			return fail(err)
-		}
-		ancestorSources = append(append(ancestorSources, spec.Path), links...)
-		literals = links
-	}
-	if b.toolchain.DeveloperDirectory != "" {
-		// The xcode-select shim reads the selection by these spellings
-		// (#722 A0 F4): each gets a metadata literal and its spine.
-		ancestorSources = append(ancestorSources, seatbeltDeveloperLiterals...)
-		literals = append(literals, seatbeltDeveloperLiterals...)
-	}
-	ancestors, err := seatbeltMetadataAncestors(ancestorSources)
+	readRoots, ancestors, libs, err := b.seatbeltReadSurface(
+		ctx, spec.Path, canonExe, spec.ExeIdentity, spec.WorkspaceRoot, spec.RootIdentity, canonBase, canonTemp,
+	)
 	if err != nil {
 		return fail(err)
 	}
-	ancestors = append(ancestors, literals...)
-	// The approved program's own linked libraries (#923): a file literal for
-	// each library, a metadata literal for each link on the way that today's
-	// profile lacks, nothing for anything the walk refuses. No usable home
-	// means no grant.
-	known := make(map[string]bool, len(ancestors))
-	for _, a := range ancestors {
-		known[a] = true
-	}
-	home, _ := os.UserHomeDir()
-	libs := seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
-		exeSpelled: spec.Path, canonExe: canonExe, exeIdentity: spec.ExeIdentity,
-		workspaceRoot: spec.WorkspaceRoot, rootIdentity: spec.RootIdentity, tempBase: canonBase,
-		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv, knownLinks: known,
-	})
 	// The workspace walk rejects an inode linked outside the workspace and
 	// finds the git layout whose metadata the profile denies writes to (#721).
 	// It is also the last workspace walk before spawn: a change after it is
@@ -588,28 +658,11 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 	argv := func(prof string) []string {
 		return append([]string{"sandbox-exec", "-p", prof, spec.Path}, spec.Argv[1:]...)
 	}
-	// The library literals join today's profile only when they add a literal
-	// it lacks and the launch still fits its budget; otherwise the command
-	// gets today's profile, byte for byte, and today's admission. A builder
-	// refusal (which the walk's own checks rule out) also keeps today's, so
-	// no library path reaches an error.
-	if len(libs.files)+len(libs.links) > 0 {
-		policy.metadataAncestors = append(slices.Clone(ancestors), libs.links...)
-		policy.libraryPaths = libs.files
-		with, err := buildSeatbeltProfile(policy)
+	launchArgv := func(prof string) []string {
 		// Sized as the spawner launches it: argv[0] is wrapped.Path.
-		launch := append([]string{b.execPath}, argv(with)[1:]...)
-		if err == nil && with != profile && seatbeltLaunchSize(launch, env) <= seatbeltLaunchBudget {
-			profile = with
-		} else {
-			libs = seatbeltLibraries{}
-		}
+		return append([]string{b.execPath}, argv(prof)[1:]...)
 	}
-	// After the workspace walk replaced the layout: admission re-walks what
-	// the grant came from (#923).
-	if len(libs.routes) > 0 {
-		layout.admitted = libs.unchanged
-	}
+	profile, layout.admitted = seatbeltApplyLibraries(policy, profile, ancestors, libs, launchArgv, env)
 	// Last, as bwrap does: an inheritable descriptor crosses the profile's
 	// write and network boundary, which Seatbelt never re-checks on it.
 	if err := seatbeltRejectInheritableFDs(); err != nil {

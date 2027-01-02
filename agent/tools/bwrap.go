@@ -56,6 +56,8 @@ type bwrapPolicy struct {
 	tmpfsSizeBytes    int64
 	gitWritable       []string // dot-git dirs and git dirs: rw self-bind (un-renamable mount point)
 	gitReadOnly       []string // containers, intermediates, present metadata, modules-tree hooks/info dirs that are not git dirs, gitfiles: ro-bind over self
+	workspaceReadOnly bool     // true mounts workspaceRoot with --ro-bind instead of --bind (#580)
+	envFromArgsFD     int      // >=3 passes --args <fd> after --clearenv instead of argv --setenv (#580)
 }
 
 // bwrapLayoutDirs is the fixed set of top-level compatibility entries a
@@ -388,20 +390,40 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 		}
 	}
 
-	envArgs, seenEnv, err := bwrapPayloadEnvArgs(p.payloadEnv)
-	if err != nil {
-		return nil, err
+	if p.envFromArgsFD != 0 && p.envFromArgsFD < 3 {
+		return nil, fmt.Errorf("tools: bwrap envFromArgsFD %d must be 0 or >= 3", p.envFromArgsFD)
 	}
-	toolchainEnvArgs, err := bwrapToolchainEnvArgs(p.toolchainEnv, declaredRoots, seenEnv)
-	if err != nil {
-		return nil, err
+	if p.workspaceReadOnly && (len(p.gitWritable) > 0 || len(p.gitReadOnly) > 0) {
+		return nil, fmt.Errorf("tools: bwrap read-only workspace policy cannot combine git mount lists")
+	}
+
+	var envArgs, toolchainEnvArgs []string
+	if p.envFromArgsFD >= 3 {
+		if len(p.payloadEnv) > 0 || len(p.toolchainEnv) > 0 {
+			return nil, fmt.Errorf("tools: bwrap envFromArgsFD cannot be combined with argv env")
+		}
+	} else {
+		var seenEnv map[string]bool
+		var err error
+		envArgs, seenEnv, err = bwrapPayloadEnvArgs(p.payloadEnv)
+		if err != nil {
+			return nil, err
+		}
+		toolchainEnvArgs, err = bwrapToolchainEnvArgs(p.toolchainEnv, declaredRoots, seenEnv)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	size := strconv.FormatInt(p.tmpfsSizeBytes, 10)
 	args := bwrapIsolationArgs(p.allowNetwork)
 	args = append(args, "--clearenv")
-	args = append(args, envArgs...)
-	args = append(args, toolchainEnvArgs...)
+	if p.envFromArgsFD >= 3 {
+		args = append(args, "--args", strconv.Itoa(p.envFromArgsFD))
+	} else {
+		args = append(args, envArgs...)
+		args = append(args, toolchainEnvArgs...)
+	}
 	args = append(args, "--proc", "/proc", "--dev", "/dev")
 	if p.tmpfsSizeBytes > 0 {
 		args = append(args, "--size", size)
@@ -432,15 +454,19 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 	for _, root := range declaredRoots {
 		args = append(args, "--ro-bind", root, root)
 	}
-	args = append(args, "--bind", p.workspaceRoot, p.workspaceRoot)
-	// Git metadata mounts follow the workspace bind and precede the executable
-	// literal, so an executable inside a writable git dir keeps its read-only
-	// literal on top.
-	gitArgs, err := bwrapGitMetadataArgs(p.workspaceRoot, p.gitWritable, p.gitReadOnly)
-	if err != nil {
-		return nil, err
+	if p.workspaceReadOnly {
+		args = append(args, "--ro-bind", p.workspaceRoot, p.workspaceRoot)
+	} else {
+		args = append(args, "--bind", p.workspaceRoot, p.workspaceRoot)
+		// Git metadata mounts follow the workspace bind and precede the executable
+		// literal, so an executable inside a writable git dir keeps its read-only
+		// literal on top.
+		gitArgs, err := bwrapGitMetadataArgs(p.workspaceRoot, p.gitWritable, p.gitReadOnly)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, gitArgs...)
 	}
-	args = append(args, gitArgs...)
 	// The executable literal is emitted only when the resolved path is NOT
 	// already inside a read-only mounted region: a redundant file bind into
 	// an RO bind fails mountpoint creation ("Can't create file"), and the
@@ -451,7 +477,11 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 	// blocks self-modification of the approved binary -- except where the
 	// workspace itself sits under a fixed-layout directory, where the layout
 	// bind already covers it and that secondary property does not apply.
-	if !bwrapExeCoveredByReadOnly(p.exePath, sysRoots, declaredRoots, layoutDirs, linkDests, p.gitReadOnly, p.gitWritable) {
+	roCovered := bwrapExeCoveredByReadOnly(p.exePath, sysRoots, declaredRoots, layoutDirs, linkDests, p.gitReadOnly, p.gitWritable)
+	if p.workspaceReadOnly && pathCovers(p.workspaceRoot, p.exePath) {
+		roCovered = true
+	}
+	if !roCovered {
 		args = append(args, "--ro-bind", p.exePath, p.exePath)
 	}
 	args = append(args, "--chdir", p.chdir)

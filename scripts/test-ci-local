@@ -8,7 +8,10 @@ unset GOOS GOARCH CGO_ENABLED CI_LOCAL_SMOKE_JOBS GOMAXPROCS \
   CI_LOCAL_TEST_COMPILE_STATUS CI_LOCAL_DOCS_STATUS CI_LOCAL_SMOKE_GOMAXPROCS_LOG \
   CI_LOCAL_SMOKE_BLOCK_DIR CI_LOCAL_SMOKE_OVERLAP_DIR \
   CI_LOCAL_SMOKE_BARRIER_TARGET CI_LOCAL_SMOKE_WARN CI_LOCAL_SMOKE_FAIL_SPEC \
-  CI_LOCAL_CGROUP_CPU_MAX
+  CI_LOCAL_CGROUP_CPU_MAX \
+  CI_LOCAL_FUZZ_DISCOVERY_OUTPUT CI_LOCAL_FUZZ_DISCOVERY_STATUS \
+  CI_LOCAL_FUZZ_DISCOVERY_ERROR CI_LOCAL_FUZZ_OUTPUT CI_LOCAL_FUZZ_STATUS \
+  CI_LOCAL_FUZZ_FAIL_TARGET
 if ! grep -Fq 'run: golangci-lint fmt --diff' "$repo_root/.github/workflows/ci.yml"; then
   printf 'GitHub CI is missing the all-file formatting gate\n' >&2
   exit 1
@@ -162,6 +165,10 @@ require_step darwin-smoke.yml 'Declared toolchain roots' '        shell: bash' \
 # ci-local's exact 4 vets and 6 release-binary builds against .goreleaser.yaml.
 require_step ci.yml 'Cross-platform compile smoke' \
   '        run: ./scripts/ci-local --mode compile-smoke'
+# GitHub CI delegates its bounded fuzz gate to ci-local so both share one
+# opt-in target list, bound, and pass check (#512).
+require_step ci.yml 'Bounded fuzz gate' \
+  '        run: ./scripts/ci-local --mode fuzz'
 # A worker-pool or signal regression hangs this harness, so its step is bounded.
 require_step ci.yml 'CI script self-test' '        timeout-minutes: 5'
 # The smoke builds link every binary GoReleaser ships, in .goreleaser.yaml's
@@ -338,6 +345,7 @@ preflight | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@c
 preflight | Benchmark report and capture tests (non-race) | @FULLG@
 preflight | Test (non-race, docs tier) | @DOCSG@
 preflight | Cross-platform compile smoke | @FULLG@
+preflight | Bounded fuzz gate | @FULLG@
 preflight | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
 race-golem | @CHECKOUT@ | - | depth=2
 race-golem | Classify changed paths | -
@@ -703,6 +711,49 @@ case "$*" in
       exit "$CI_LOCAL_TEST_COMPILE_STATUS"
     fi
     ;;
+  'test -list ^Fuzz'*'$ '*)
+    fuzz_target="${args#test -list ^}"
+    fuzz_target="${fuzz_target%%\$ *}"
+    if [ "${CI_LOCAL_FUZZ_DISCOVERY_STATUS:-0}" -ne 0 ]; then
+      printf '%s\n' "${CI_LOCAL_FUZZ_DISCOVERY_ERROR:-fuzz discovery failed}" >&2
+      exit "$CI_LOCAL_FUZZ_DISCOVERY_STATUS"
+    fi
+    if [ "${CI_LOCAL_FUZZ_DISCOVERY_OUTPUT+x}" = x ]; then
+      printf '%s\n' "$CI_LOCAL_FUZZ_DISCOVERY_OUTPUT"
+    else
+      printf '%s\n' "$fuzz_target"
+    fi
+    ;;
+  'test -timeout 120s -v -run ^$ -fuzz ^Fuzz'*'$ -fuzztime='*' -fuzzminimizetime=10s '*)
+    fuzz_target="${args#* -fuzz ^}"
+    fuzz_target="${fuzz_target%%\$ *}"
+    if [ -n "${CI_LOCAL_FUZZ_FAIL_TARGET-}" ]; then
+      if [ "$fuzz_target" = "$CI_LOCAL_FUZZ_FAIL_TARGET" ]; then
+        if [ "${CI_LOCAL_FUZZ_OUTPUT+x}" = x ]; then
+          printf '%s\n' "$CI_LOCAL_FUZZ_OUTPUT"
+        else
+          printf '--- FAIL: %s (0.02s)\n    saved crasher failed\nFAIL\n' "$fuzz_target"
+        fi
+        exit "${CI_LOCAL_FUZZ_STATUS:-1}"
+      fi
+    elif [ "${CI_LOCAL_FUZZ_STATUS:-0}" -ne 0 ]; then
+      if [ "${CI_LOCAL_FUZZ_OUTPUT+x}" = x ]; then
+        printf '%s\n' "$CI_LOCAL_FUZZ_OUTPUT"
+      else
+        printf '--- FAIL: %s (0.02s)\n    saved crasher failed\nFAIL\n' "$fuzz_target"
+      fi
+      exit "$CI_LOCAL_FUZZ_STATUS"
+    fi
+    if [ "${CI_LOCAL_FUZZ_OUTPUT+x}" = x ]; then
+      printf '%s\n' "$CI_LOCAL_FUZZ_OUTPUT"
+    else
+      printf '=== RUN   %s\nfuzz: elapsed: 0s, gathering baseline coverage: 5/5 completed, now fuzzing with 4 workers\nfuzz: elapsed: 5s, execs: 12345 (2469/sec), new interesting: 3 (total: 8)\n--- PASS: %s (5.01s)\nPASS\n' "$fuzz_target" "$fuzz_target"
+    fi
+    ;;
+  *Fuzz*)
+    printf 'stub: unexpected fuzz invocation: %s\n' "$*" >&2
+    exit 65
+    ;;
   *TestHardeningContracts*)
     printf 'stub: unexpected security invocation: %s\n' "$*" >&2
     exit 64
@@ -838,6 +889,13 @@ $module|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null
 EOF
     return
   fi
+  if [ "$2" = fuzz ]; then
+    cat >"$tmp/$1" <<EOF
+$module|test -list ^FuzzCanonicalize\$ ./signing
+$module|test -timeout 120s -v -run ^\$ -fuzz ^FuzzCanonicalize\$ -fuzztime=5s -fuzzminimizetime=10s ./signing
+EOF
+    return
+  fi
   cat >"$tmp/$1" <<EOF
 $module|test -list ^TestHardeningContracts$ ./agent
 $module|test -count=1 -timeout 60s -v -exec env GOTMPDIR=$tmp/ram -run ^TestHardeningContracts$ ./agent -args -hardening-budget
@@ -870,6 +928,8 @@ $module|GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 vet ./...
 $module|GOOS=windows GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=linux GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|test -list ^FuzzCanonicalize\$ ./signing
+$module|test -timeout 120s -v -run ^\$ -fuzz ^FuzzCanonicalize\$ -fuzztime=5s -fuzzminimizetime=10s ./signing
 EOF
   fi
 }
@@ -877,6 +937,7 @@ EOF
 write_expected expected-security security
 write_expected expected-docs docs
 write_expected expected-compile-smoke compile-smoke
+write_expected expected-fuzz fuzz
 write_expected expected-pre-push pre-push
 write_expected expected-full full
 LC_ALL=C sort "$tmp/expected-compile-smoke" >"$tmp/expected-compile-smoke.sorted"
@@ -905,15 +966,19 @@ assert_compile_smoke_log() {
 }
 
 # assert_mode_log MODE EXPECTED LOG: exact sequential diff for non-full modes;
-# for full mode, exact prefix order through host `go test -run ^$ ./...` plus
-# exact compile-smoke multiset and per-platform build-before-vet ordering.
+# for full mode, exact prefix order through host `go test -run ^$ ./...`,
+# exact compile-smoke multiset and per-platform build-before-vet ordering,
+# followed by the exact bounded fuzz suffix.
 assert_mode_log() {
   if [ "$1" = full ]; then
     head -n 7 "$2" >"$tmp/want-full-prefix"
     head -n 7 "$3" >"$tmp/got-full-prefix"
     diff -u "$tmp/want-full-prefix" "$tmp/got-full-prefix"
-    tail -n +8 "$3" >"$tmp/got-full-smoke"
+    sed -n '8,17p' "$3" >"$tmp/got-full-smoke"
     assert_compile_smoke_log "$tmp/got-full-smoke"
+    tail -n +18 "$2" >"$tmp/want-full-fuzz"
+    tail -n +18 "$3" >"$tmp/got-full-fuzz"
+    diff -u "$tmp/want-full-fuzz" "$tmp/got-full-fuzz"
   elif [ "$1" = compile-smoke ]; then
     assert_compile_smoke_log "$3"
   else
@@ -956,7 +1021,7 @@ diff -u "$tmp/expected-pre-push" "$tmp/hostile-cdpath.log"
 run_ci full --mode full
 assert_status full 0
 assert_mode_log full "$tmp/expected-full" "$tmp/full.log"
-for phase in 'security contracts' 'containment inventory' format lint 'race tests' 'host test compile' 'compile smoke'; do
+for phase in 'security contracts' 'containment inventory' format lint 'race tests' 'host test compile' 'compile smoke' fuzz; do
   grep -Eq "^ci-local: $phase took [0-9]+s$" "$tmp/full.out"
 done
 
@@ -994,14 +1059,17 @@ chmod +x "$tmp/docker-bin/"*
   test "$(cat "$tmp/pair.host")" = 2
   test "$(grep -c '|1$' "$tmp/pair.gmp")" = 10
   # The two jobs can start in either order. Only the race line can
-  # move relative to the existing ordered prefix and smoke lanes.
+  # move relative to the existing ordered prefix, smoke lanes, and final fuzz phase.
   head -n 5 "$tmp/expected-full" >"$tmp/prefix"
   head -n 5 "$tmp/overlap.log" | diff -u "$tmp/prefix" -
   test "$(grep -Fxc "$module|test -race -timeout 30m ./..." "$tmp/overlap.log")" = 1
   grep -Fv '|test -race ' "$tmp/overlap.log" >"$tmp/compile.log"
   test "$(sed -n '6p' "$tmp/compile.log")" = "$module|test -run ^$ ./..."
-  tail -n +7 "$tmp/compile.log" >"$tmp/overlap-smoke.log"
+  sed -n '7,16p' "$tmp/compile.log" >"$tmp/overlap-smoke.log"
   assert_compile_smoke_log "$tmp/overlap-smoke.log"
+  tail -n +17 "$tmp/compile.log" | diff -u "$tmp/expected-fuzz" -
+  CI_LOCAL_FUZZ_STATUS=47 run_ci overlap-fuzz --mode full
+  assert_status overlap-fuzz 47
   CI_LOCAL_TEST_COMPILE_STATUS=44 run_ci overlap-host --mode full
   assert_status overlap-host 44
   test "$(wc -l <"$tmp/overlap-host.log")" -eq 7
@@ -1017,6 +1085,133 @@ chmod +x "$tmp/docker-bin/"*
 run_ci compile-smoke --mode compile-smoke
 assert_status compile-smoke 0
 assert_compile_smoke_log "$tmp/compile-smoke.log"
+
+run_ci fuzz --mode fuzz
+assert_status fuzz 0
+diff -u "$tmp/expected-fuzz" "$tmp/fuzz.log"
+grep -Eq '^ci-local: fuzz took [0-9]+s$' "$tmp/fuzz.out"
+
+run_ci fuzz-eq --mode=fuzz
+assert_status fuzz-eq 0
+diff -u "$tmp/expected-fuzz" "$tmp/fuzz-eq.log"
+
+CI_LOCAL_SMOKE_JOBS=bogus run_ci fuzz-ignores-smoke-jobs --mode fuzz
+assert_status fuzz-ignores-smoke-jobs 0
+diff -u "$tmp/expected-fuzz" "$tmp/fuzz-ignores-smoke-jobs.log"
+
+# Bounded fuzz gate hollow-green, crasher, discovery, and multi-target opt-in checks (#512).
+head -n 1 "$tmp/expected-fuzz" >"$tmp/expected-fuzz-discovery-only"
+for mode in fuzz full; do
+  CI_LOCAL_FUZZ_DISCOVERY_OUTPUT='' run_ci "fuzz-missing-empty-$mode" --mode "$mode"
+  assert_status "fuzz-missing-empty-$mode" 1
+  grep -Fxq 'missing required fuzz target: FuzzCanonicalize (./signing)' "$tmp/fuzz-missing-empty-$mode.out"
+  if [ "$mode" = fuzz ]; then
+    diff -u "$tmp/expected-fuzz-discovery-only" "$tmp/fuzz-missing-empty-$mode.log"
+  elif grep -Fq ' -fuzz ' "$tmp/fuzz-missing-empty-$mode.log"; then
+    printf 'fuzz-missing-empty-full ran -fuzz after missing discovery\n' >&2
+    exit 1
+  fi
+
+  CI_LOCAL_FUZZ_DISCOVERY_OUTPUT=FuzzCanonicalizeRenamed run_ci "fuzz-missing-renamed-$mode" --mode "$mode"
+  assert_status "fuzz-missing-renamed-$mode" 1
+  grep -Fxq 'missing required fuzz target: FuzzCanonicalize (./signing)' "$tmp/fuzz-missing-renamed-$mode.out"
+
+  CI_LOCAL_FUZZ_DISCOVERY_STATUS=48 CI_LOCAL_FUZZ_DISCOVERY_ERROR='fuzz discovery status 48 preserved' \
+    run_ci "fuzz-discovery-fail-$mode" --mode "$mode"
+  assert_status "fuzz-discovery-fail-$mode" 48
+  grep -Fxq 'fuzz discovery status 48 preserved' "$tmp/fuzz-discovery-fail-$mode.out"
+  if [ "$mode" = fuzz ]; then
+    diff -u "$tmp/expected-fuzz-discovery-only" "$tmp/fuzz-discovery-fail-$mode.log"
+  fi
+
+  CI_LOCAL_FUZZ_STATUS=47 CI_LOCAL_FUZZ_OUTPUT='--- FAIL: FuzzCanonicalize (0.02s)
+    Failing input written to testdata/fuzz/FuzzCanonicalize/deadbeef' \
+    run_ci "fuzz-crasher-$mode" --mode "$mode"
+  assert_status "fuzz-crasher-$mode" 47
+  grep -Fq 'testdata/fuzz/FuzzCanonicalize/deadbeef' "$tmp/fuzz-crasher-$mode.out"
+
+  for outcome in empty warning skipped renamed no-execs zero-execs; do
+    case "$outcome" in
+      empty) fuzz_out='PASS' ;;
+      warning) fuzz_out='testing: warning: no fuzz tests to fuzz
+PASS' ;;
+      skipped) fuzz_out='--- SKIP: FuzzCanonicalize (0.00s)
+PASS' ;;
+      renamed) fuzz_out='fuzz: elapsed: 1s, execs: 10 (10/sec)
+--- PASS: FuzzOther (0.01s)
+PASS' ;;
+      no-execs) fuzz_out='--- PASS: FuzzCanonicalize (0.01s)
+PASS' ;;
+      zero-execs) fuzz_out='fuzz: elapsed: 0s, execs: 0 (0/sec)
+--- PASS: FuzzCanonicalize (0.01s)
+PASS' ;;
+    esac
+    CI_LOCAL_FUZZ_OUTPUT="$fuzz_out" run_ci "fuzz-hollow-$outcome-$mode" --mode "$mode"
+    assert_status "fuzz-hollow-$outcome-$mode" 1
+    case "$outcome" in
+      no-execs|zero-execs)
+        grep -Fxq 'required fuzz target did not execute generated inputs: FuzzCanonicalize (./signing)' "$tmp/fuzz-hollow-$outcome-$mode.out"
+        ;;
+      *)
+        grep -Fxq 'required fuzz target did not pass: FuzzCanonicalize (./signing)' "$tmp/fuzz-hollow-$outcome-$mode.out"
+        ;;
+    esac
+  done
+done
+
+# Opting in a second fuzz target requires only appending one line to fuzz_targets.
+multi_fuzz="$tmp/multi-fuzz"
+mkdir -p "$multi_fuzz/scripts"
+printf 'module github.com/kstruzzieri/go-llm\n' >"$multi_fuzz/go.mod"
+touch "$multi_fuzz/docker-compose.ci.yml"
+awk '
+  { print }
+  $0 == "  '\''./signing:FuzzCanonicalize:5s'\''" { print "  '\''./recipe:FuzzParse:3s'\''" }
+' "$script_dir/ci-local" >"$multi_fuzz/scripts/ci-local"
+chmod +x "$multi_fuzz/scripts/ci-local"
+cat >"$tmp/expected-multi-fuzz" <<EOF
+$multi_fuzz|test -list ^FuzzCanonicalize\$ ./signing
+$multi_fuzz|test -timeout 120s -v -run ^\$ -fuzz ^FuzzCanonicalize\$ -fuzztime=5s -fuzzminimizetime=10s ./signing
+$multi_fuzz|test -list ^FuzzParse\$ ./recipe
+$multi_fuzz|test -timeout 120s -v -run ^\$ -fuzz ^FuzzParse\$ -fuzztime=3s -fuzzminimizetime=10s ./recipe
+EOF
+: >"$tmp/multi-fuzz-ok.log"
+(
+  cd "$tmp/outside"
+  unset GOROOT
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_TEST_LOG="$tmp/multi-fuzz-ok.log" \
+    "$multi_fuzz/scripts/ci-local" --mode fuzz
+) >"$tmp/multi-fuzz-ok.out" 2>&1
+diff -u "$tmp/expected-multi-fuzz" "$tmp/multi-fuzz-ok.log"
+: >"$tmp/multi-fuzz-fail1.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_TEST_LOG="$tmp/multi-fuzz-fail1.log" \
+    CI_LOCAL_FUZZ_FAIL_TARGET=FuzzCanonicalize CI_LOCAL_FUZZ_STATUS=47 \
+    "$multi_fuzz/scripts/ci-local" --mode fuzz
+) >"$tmp/multi-fuzz-fail1.out" 2>&1
+ci_status=$?
+set -e
+assert_status multi-fuzz-fail1 47
+head -n 2 "$tmp/expected-multi-fuzz" | diff -u - "$tmp/multi-fuzz-fail1.log"
+: >"$tmp/multi-fuzz-fail2.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_TEST_LOG="$tmp/multi-fuzz-fail2.log" \
+    CI_LOCAL_FUZZ_FAIL_TARGET=FuzzParse CI_LOCAL_FUZZ_STATUS=49 \
+    "$multi_fuzz/scripts/ci-local" --mode fuzz
+) >"$tmp/multi-fuzz-fail2.out" 2>&1
+ci_status=$?
+set -e
+assert_status multi-fuzz-fail2 49
+diff -u "$tmp/expected-multi-fuzz" "$tmp/multi-fuzz-fail2.log"
 
 run_ci security --mode security
 assert_status security 0
@@ -1074,8 +1269,8 @@ assert_status mode-missing-value 2
 grep -Fxq -- '--mode requires a value' "$tmp/mode-missing-value.out"
 test ! -s "$tmp/mode-missing-value.log"
 
-# Explicitly exercise --mode docs (success and failure) under macOS /bin/bash
-# (3.2) so Homebrew bash on PATH cannot mask bash 3.2 incompatibilities.
+# Explicitly exercise --mode docs and --mode fuzz (success and failure) under
+# macOS /bin/bash (3.2) so Homebrew bash on PATH cannot mask bash 3.2 incompatibilities.
 if [ "$(uname -s)" = Darwin ] && [ -x /bin/bash ]; then
   ci_runner=/bin/bash
   run_ci docs-bash32 --mode docs
@@ -1086,6 +1281,12 @@ if [ "$(uname -s)" = Darwin ] && [ -x /bin/bash ]; then
   assert_status docs-bash32-fail 34
   diff -u "$tmp/expected-docs" "$tmp/docs-bash32-fail.log"
   docs_status=0
+  run_ci fuzz-bash32 --mode fuzz
+  assert_status fuzz-bash32 0
+  diff -u "$tmp/expected-fuzz" "$tmp/fuzz-bash32.log"
+  CI_LOCAL_FUZZ_STATUS=47 run_ci fuzz-bash32-fail --mode fuzz
+  assert_status fuzz-bash32-fail 47
+  diff -u "$tmp/expected-fuzz" "$tmp/fuzz-bash32-fail.log"
   unset ci_runner
 fi
 
@@ -1156,6 +1357,9 @@ assert_mode_log full "$tmp/expected-full" "$tmp/poisoned-goroot.log"
 run_ci poisoned-goroot-smoke --mode compile-smoke
 assert_status poisoned-goroot-smoke 0
 assert_compile_smoke_log "$tmp/poisoned-goroot-smoke.log"
+run_ci poisoned-goroot-fuzz --mode fuzz
+assert_status poisoned-goroot-fuzz 0
+diff -u "$tmp/expected-fuzz" "$tmp/poisoned-goroot-fuzz.log"
 run_ci poisoned-goroot-docs --mode docs
 assert_status poisoned-goroot-docs 0
 diff -u "$tmp/expected-docs" "$tmp/poisoned-goroot-docs.log"
@@ -1432,9 +1636,12 @@ diff -u "$tmp/expected-root-security" "$tmp/root-security.log"
 run_ci_as_root root-compile-smoke --mode compile-smoke
 assert_status root-compile-smoke 0
 assert_compile_smoke_log "$tmp/root-compile-smoke.log"
+run_ci_as_root root-fuzz --mode fuzz
+assert_status root-fuzz 0
+diff -u "$tmp/expected-fuzz" "$tmp/root-fuzz.log"
 
-# Compile-smoke mode requires neither golangci-lint nor python3, and rejects
-# --evidence-out (which only applies to modes that run containmentinv/check).
+# Compile-smoke and fuzz modes require neither golangci-lint nor python3, and
+# reject --evidence-out (which only applies to modes that run containmentinv/check).
 mkdir -p "$tmp/smoke-only-bin"
 for stub in go uname; do
   ln -s "$tmp/bin/$stub" "$tmp/smoke-only-bin/$stub"
@@ -1446,12 +1653,20 @@ ci_path="$tmp/smoke-only-bin"
 run_ci compile-smoke-minimal-path --mode compile-smoke
 assert_status compile-smoke-minimal-path 0
 assert_compile_smoke_log "$tmp/compile-smoke-minimal-path.log"
+run_ci fuzz-minimal-path --mode fuzz
+assert_status fuzz-minimal-path 0
+diff -u "$tmp/expected-fuzz" "$tmp/fuzz-minimal-path.log"
 unset ci_path
 
 run_ci compile-smoke-evidence-rejected --mode compile-smoke --evidence-out "$tmp/unused.json"
 assert_status compile-smoke-evidence-rejected 2
 grep -Fxq 'ci-local: --evidence-out is not supported in compile-smoke mode' "$tmp/compile-smoke-evidence-rejected.out"
 test ! -s "$tmp/compile-smoke-evidence-rejected.log"
+
+run_ci fuzz-evidence-rejected --mode fuzz --evidence-out "$tmp/unused.json"
+assert_status fuzz-evidence-rejected 2
+grep -Fxq 'ci-local: --evidence-out is not supported in fuzz mode' "$tmp/fuzz-evidence-rejected.out"
+test ! -s "$tmp/fuzz-evidence-rejected.log"
 
 # CI_LOCAL_SMOKE_JOBS must reject empty, zero, leading-zero, negative,
 # non-decimal, and out-of-range values before running any Go or lint command.

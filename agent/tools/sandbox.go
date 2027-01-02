@@ -53,13 +53,13 @@ const SandboxRuntimeBwrap SandboxRuntime = "bwrap"
 // here: its backend could not be constructed (an invalid config, a runtime
 // unsupported on this OS, a failed capability probe) or the workspace root
 // cannot safely bound it, as when a declared root (#722) overlaps it.
-// ValidateSandbox, CheckSandboxBindings, NewVerifierSlot, the verification
-// constructors and the sandboxed exec tool constructors (NewSandboxedExecTools,
-// NewSandboxedExecToolsWithOptions, NewSandboxedBackgroundManager and the
-// NewExecToolsWithBackground factories) wrap it with the cause; a
-// constructor's own workspace or scratch-option error does not. Test with
-// errors.Is. Command errors (a missing executable, an invalid cwd) never wrap
-// it.
+// ValidateSandbox, CheckSandboxBindings, NewStdioProcessLauncher,
+// NewVerifierSlot, the verification constructors and the sandboxed exec tool
+// constructors (NewSandboxedExecTools, NewSandboxedExecToolsWithOptions,
+// NewSandboxedBackgroundManager and the NewExecToolsWithBackground factories)
+// wrap it with the cause; a constructor's own workspace or scratch-option error
+// does not. Test with errors.Is. Command errors (a missing executable, an
+// invalid cwd) never wrap it.
 var ErrSandboxPolicy = errors.New("tools: sandbox policy unavailable")
 
 // SandboxConfig is a permission ceiling for a non-host execution runtime: a
@@ -115,6 +115,29 @@ func (c SandboxConfig) Clone() SandboxConfig {
 	c.Env = slices.Clone(c.Env)
 	c.TempEnv = slices.Clone(c.TempEnv)
 	return c
+}
+
+// SandboxPolicyEqual reports whether a and b normalize to the exact same
+// sandbox policy. It is pure (performs no I/O or availability probes) and fails
+// closed by returning false if either config fails normalization.
+func SandboxPolicyEqual(a, b SandboxConfig) bool {
+	na, err := normalizeSandboxConfig(a)
+	if err != nil {
+		return false
+	}
+	nb, err := normalizeSandboxConfig(b)
+	if err != nil {
+		return false
+	}
+	return na.Runtime == nb.Runtime &&
+		na.AllowNetwork == nb.AllowNetwork &&
+		na.MemoryCapMB == nb.MemoryCapMB &&
+		na.CPULimit == nb.CPULimit &&
+		slices.Equal(na.DropCaps, nb.DropCaps) &&
+		slices.Equal(na.ReadOnlyRoots, nb.ReadOnlyRoots) &&
+		na.DeveloperDirectory == nb.DeveloperDirectory &&
+		slices.Equal(na.Env, nb.Env) &&
+		slices.Equal(na.TempEnv, nb.TempEnv)
 }
 
 // EffectiveEnv returns, sorted as NAME=value, every variable the backend
