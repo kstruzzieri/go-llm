@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 )
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -169,6 +171,18 @@ func validateEnvAdditions(vars []EnvVar, p envPolicy) error {
 // An InheritEnv("PATH") filtered to nothing is still set, so it is omitted,
 // never env_unset. The policy's forced entries are applied last.
 func buildServerEnv(p envPolicy, vars []EnvVar, lookup func(string) (string, bool)) (env []string, unset []string) {
+	return buildServerEnvWithOptions(p, vars, lookup, false)
+}
+
+// buildSandboxedServerEnv builds a stdio server's explicit + baseline
+// environment for agenttools.StdioProcessLauncher, omitting ambient TMPDIR from
+// the parent baseline because TMPDIR is owned by the sandbox backend's private
+// temporary directory.
+func buildSandboxedServerEnv(p envPolicy, vars []EnvVar, lookup func(string) (string, bool)) (env []string, unset []string) {
+	return buildServerEnvWithOptions(p, vars, lookup, true)
+}
+
+func buildServerEnvWithOptions(p envPolicy, vars []EnvVar, lookup func(string) (string, bool), sandboxed bool) (env []string, unset []string) {
 	entries := make(map[string]string)
 	put := func(name, value string) {
 		key := p.key(name)
@@ -181,6 +195,9 @@ func buildServerEnv(p envPolicy, vars []EnvVar, lookup func(string) (string, boo
 		entries[key] = name + "=" + value
 	}
 	for _, name := range p.baseline {
+		if sandboxed && p.key(name) == p.key("TMPDIR") {
+			continue
+		}
 		if value, ok := lookup(name); ok {
 			put(name, value)
 		}
@@ -268,6 +285,45 @@ func envIdentity(vars []EnvVar, p envPolicy) []string {
 	return out
 }
 
+// isSandboxLoaderControlEnv reports whether name controls dynamic-linker or
+// libc loader resolution and is disallowed in sandboxed stdio environments.
+func isSandboxLoaderControlEnv(name string) bool {
+	upper := strings.ToUpper(name)
+	if strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") || strings.HasPrefix(upper, "RTLD_") {
+		return true
+	}
+	switch upper {
+	case "GLIBC_TUNABLES", "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES",
+		"LOCPATH", "NLSPATH", "MALLOC_TRACE", "RESOLV_HOST_CONF",
+		"LIBPATH", "SHLIB_PATH":
+		return true
+	}
+	return false
+}
+
+// validateSandboxEnvAdditions rejects explicit environment additions that
+// conflict with backend-owned sandbox variables (TMPDIR and
+// SandboxConfig.EffectiveEnv) or set loader-control variables. Errors identify
+// entries by position only and never echo variable names or values.
+func validateSandboxEnvAdditions(vars []EnvVar, cfg agenttools.SandboxConfig, p envPolicy) error {
+	effective := cfg.EffectiveEnv("<private temp>")
+	owned := make(map[string]bool, len(effective)+1)
+	owned[p.key("TMPDIR")] = true
+	for _, kv := range effective {
+		name, _, _ := strings.Cut(kv, "=")
+		owned[p.key(name)] = true
+	}
+	for i, v := range vars {
+		if owned[p.key(v.name)] {
+			return fmt.Errorf("mcpclient: environment entry %d names a variable the sandbox policy sets", i+1)
+		}
+		if isSandboxLoaderControlEnv(v.name) {
+			return fmt.Errorf("mcpclient: environment entry %d names a loader-control variable disallowed in a sandbox", i+1)
+		}
+	}
+	return nil
+}
+
 // validateLaunchPolicy checks a server's launch or destination options without
 // touching the filesystem or network.
 func validateLaunchPolicy(s Server, p envPolicy) error {
@@ -279,10 +335,19 @@ func validateLaunchPolicy(s Server, p envPolicy) error {
 		if s.dir != "" && !filepath.IsAbs(s.dir) {
 			return errors.New("mcpclient: working directory must be absolute")
 		}
-		return validateEnvAdditions(s.env, p)
+		if err := validateEnvAdditions(s.env, p); err != nil {
+			return err
+		}
+		if s.sandbox != nil && agenttools.SandboxPolicyEqual(*s.sandbox, *s.sandbox) {
+			return validateSandboxEnvAdditions(s.env, *s.sandbox, p)
+		}
+		return nil
 	case transportHTTP:
 		if len(s.env) > 0 || s.dir != "" {
 			return errors.New("mcpclient: environment and working directory apply only to stdio servers")
+		}
+		if s.sandbox != nil {
+			return errors.New("mcpclient: sandbox applies only to stdio servers")
 		}
 		if s.tr != nil {
 			return nil

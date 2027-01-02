@@ -149,6 +149,25 @@ for pin in ci.yml:linux:BWRAP:12 darwin-smoke.yml:darwin:SEATBELT:11; do
   require_step "$wf" 'Upload native wiring evidence' "$up_if" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
+# Read-only native stdio launcher and sandboxed MCP transport (#580): both
+# non-race and race passes must run in both native jobs without skips.
+for pin in ci.yml:linux:BWRAP:4 darwin-smoke.yml:darwin:SEATBELT:8; do
+  IFS=: read -r wf os require count <<<"$pin"
+  nonrace_log="\"\$RUNNER_TEMP/native-mcp-$os-nonrace.txt\""
+  race_log="\"\$RUNNER_TEMP/native-mcp-$os-race.txt\""
+  require_step "$wf" 'Native stdio and MCP sandbox (non-race)' '        shell: bash' "          GO_LLM_REQUIRE_$require: \"1\"" \
+    '        run: |' \
+    "          set -o pipefail; go test -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee $nonrace_log" \
+    "          if grep -q -- '--- SKIP' $nonrace_log; then" \
+    "          passed=\$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' $nonrace_log || true)" \
+    "          if [ \"\$passed\" -ne $count ]; then"
+  require_step "$wf" 'Native stdio and MCP sandbox (race)' '        shell: bash' "          GO_LLM_REQUIRE_$require: \"1\"" \
+    '        run: |' \
+    "          set -o pipefail; go test -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee $race_log" \
+    "          if grep -q -- '--- SKIP' $race_log; then" \
+    "          passed=\$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' $race_log || true)" \
+    "          if [ \"\$passed\" -ne $count ]; then"
+done
 # Declared toolchain roots (#722) run with the standalone Command Line Tools.
 require_step darwin-smoke.yml 'Select standalone Command Line Tools' \
   '          sudo /usr/bin/xcode-select --switch /Library/Developer/CommandLineTools' \
@@ -368,6 +387,8 @@ linux-sandbox | Install sandbox dependencies | @SKIPG@
 linux-sandbox | Load Bubblewrap AppArmor profile when required | @SKIPG@
 linux-sandbox | Bwrap confinement (non-race) | @SKIPG@
 linux-sandbox | Bwrap confinement (race) | @SKIPG@
+linux-sandbox | Native stdio and MCP sandbox (non-race) | @SKIPG@
+linux-sandbox | Native stdio and MCP sandbox (race) | @SKIPG@
 linux-sandbox | Golem native wiring (non-race) | @SKIPG@
 linux-sandbox | Upload native wiring evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-linux path=@RT@/native-wiring-linux.txt
 linux-sandbox | Strict approval native leg (non-race) | @SKIPG@
@@ -407,6 +428,8 @@ darwin-smoke | golem ops -watch PTY | @DARWINFG@
 darwin-smoke | Select standalone Command Line Tools | @DARWINFG@
 darwin-smoke | Seatbelt confinement (non-race) | @DARWINFG@
 darwin-smoke | Seatbelt confinement (race) | @DARWINFG@
+darwin-smoke | Native stdio and MCP sandbox (non-race) | @DARWINFG@
+darwin-smoke | Native stdio and MCP sandbox (race) | @DARWINFG@
 darwin-smoke | Declared toolchain roots | @DARWINFG@
 darwin-smoke | Native spawner (race) | @DARWINFG@
 darwin-smoke | Seatbelt launchd (opt-in) | @DARWINFG@

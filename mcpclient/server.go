@@ -8,6 +8,8 @@ import (
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 )
 
 const httpSessionCloseTimeout = 5 * time.Second
@@ -67,6 +69,11 @@ type Server struct {
 	// additions and the working directory ("" = process cwd at prepare).
 	env []EnvVar
 	dir string
+	// sandbox, when non-nil, confines a stdio server under the selected native
+	// sandbox backend with read-only workspace access (#580).
+	sandbox           *agenttools.SandboxConfig
+	terminateDuration time.Duration // test-only override for native shutdown grace
+	onNativeStart     func(pid int) // test-only hook observing host PID at spawn
 	// tr, when non-nil, overrides the built transport. Test-only: lets the
 	// concurrency tests drive Connect with gated in-memory transports, the same
 	// way connectOne lets them drive a single dial.
@@ -103,6 +110,21 @@ func (s Server) WithEnv(vars ...EnvVar) Server {
 // captured when Connect, Inspect or Approve prepares it.
 func (s Server) WithDir(dir string) Server {
 	s.dir = dir
+	return s
+}
+
+// WithSandbox returns a copy of a stdio server confined under cfg with
+// read-only workspace access (#580). Passing the zero value or unconstrained
+// SandboxRuntimeHost selects unconfined host execution; any non-host or
+// constrained policy fails closed when unsupported, invalid, or unavailable.
+// Setting a native sandbox on an HTTP server is rejected before contact.
+func (s Server) WithSandbox(cfg agenttools.SandboxConfig) Server {
+	if agenttools.SandboxPolicyEqual(cfg, agenttools.SandboxConfig{}) {
+		s.sandbox = nil
+		return s
+	}
+	cloned := cfg.Clone()
+	s.sandbox = &cloned
 	return s
 }
 
