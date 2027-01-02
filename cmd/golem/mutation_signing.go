@@ -35,6 +35,15 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 	if err != nil {
 		return nil, nil, mutationHistoryError{cause: err}
 	}
+	hasApprovals, err := store.hasApprovalTable(ctx)
+	if err != nil {
+		return nil, nil, mutationHistoryError{cause: err}
+	}
+	if hasApprovals {
+		if err := store.validateApprovalTableStructure(ctx); err != nil {
+			return nil, nil, mutationHistoryError{cause: err}
+		}
+	}
 	var signer *signing.Ed25519Signer
 	created := false
 	identityReceipt := func(kid string) {
@@ -65,10 +74,6 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		identityReceipt(signer.KeyID())
 	}
 	verifier := signer.Verifier()
-	hasApprovals, err := store.hasApprovalTable(ctx)
-	if err != nil {
-		return nil, nil, mutationHistoryError{cause: err}
-	}
 	// Bounded pages include retained evidence after snapshot pruning and undo.
 	for cursor := int64(0); ; {
 		entries, err := store.scanReceipts(ctx, cursor, 100)
@@ -104,10 +109,10 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 				if approvalEntry.approval.Body.AgentID != signer.KeyID() {
 					return nil, nil, &signingKeyError{keyPath: keyPath, mutationID: entry.mutationID, kid: approvalEntry.approval.Body.AgentID, fileKid: signer.KeyID()}
 				}
-				if err := agenttools.VerifyMutationApproval(ctx, verifier, approvalEntry.approval); err != nil {
+				if err := agenttools.VerifyMutationApprovalAny(ctx, verifier, approvalEntry.approval); err != nil {
 					return nil, nil, mutationHistoryError{cause: err}
 				}
-				if err := agenttools.BindMutationApproval(intent, approvalEntry.approval); err != nil {
+				if err := agenttools.BindMutationApprovalAny(intent, approvalEntry.approval); err != nil {
 					return nil, nil, mutationHistoryError{cause: err}
 				}
 			}

@@ -196,8 +196,8 @@ func TestCheckpointStoreMigratesToCurrent(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("user_version: %v", err)
 	}
-	if version != checkpointSchemaVersion {
-		t.Fatalf("user_version = %d, want %d", version, checkpointSchemaVersion)
+	if version != checkpointMigrateSchemaVersion {
+		t.Fatalf("user_version = %d, want %d", version, checkpointMigrateSchemaVersion)
 	}
 	for _, table := range []string{"checkpoints", "checkpoint_files"} {
 		var n int
@@ -837,8 +837,8 @@ func TestCheckpointStoreSchemaV2TrackedModeRoundTrip(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != checkpointSchemaVersion {
-		t.Fatalf("fresh store version = %d, want %d", version, checkpointSchemaVersion)
+	if version != checkpointMigrateSchemaVersion {
+		t.Fatalf("fresh store version = %d, want %d", version, checkpointMigrateSchemaVersion)
 	}
 	cpID, _, err := s.testPrepareIntent(ctx, "goal", time.Now(), agenttools.MutationRecord{
 		Path: "promoted.txt", AfterHash: agenttools.ContentHash([]byte("abc")), TrackedMode: true, AfterMode: 0o640, At: time.Now(),
@@ -933,8 +933,8 @@ func TestCheckpointStoreV1MigratesTransactionally(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != checkpointSchemaVersion {
-		t.Fatalf("migrated version = %d, want %d", version, checkpointSchemaVersion)
+	if version != checkpointMigrateSchemaVersion {
+		t.Fatalf("migrated version = %d, want %d", version, checkpointMigrateSchemaVersion)
 	}
 	files, err := s.loadFiles(ctx, 1, true)
 	if err != nil {
@@ -971,6 +971,79 @@ func TestCheckpointStoreNewerSchemaFailsClosed(t *testing.T) {
 	if _, err := openCheckpointStore(ctx, getenv, root); err == nil {
 		t.Fatal("a newer schema must fail closed")
 	}
+}
+
+func TestCheckpointStoreSchemaV6FailsWithSchemaErrorAndV4RejectsV2Write(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("v6_fails_with_checkpointSchemaError", func(t *testing.T) {
+		t.Parallel()
+		root, dataDir := t.TempDir(), t.TempDir()
+		getenv := testGetenv(dataDir)
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath := s.dbPath
+		checkpointSQL(t, s.db, `PRAGMA user_version = 6`)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = openCheckpointStore(ctx, getenv, root)
+		var schemaErr *checkpointSchemaError
+		if !errors.As(err, &schemaErr) {
+			t.Fatalf("openCheckpointStore(v6) = %v, want *checkpointSchemaError", err)
+		}
+		if schemaErr.version != 6 || schemaErr.newest != checkpointSchemaVersion {
+			t.Fatalf("checkpointSchemaError = %+v, want version=6 newest=%d", schemaErr, checkpointSchemaVersion)
+		}
+		wantMsg := fmt.Sprintf("golem: checkpoint db %s is schema v6; this binary supports up to v5", dbPath)
+		if schemaErr.Error() != wantMsg {
+			t.Fatalf("schemaErr.Error() = %q, want %q", schemaErr.Error(), wantMsg)
+		}
+		if sum := peekCheckpointSummary(ctx, getenv, root); sum.state != checkpointSummaryUnavailable {
+			t.Fatalf("peekCheckpointSummary(v6) = %+v, want unavailable", sum)
+		}
+		res := auditWorkspaceWithEnv(ctx, root, getenv)
+		if res.outcome != "incomplete" || len(res.diagnostics) == 0 || res.diagnostics[0].code != "workspace-schema" {
+			t.Fatalf("audit(v6) = %+v, want incomplete/workspace-schema", res)
+		}
+	})
+
+	t.Run("prepare_refuses_v2_approval_write_and_keeps_v4", func(t *testing.T) {
+		t.Parallel()
+		root, dataDir := t.TempDir(), t.TempDir()
+		getenv := testGetenv(dataDir)
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		signer, _, err := loadMutationSigning(ctx, getenv, root, s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, body, _ := storeForward(t, s, rand.Text(), "old")
+		body.AgentID = signer.KeyID()
+		intent, err := agenttools.SignMutationReceipt(ctx, signer, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intentRaw, err := signing.MarshalCanonical(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v2Raw := signTestApprovalV2Raw(t, signer, body, agenttools.ApprovalModeGrantFile)
+		if _, _, err := s.prepareSignedIntentWithApproval(ctx, "goal", testNow, rec, intentRaw, v2Raw); err == nil {
+			t.Fatal("prepareSignedIntentWithApproval accepted v2 approval in #1046 reader-only build")
+		}
+		ver, err := s.schemaVersion(ctx)
+		if err != nil || ver != 4 {
+			t.Fatalf("schemaVersion after refused v2 write = %d, %v, want 4", ver, err)
+		}
+	})
 }
 
 func checkpointSQL(t *testing.T, db *sql.DB, query string, args ...any) {
@@ -1016,7 +1089,7 @@ func TestCheckpointStoreV3MigrationPreservesLegacy(t *testing.T) {
 			if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&gotVersion); err != nil {
 				t.Fatal(err)
 			}
-			if oldRoot != newRoot || gotVersion != checkpointSchemaVersion {
+			if oldRoot != newRoot || gotVersion != checkpointMigrateSchemaVersion {
 				t.Fatalf("migration rebuilt table or wrong version: roots %d/%d version %d", oldRoot, newRoot, gotVersion)
 			}
 			files, err := s.loadFiles(context.Background(), 1, false)

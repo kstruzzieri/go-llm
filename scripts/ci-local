@@ -9,14 +9,15 @@ evidence_out=""
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/ci-local [--mode security|docs|compile-smoke|pre-push|full] [--evidence-out PATH]
+Usage: scripts/ci-local [--mode security|docs|compile-smoke|fuzz|pre-push|full] [--evidence-out PATH]
 
 Modes:
   security       Run the hardening-contract and containment-inventory checks (used by GitHub CI).
   docs           Run security contracts, containment inventory, and non-race tests.
   compile-smoke  Run only the cross-platform compile-smoke builds and vets.
-  pre-push       Run the local lint, security, and race-test subset without compile smoke.
-  full           Run pre-push checks plus slower compile smoke checks.
+  fuzz           Run only the bounded fuzz gate (used by GitHub CI and full mode).
+  pre-push       Run the local lint, security, and race-test subset without compile smoke or fuzz.
+  full           Run pre-push checks plus compile smoke and bounded fuzz checks.
 
 Environment:
   CI_LOCAL_SMOKE_JOBS  Parallel cross-platform smoke lanes (1..64, default 2;
@@ -87,7 +88,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$mode" in
-  security|docs|compile-smoke|pre-push|full)
+  security|docs|compile-smoke|fuzz|pre-push|full)
     ;;
   *)
     printf 'unknown mode: %s\n' "$mode" >&2
@@ -96,8 +97,8 @@ case "$mode" in
     ;;
 esac
 
-if [ "$mode" = compile-smoke ] && [ -n "$evidence_out" ]; then
-  printf '%s\n' 'ci-local: --evidence-out is not supported in compile-smoke mode' >&2
+if { [ "$mode" = compile-smoke ] || [ "$mode" = fuzz ]; } && [ -n "$evidence_out" ]; then
+  printf 'ci-local: --evidence-out is not supported in %s mode\n' "$mode" >&2
   usage >&2
   exit 2
 fi
@@ -136,12 +137,12 @@ fi
 cd "$repo_root"
 
 require_cmd go
-# Security, docs, and compile-smoke modes run no format or lint phase, so they
-# can run without installing golangci-lint.
-if [ "$mode" != security ] && [ "$mode" != docs ] && [ "$mode" != compile-smoke ]; then
+# Security, docs, compile-smoke, and fuzz modes run no format or lint phase, so
+# they can run without installing golangci-lint.
+if [ "$mode" != security ] && [ "$mode" != docs ] && [ "$mode" != compile-smoke ] && [ "$mode" != fuzz ]; then
   require_cmd golangci-lint
 fi
-if [ "$mode" != compile-smoke ]; then
+if [ "$mode" != compile-smoke ] && [ "$mode" != fuzz ]; then
   require_cmd python3
 fi
 if [ "$mode" = full ] || [ "$mode" = compile-smoke ]; then
@@ -162,8 +163,8 @@ export GOFLAGS=' '
 # hollow green. Security mode may run as root: its aggregate is not
 # permission-sensitive, and its containment check fails any cited leaf that
 # skips, so a root run fails loudly rather than passing hollow. Compile-smoke
-# mode runs no permission-sensitive tests either.
-if [ "$mode" != security ] && [ "$mode" != compile-smoke ]; then
+# and fuzz modes run no permission-sensitive tests either.
+if [ "$mode" != security ] && [ "$mode" != compile-smoke ] && [ "$mode" != fuzz ]; then
   uid="$(id -u)"
   case "$uid" in
     0)
@@ -426,6 +427,56 @@ run_cross_platform_compile_smoke() {
   return "$first_rc"
 }
 
+# Bounded fuzz targets (#512). Each entry is "<package>:<FuzzTarget>:<fuzztime>".
+# Future fuzz targets opt in by adding one line here; both `--mode full` and the
+# CI workflow's `--mode fuzz` step execute this same list.
+fuzz_targets=(
+  './signing:FuzzCanonicalize:5s'
+)
+
+run_fuzz_gate() {
+  local spec pkg target fuzztime extra fuzz_list fuzz_list_status fuzz_status fuzz_output
+  if [ "${#fuzz_targets[@]}" -eq 0 ]; then
+    printf 'ci-local: no bounded fuzz targets configured\n' >&2
+    return 1
+  fi
+  for spec in "${fuzz_targets[@]}"; do
+    IFS=: read -r pkg target fuzztime extra <<<"$spec"
+    if [ -z "$pkg" ] || [ -z "$target" ] || [ -z "$fuzztime" ] || [ -n "$extra" ]; then
+      printf 'ci-local: invalid fuzz target specification: %s\n' "$spec" >&2
+      return 2
+    fi
+    fuzz_list_status=0
+    fuzz_list="$(go test -list "^${target}\$" "$pkg")" || fuzz_list_status=$?
+    if [ "$fuzz_list_status" -ne 0 ]; then
+      return "$fuzz_list_status"
+    fi
+    if ! grep -Fxq "$target" <<<"$fuzz_list"; then
+      printf 'missing required fuzz target: %s (%s)\n' "$target" "$pkg" >&2
+      return 1
+    fi
+    fuzz_status=0
+    # Capture stdout while letting build/runtime diagnostics reach stderr.
+    # -fuzzminimizetime bounds crasher minimization so a failure writes its
+    # reproducer and exits well within the 120 s hang timeout.
+    fuzz_output="$(go test -timeout 120s -v -run '^$' -fuzz "^${target}\$" -fuzztime="$fuzztime" -fuzzminimizetime=10s "$pkg")" || fuzz_status=$?
+    if [ -n "$fuzz_output" ]; then
+      printf '%s\n' "$fuzz_output"
+    fi
+    if [ "$fuzz_status" -ne 0 ]; then
+      return "$fuzz_status"
+    fi
+    if ! grep -Eq '^--- PASS: '"$target"' \([0-9.]+s\)$' <<<"$fuzz_output"; then
+      printf 'required fuzz target did not pass: %s (%s)\n' "$target" "$pkg" >&2
+      return 1
+    fi
+    if ! grep -Eq '^fuzz: elapsed: .*, execs: [1-9][0-9]* \(' <<<"$fuzz_output"; then
+      printf 'required fuzz target did not execute generated inputs: %s (%s)\n' "$target" "$pkg" >&2
+      return 1
+    fi
+  done
+}
+
 trap 'finish_phase; cleanup_smoke_tmp' EXIT
 
 # Linked worktrees share this Docker volume. Lock the directory itself so
@@ -442,6 +493,14 @@ fi
 if [ "$mode" = compile-smoke ]; then
   section "compile smoke"
   run_cross_platform_compile_smoke "$smoke_jobs"
+  finish_phase
+  trap - EXIT
+  exit 0
+fi
+
+if [ "$mode" = fuzz ]; then
+  section "fuzz"
+  run_fuzz_gate
   finish_phase
   trap - EXIT
   exit 0
@@ -596,22 +655,30 @@ run_full_parallel() {
   return "$compile_rc"
 }
 
+ran_full_parallel=0
 if [ "$mode" = full ] && [ "${CI_LOCAL_DOCKER-}" = 1 ] && [ -z "${GOMAXPROCS-}" ]; then
   cpus="$(detect_effective_cpus)"
   if [ "${cpus:-0}" -ge 4 ]; then
     run_full_parallel "$cpus"
-    exit 0
+    ran_full_parallel=1
   fi
 fi
 
-section "race tests"
-# Go's 10-minute default per test binary is too short for cmd/golem under
-# -race on a macOS host (about 14 minutes measured); docs/local-ci.md.
-go test -race -timeout 30m ./...
+if [ "$ran_full_parallel" -eq 0 ]; then
+  section "race tests"
+  # Go's 10-minute default per test binary is too short for cmd/golem under
+  # -race on a macOS host (about 14 minutes measured); docs/local-ci.md.
+  go test -race -timeout 30m ./...
+
+  if [ "$mode" = "full" ]; then
+    section "host test compile"
+    go test -run '^$' ./...
+    section "compile smoke"
+    run_cross_platform_compile_smoke "$smoke_jobs"
+  fi
+fi
 
 if [ "$mode" = "full" ]; then
-  section "host test compile"
-  go test -run '^$' ./...
-  section "compile smoke"
-  run_cross_platform_compile_smoke "$smoke_jobs"
+  section "fuzz"
+  run_fuzz_gate
 fi

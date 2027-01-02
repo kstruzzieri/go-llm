@@ -157,13 +157,31 @@ type processGroupGuard struct {
 	signal func(pid int, sig syscall.Signal) error
 }
 
+// sendSignal delivers sig to pid (negative for the group) and returns the raw
+// error. Callers hold mu.
+func (g *processGroupGuard) sendSignal(pid int, sig syscall.Signal) error {
+	if g.signal != nil {
+		return g.signal(pid, sig)
+	}
+	return syscall.Kill(pid, sig)
+}
+
 // send delivers SIGKILL to pid (negative for the group) and returns the raw
 // error. Callers hold mu.
 func (g *processGroupGuard) send(pid int) error {
-	if g.signal != nil {
-		return g.signal(pid, syscall.SIGKILL)
+	return g.sendSignal(pid, syscall.SIGKILL)
+}
+
+// terminate sends SIGTERM to the managed process group while the gate is open.
+// Unlike kill, it does not latch managerSignaled so a later kill or seal still
+// escalates to SIGKILL.
+func (g *processGroupGuard) terminate() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sealed {
+		return nil
 	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	return groupGone(g.sendSignal(-g.pgid, syscall.SIGTERM))
 }
 
 // kill records a successful manager stop so repeated stops are idempotent.
@@ -193,14 +211,15 @@ func (g *processGroupGuard) seal(observeErr error) error {
 	if errors.Is(observeErr, syscall.ECHILD) {
 		return nil
 	}
+	var leaderErr error
 	if observeErr != nil {
 		// A prior manager stop targeted only the group. Its leader may
 		// still be alive outside that group and would block the reap.
-		_ = g.send(g.pgid)
+		leaderErr = groupGone(g.send(g.pgid))
 	} else if g.managerSignaled {
 		return nil
 	}
-	return groupGone(g.send(-g.pgid))
+	return errors.Join(leaderErr, groupGone(g.send(-g.pgid)))
 }
 
 func (g *processGroupGuard) wasManagerKill(exitCode int) bool {

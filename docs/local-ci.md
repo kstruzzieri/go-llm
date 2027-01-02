@@ -1,6 +1,6 @@
 # Local CI
 
-This repository uses a Docker-backed local CI runner so hardening contracts, tests, and (outside eligible fast-forward docs-only updates) lint, race tests, and compile-smoke checks run before pushes without relying on GitHub Actions minutes.
+This repository uses a Docker-backed local CI runner so hardening contracts, tests, and (outside eligible fast-forward docs-only updates) lint, race tests, compile-smoke, and bounded fuzz checks run before pushes without relying on GitHub Actions minutes.
 
 ## Quickstart
 
@@ -58,8 +58,8 @@ stubs the external commands, needs no Go toolchain or Docker (only git 2.32 or
 newer, for the hook's fixture repository), and covers root
 discovery, exact phase ordering, prerequisites, failure status propagation, the
 pre-push hook's ref parsing, complete tree export and trusted Docker settings (against a fixture repository and
-a linked worktree of it), the native Darwin selectors and requirement environment, and the
-cross-platform builds and vets shared by `--mode full` and the `CI` workflow. The
+a linked worktree of it), the native Darwin selectors and requirement environment, the
+cross-platform builds and vets, and the bounded fuzz gate shared by `--mode full` and the `CI` workflow. The
 `CI` workflow runs it on every pull request.
 
 ## Typical Workflow
@@ -77,7 +77,7 @@ Run the faster pre-push subset directly on the host:
 scripts/ci-local --mode pre-push
 ```
 
-Run the full suite directly on the host. This includes all `pre-push` checks plus compile smoke, which also runs `go vet ./...` with `GOOS=windows`, `GOOS=freebsd` and `GOOS=darwin` (amd64 and arm64) so code or tests that only type-check on one platform fail locally, and links `cmd/golem` and `cmd/go-llm-mcp` for every release target (Windows, darwin and Linux, each amd64/arm64) with `CGO_ENABLED=0`, as the release does. Linux/amd64 needs this explicit build too: the race-test lane uses cgo.
+Run the full suite directly on the host. This includes all `pre-push` checks, compile smoke — which runs `go vet ./...` with `GOOS=windows`, `GOOS=freebsd` and `GOOS=darwin` (amd64 and arm64) so code or tests that only type-check on one platform fail locally, and links `cmd/golem` and `cmd/go-llm-mcp` for every release target (Windows, darwin and Linux, each amd64/arm64) with `CGO_ENABLED=0`, as the release does (Linux/amd64 needs this explicit build too: the race-test lane uses cgo) — and the bounded fuzz gate.
 
 ```bash
 scripts/ci-local --mode full
@@ -105,6 +105,12 @@ Run only the cross-platform compile-smoke matrix (the 7 `(GOOS, GOARCH, CGO_ENAB
 scripts/ci-local --mode compile-smoke
 ```
 
+Run only the bounded fuzz gate (the opt-in `fuzz_targets` list shared with the GitHub `Lint & Checks` job and `--mode full`):
+
+```bash
+scripts/ci-local --mode fuzz
+```
+
 Set `CI_LOCAL_SMOKE_JOBS` (positive decimal integer `1..64`, default `2`, clamped to the 7 lanes) to tune cross-platform lane concurrency. `docker-compose.ci.yml` forwards `CI_LOCAL_SMOKE_JOBS` into the container when set on the host.
 
 Run the docs or pre-push subsets inside Docker:
@@ -127,7 +133,7 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 - compiled discovery of `TestHardeningContracts`, followed by a fresh,
   verbose, non-race run of that aggregate with its 500 ms budget enforced
 - the containment inventory check, profile `darwin-host` on macOS and `linux-host` on Linux or in Docker (below)
-- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, and compile smoke)
+- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, compile smoke, and bounded fuzz)
 
 `pre-push` runs:
 
@@ -146,15 +152,17 @@ Local CI and all three Linux race shards use a 30-minute timeout per test binary
 
 - `go test -run '^$' ./...` (host prerequisite that must pass before any cross-platform lane starts)
 - the 7 cross-platform `(GOOS, GOARCH, CGO_ENABLED=0)` lanes (`windows/amd64`, `darwin/amd64`, and `darwin/arm64` running `go build` strictly before `go vet`, plus `freebsd/amd64` `go vet` and `windows/arm64`, `linux/amd64`, and `linux/arm64` `go build`) scheduled heaviest-first under `CI_LOCAL_SMOKE_JOBS` bounded workers (default `2`). When running more than one lane at once and `GOMAXPROCS` is unset, each worker budgets `GOMAXPROCS` to `floor(effective_cpus / workers)` (respecting Linux cgroup v2 CPU quotas) so concurrent Go builds do not oversubscribe small runners. `--mode compile-smoke` runs only these 7 cross-platform lanes. Lane output is replayed in lane order after earlier lanes finish, so each lane also prints one `ci-local: compile smoke lane <os>/<arch>: ok in <n>s` (or `failed (exit <code>) in <n>s`) line to stderr as soon as it ends.
+- the bounded fuzz gate (`--mode fuzz`, #512): iterates over the `fuzz_targets` list in `scripts/ci-local` (`<package>:<FuzzTarget>:<fuzztime>`, currently `./signing:FuzzCanonicalize:5s`). For each entry it verifies discovery with `go test -list '^<target>$' <pkg>`, then runs `go test -timeout 120s -v -run '^$' -fuzz '^<target>$' -fuzztime=<fuzztime> -fuzzminimizetime=10s <pkg>` and requires both `--- PASS: <target>` and a positive generated `execs:` count so a renamed, skipped, or unexecuted target cannot pass hollow. Saved crashers under `testdata/fuzz/<target>` and newly discovered crashers fail the gate; passing runs store generated interesting inputs only under `$GOCACHE/fuzz`, leaving the working tree clean. Future fuzz targets opt in by adding one `<package>:<FuzzTarget>:<fuzztime>` line to `fuzz_targets` in `scripts/ci-local`.
 
 In Docker `full` mode with at least four effective CPUs and no explicit
 `GOMAXPROCS`, the race suite and host test compilation start together after
 lint. Compilation gets one quarter of the CPUs rounded down, with each
 cross-platform worker using one CPU and `CI_LOCAL_SMOKE_JOBS` capped at that
 budget. The race suite gets the remaining CPUs. Both must succeed. If both
-fail the runner returns the race exit code. Phase durations overlap, so
-adding them overstates wall time. Smaller containers and host runs keep
-the sequential phase order.
+fail the runner returns the race exit code. Once both succeed, the bounded fuzz
+phase runs with full CPUs. Phase durations overlap for the race and compile
+phases, so adding them overstates wall time. Smaller containers and host runs
+keep the sequential phase order.
 
 The repository-wide test pass (`go test -race ./...` in `pre-push`/`full`, or
 `go test -count=1 ./...` in `docs`) owns discovery of platform-eligible unit
@@ -219,8 +227,8 @@ inverting only the assertion remains a review responsibility.
 
 ### Containment inventory check (#452)
 
-After the aggregate passes, every non-`compile-smoke` mode (`security`, `docs`,
-`pre-push`, and `full`) runs the execution checker for
+After the aggregate passes, every mode other than `compile-smoke` and `fuzz`
+(`security`, `docs`, `pre-push`, and `full`) runs the execution checker for
 `docs/security/containment-inventory.json`.
 `ci-local` selects `darwin-host` on macOS; Linux and Docker retain
 `linux-host`, whose no-skip rule is unchanged:
@@ -318,7 +326,7 @@ The local Docker service runs as an unprivileged user (uid 1000), so the
 permission-denial tests that skip under root execute in the gate exactly as they
 do on the GitHub runner. Native CI workflows still separately enforce real Linux
 bwrap confinement and real Darwin Seatbelt confinement; the local image provides
-neither. Generated fuzzing remains tracked by #512.
+neither. Bounded generated fuzzing runs in `--mode full` and `--mode fuzz` (#512).
 
 The compose service sets `init: true`, so tini runs as PID 1 and reaps the
 orphans a killed process group leaves behind. The process-reaping tests also
@@ -472,7 +480,7 @@ git config core.hooksPath .githooks
 
 ## GitHub Actions
 
-The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`. Its `Cross-platform compile smoke` step likewise delegates to `scripts/ci-local --mode compile-smoke` so CI and local `--mode full` share one matrix and bounded worker runner.
+The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`. Its `Cross-platform compile smoke` step likewise delegates to `scripts/ci-local --mode compile-smoke` so CI and local `--mode full` share one matrix and bounded worker runner, and its `Bounded fuzz gate` step delegates to `scripts/ci-local --mode fuzz` so both share one opt-in target list, bound, and pass check (#512).
 
 CI and release builds use the toolchain declared in `go.mod`. On a non-draft
 [`portable` or `full` run](#changed-path-tiers), `CI` fans out `preflight`
@@ -487,7 +495,7 @@ Both `CI` and `macOS Compile Smoke` subscribe to `pull_request` activity types
 `[opened, synchronize, reopened, ready_for_review]`. While a pull request
 targeting `develop` is marked **Draft** (`draft=true`), `Classify changed
 paths` lets fast checks (`preflight` lint, format, security contracts,
-cross-platform compile smoke, GoReleaser validation) run while skipping the
+cross-platform compile smoke, bounded fuzz gate, GoReleaser validation) run while skipping the
 three `-race` shards and the `macOS Compile Smoke` Go/test steps. Marking the
 PR ready for review triggers `ready_for_review` and runs the full applicable
 suite. Pull requests targeting `main` and `workflow_dispatch` runs always set
@@ -503,7 +511,7 @@ were still running.
 
 | Check | Toolchain | Checks |
 | --- | --- | --- |
-| `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive, or `go` without one) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
+| `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive, or `go` without one) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), bounded fuzz gate (`./scripts/ci-local --mode fuzz`), and GoReleaser config validation |
 | `Windows SQLite URIs` | `go-version-file: go.mod` on `windows-latest` | With `CGO_ENABLED=0`: `go test -count=1 -p 1 -v` (one package at a time, so the lock-budget timing tests are not starved) on `./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag`, covering native Windows path resolution, SQLite URI parsing, the Windows VFS and each store opener's own tests (concurrent first opens, fail-closed WAL, sidecars), which the Linux compile smoke cannot exercise; then the workspace identity and undo tests in `./agent/tools` and `./cmd/golem` (#658). `-v` keeps the lock-holder tests' logged timings visible |
 
 The macOS compile-smoke workflow also runs on pull requests to `develop` and `main`, providing the required native-Darwin status and real Seatbelt confinement coverage. It remains available as a manual fallback through `workflow_dispatch`. Local Docker CI is the blocking path before pushes during normal development.

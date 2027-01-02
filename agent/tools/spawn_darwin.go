@@ -166,19 +166,10 @@ func (c *nativeCmd) Start() error {
 		return spawnErr("posix_spawn_file_actions_adddup2", posixSpawnFileActionsAdddup2(&fa, int32(pw.Fd()), fd))
 	}
 
-	noMask, sigdef := uint32(0), sigDefaultSet()
-	err = errors.Join(
-		spawnErr("posix_spawnattr_setflags", posixSpawnattrSetflags(&attr,
-			posixSpawnSetPgroup|posixSpawnSetSigmask|posixSpawnSetSigdef|posixSpawnCloexecDefault)),
-		spawnErr("posix_spawnattr_setpgroup", posixSpawnattrSetpgroup(&attr, 0)),
-		spawnErr("posix_spawnattr_setsigmask", posixSpawnattrSetsigmask(&attr, &noMask)),
-		spawnErr("posix_spawnattr_setsigdefault", posixSpawnattrSetsigdefault(&attr, &sigdef)),
-		spawnErr("posix_spawnattr_setspecialport_np", posixSpawnattrSetspecialportNp(&attr, machPortNull, taskBootstrapPort)),
-		spawnErr("posix_spawnattr_setexceptionports_np", posixSpawnattrSetexceptionportsNp(&attr,
-			excMaskAllPorts, machPortNull, exceptionDefault, threadStateNone)),
-		spawnErr("posix_spawn_file_actions_addopen", posixSpawnFileActionsAddopen(&fa, 0, devNull, syscall.O_RDONLY, 0)),
-	)
-	if err != nil {
+	if err := initSeatbeltSpawnAttr(&attr); err != nil {
+		return err
+	}
+	if err := spawnErr("posix_spawn_file_actions_addopen", posixSpawnFileActionsAddopen(&fa, 0, devNull, syscall.O_RDONLY, 0)); err != nil {
 		return err
 	}
 	if err := output(1, c.Stdout); err != nil {
@@ -394,6 +385,24 @@ func sigDefaultSet() uint32 {
 		set |= 1 << (s - 1)
 	}
 	return set
+}
+
+// initSeatbeltSpawnAttr configures posix_spawnattr_t with process-group
+// isolation, empty signal mask, reset default signals, close-on-exec by
+// default for non-stdio descriptors, null Mach bootstrap port, and null
+// exception ports. Shared by nativeCmd and the native stdio process launcher.
+func initSeatbeltSpawnAttr(attr *uintptr) error {
+	noMask, sigdef := uint32(0), sigDefaultSet()
+	return errors.Join(
+		spawnErr("posix_spawnattr_setflags", posixSpawnattrSetflags(attr,
+			posixSpawnSetPgroup|posixSpawnSetSigmask|posixSpawnSetSigdef|posixSpawnCloexecDefault)),
+		spawnErr("posix_spawnattr_setpgroup", posixSpawnattrSetpgroup(attr, 0)),
+		spawnErr("posix_spawnattr_setsigmask", posixSpawnattrSetsigmask(attr, &noMask)),
+		spawnErr("posix_spawnattr_setsigdefault", posixSpawnattrSetsigdefault(attr, &sigdef)),
+		spawnErr("posix_spawnattr_setspecialport_np", posixSpawnattrSetspecialportNp(attr, machPortNull, taskBootstrapPort)),
+		spawnErr("posix_spawnattr_setexceptionports_np", posixSpawnattrSetexceptionportsNp(attr,
+			excMaskAllPorts, machPortNull, exceptionDefault, threadStateNone)),
+	)
 }
 
 func spawnErr(op string, rc int32) error {

@@ -275,6 +275,122 @@ func TestMultiObserverRetrievalPresentationReturnsFirstError(t *testing.T) {
 	}
 }
 
+type interceptionRecorder struct {
+	name   string
+	log    *[]string
+	events []agent.InterceptionEvent
+	err    error
+}
+
+func (*interceptionRecorder) OnStep(context.Context, agent.StepEvent) error         { return nil }
+func (*interceptionRecorder) OnToolCall(context.Context, agent.ToolCallEvent) error { return nil }
+func (*interceptionRecorder) OnToken(context.Context, agent.TokenEvent) error       { return nil }
+func (r *interceptionRecorder) OnInterception(_ context.Context, e agent.InterceptionEvent) error {
+	r.events = append(r.events, e)
+	if r.log != nil {
+		*r.log = append(*r.log, r.name)
+	}
+	return r.err
+}
+
+func TestMultiObserverOnInterceptionFanout(t *testing.T) {
+	var _ agent.InterceptionObserver = (*multiObserver)(nil)
+
+	var log []string
+	first := &interceptionRecorder{name: "first", log: &log}
+	second := &interceptionRecorder{name: "second", log: &log}
+	plain := nonPressureObs{}
+	if _, ok := agent.Observer(plain).(agent.InterceptionObserver); ok {
+		t.Fatal("plain child must not satisfy InterceptionObserver")
+	}
+
+	m := &multiObserver{children: []agent.Observer{plain, first, second}}
+	ev := agent.InterceptionEvent{
+		Step:    1,
+		Hook:    agent.HookInput,
+		Verdict: agent.VerdictTag,
+		Findings: []agent.Finding{{
+			Interceptor: "zero_width",
+			Rule:        "zero_width",
+			Verdict:     agent.VerdictTag,
+			Risk:        20,
+			Target:      agent.TargetMessage,
+			ToolCallID:  "call-9",
+		}},
+		ToolCallID: "call-9",
+	}
+	if err := m.OnInterception(context.Background(), ev); err != nil {
+		t.Fatalf("OnInterception: %v", err)
+	}
+	if got, want := strings.Join(log, ","), "first,second"; got != want {
+		t.Fatalf("delivery order = %q, want %q", got, want)
+	}
+	for i, child := range []*interceptionRecorder{first, second} {
+		if len(child.events) != 1 || child.events[0].Step != 1 || child.events[0].ToolCallID != "call-9" {
+			t.Fatalf("child %d events = %+v", i, child.events)
+		}
+	}
+}
+
+func TestMultiObserverOnInterceptionReturnsFirstError(t *testing.T) {
+	sentinel := errors.New("interception child refused")
+	failing := &interceptionRecorder{err: sentinel}
+	later := &interceptionRecorder{}
+	m := &multiObserver{children: []agent.Observer{failing, later}}
+	if err := m.OnInterception(context.Background(), agent.InterceptionEvent{Step: 0}); err != sentinel {
+		t.Fatalf("error = %v, want sentinel unchanged", err)
+	}
+	if len(later.events) != 0 {
+		t.Fatalf("fan-out continued after first error: %+v", later.events)
+	}
+}
+
+func TestComposeObserverOnInterceptionReachesTelemetrySink(t *testing.T) {
+	rend := newRenderer(io.Discard, false, 4, nil, false)
+	if _, ok := agent.Observer(rend).(agent.InterceptionObserver); ok {
+		t.Fatal("renderer unexpectedly satisfies InterceptionObserver")
+	}
+	path := filepath.Join(t.TempDir(), "telemetry.jsonl")
+	started := time.Unix(0, 0).UTC()
+	sink, err := agenttrace.NewTelemetrySink(path, "run-fanout", started, func() time.Time { return started })
+	if err != nil {
+		t.Fatalf("NewTelemetrySink: %v", err)
+	}
+	obs := composeObserver(rend, sink)
+	ioObs, ok := obs.(agent.InterceptionObserver)
+	if !ok {
+		t.Fatal("composeObserver(rend, sink) must satisfy agent.InterceptionObserver")
+	}
+	if err := ioObs.OnInterception(context.Background(), agent.InterceptionEvent{
+		Step:    0,
+		Hook:    agent.HookInput,
+		Verdict: agent.VerdictTag,
+		Findings: []agent.Finding{{
+			Interceptor: "zero_width",
+			Rule:        "zero_width",
+			Verdict:     agent.VerdictTag,
+			Risk:        20,
+			Detail:      "SECRET-DETAIL-NEVER-RECORDED",
+			Target:      agent.TargetMessage,
+			ToolCallID:  "call-7",
+		}},
+		ToolCallID: "call-7",
+	}); err != nil {
+		t.Fatalf("OnInterception: %v", err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	const want = `{"schema_version":2,"run_id":"run-fanout","span_id":"run-fanout-interception-0-0","parent_id":"run-fanout-run","kind":"interception","step":0,"started_at":"1970-01-01T00:00:00Z","hook":"input","verdict":"tag","risk_contribution":20,"tool_call_id":"call-7","findings":[{"interceptor":"zero_width","rule":"zero_width","verdict":"tag","risk":20,"target":"message","tool_call_id":"call-7"}]}` + "\n"
+	if string(raw) != want {
+		t.Fatalf("telemetry =\n%s\nwant\n%s", raw, want)
+	}
+}
+
 func TestObserv_TraceAndTelemetryShareRunID(t *testing.T) {
 	base := t.TempDir()
 	root := t.TempDir()
