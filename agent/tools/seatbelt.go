@@ -107,6 +107,11 @@ type seatbeltPolicy struct {
 	// libraryPaths are canonical linked-library files (#923), rendered as
 	// read-only file literals; never exec, never a subpath.
 	libraryPaths []string
+	// workspaceReadOnly omits workspaceRoot from file-write* so only the
+	// private temp directory and /dev/null remain writable (#580). When true,
+	// git write-deny lists must be empty because workspace writes are already
+	// denied wholesale.
+	workspaceReadOnly bool
 }
 
 // seatbeltBroadRoot rejects allowance positions that would reach beyond the
@@ -233,14 +238,24 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 	// exposes hardware constants only — never kern.* process information.
 	b.WriteString("(allow sysctl-read (sysctl-name-prefix \"hw.\"))\n")
 
-	fmt.Fprintf(&b, "(allow file-write*\n  (subpath %s)\n  (subpath %s))\n", wsQ, tempQ)
+	if p.workspaceReadOnly && (len(p.gitDirs) > 0 || len(p.gitReadOnlyDirs) > 0 || len(p.gitIntermediates) > 0) {
+		return "", errors.New("tools: seatbelt read-only workspace policy cannot combine git write-deny lists")
+	}
+
+	if p.workspaceReadOnly {
+		fmt.Fprintf(&b, "(allow file-write*\n  (subpath %s))\n", tempQ)
+	} else {
+		fmt.Fprintf(&b, "(allow file-write*\n  (subpath %s)\n  (subpath %s))\n", wsQ, tempQ)
+	}
 	b.WriteString("(allow file-write-data (literal \"/dev/null\"))\n")
 
-	deny, err := seatbeltGitMetadataDeny(p.workspaceRoot, p.gitDirs, p.gitReadOnlyDirs, p.gitIntermediates)
-	if err != nil {
-		return "", err
+	if !p.workspaceReadOnly {
+		deny, err := seatbeltGitMetadataDeny(p.workspaceRoot, p.gitDirs, p.gitReadOnlyDirs, p.gitIntermediates)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(deny)
 	}
-	b.WriteString(deny)
 
 	if p.allowNetwork {
 		b.WriteString("(allow network*)\n")
