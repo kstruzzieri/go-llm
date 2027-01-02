@@ -203,7 +203,9 @@ func catalogNames(c toolCatalog) []string {
 
 // ConnectionView is the candidate connection as an operator reviews it,
 // computed live. Paths are local metadata shown only by explicit inspection;
-// argv, URL path and query are never included.
+// argv, URL path and query are never included. Sandbox is "" for HTTP,
+// "unconfined" for host stdio, or a single-line summary for native sandboxed
+// stdio (#580).
 type ConnectionView struct {
 	Fingerprint string
 	Kind        string
@@ -212,6 +214,7 @@ type ConnectionView struct {
 	Dir         string
 	Env         []string // source:NAME
 	Origin      string
+	Sandbox     string
 }
 
 // Inspection describes a fetched candidate and the prior pin. String includes
@@ -244,8 +247,12 @@ func (i *Inspection) String() string {
 	if c.Kind == "http" {
 		fmt.Fprintf(&b, "connection origin: %s\n", strconv.QuoteToGraphic(c.Origin))
 	} else {
-		fmt.Fprintf(&b, "connection launcher: %s\nconnection target: %s\nconnection dir: %s\nconnection env: %s\n",
-			strconv.QuoteToGraphic(c.Launcher), strconv.QuoteToGraphic(c.Target), strconv.QuoteToGraphic(c.Dir), strings.Join(c.Env, ", "))
+		sandbox := c.Sandbox
+		if sandbox == "" {
+			sandbox = "unconfined"
+		}
+		fmt.Fprintf(&b, "connection launcher: %s\nconnection target: %s\nconnection dir: %s\nconnection env: %s\nconnection sandbox: %s\n",
+			strconv.QuoteToGraphic(c.Launcher), strconv.QuoteToGraphic(c.Target), strconv.QuoteToGraphic(c.Dir), strings.Join(c.Env, ", "), sandbox)
 	}
 	for _, set := range []struct {
 		label   string
@@ -259,13 +266,17 @@ func (i *Inspection) String() string {
 }
 
 func inspection(s *PinStore, alias string, prior, candidate pinEntry, id connectionIdentity) *Inspection {
+	sandboxView := ""
+	if id.kind == "stdio" {
+		sandboxView = renderMCPSandboxView(id.sandbox)
+	}
 	result := &Inspection{
 		Alias:               alias,
 		PinPath:             filepath.Join(s.dir, pinKey(alias)+".json"),
 		PinnedDigest:        prior.digest(),
 		CandidateDigest:     candidate.digest(),
 		Diff:                diffCatalogs(prior.toolCatalog, candidate.toolCatalog),
-		CandidateConnection: ConnectionView{Fingerprint: candidate.conn.fingerprint, Kind: id.kind, Launcher: id.launcher, Target: id.target, Dir: id.dir, Env: id.env, Origin: id.origin},
+		CandidateConnection: ConnectionView{Fingerprint: candidate.conn.fingerprint, Kind: id.kind, Launcher: id.launcher, Target: id.target, Dir: id.dir, Env: id.env, Origin: id.origin, Sandbox: sandboxView},
 		pinned:              prior.toolCatalog,
 		candidate:           candidate.toolCatalog,
 	}
@@ -377,7 +388,7 @@ func inspectOrApprove(ctx context.Context, impl Implementation, server Server, p
 	if err != nil {
 		return nil, admissionFailure(server.Alias, "pin_unavailable", err)
 	}
-	session, _, candidate, _, err := discover(ctx, impl, prepared)
+	ms, _, candidate, _, err := discover(ctx, impl, prepared)
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +396,7 @@ func inspectOrApprove(ctx context.Context, impl Implementation, server Server, p
 	// uncommitted approval to the operator after we have changed the pin. A
 	// refused redirect on the session DELETE is not a failure: the client side
 	// is closed, nothing reached the Location, and Connect admits such a server.
-	if err = session.Close(); err != nil && !errors.Is(err, errRedirectRefused) {
+	if err = ms.Close(); err != nil && !errors.Is(err, errRedirectRefused) {
 		return nil, admissionFailure(server.Alias, "unavailable", err)
 	}
 	if err = ctx.Err(); err != nil {

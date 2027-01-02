@@ -235,7 +235,7 @@ func (s *PinStore) publish(ctx context.Context, root *os.Root, name, alias strin
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	err = enc.Encode(pinRecord{Version: pinRecordVersion, Workspace: s.workspace, Alias: alias, Digest: e.digest(), Tools: e.canonicalBytes(), Connection: e.conn.record()})
+	err = enc.Encode(pinRecord{Version: e.conn.recordVersion(), Workspace: s.workspace, Alias: alias, Digest: e.digest(), Tools: e.canonicalBytes(), Connection: e.conn.record()})
 	if err != nil {
 		return err
 	}

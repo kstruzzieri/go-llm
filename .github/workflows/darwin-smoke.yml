@@ -232,6 +232,43 @@ jobs:
           GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
         run: go test -race -count=1 -run '^(TestSeatbelt|TestSBPL|TestProbeSeatbelt|TestScratchSeatbelt|TestNewExecBackendSeatbelt|TestNativeBackend)' ./agent/tools ./golem
 
+      # Read-only native stdio launcher and sandboxed MCP transport (#580)
+      # against uninstrumented CGO_ENABLED=0 fixtures: both non-race and race
+      # passes must execute every top-level behavioral test without skips.
+      - name: Native stdio and MCP sandbox (non-race)
+        if: steps.scope.outputs.tier == 'full' && steps.scope.outputs.draft != 'true'
+        shell: bash
+        env:
+          GO_LLM_REQUIRE_SEATBELT: "1"
+        run: |
+          set -o pipefail; go test -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee "$RUNNER_TEMP/native-mcp-darwin-nonrace.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/native-mcp-darwin-nonrace.txt"; then
+            echo "::error::native stdio/MCP sandbox tests skipped: a skip is not confinement evidence"
+            exit 1
+          fi
+          passed=$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' "$RUNNER_TEMP/native-mcp-darwin-nonrace.txt" || true)
+          if [ "$passed" -ne 8 ]; then
+            echo "::error::expected 8 passing top-level native stdio/MCP sandbox tests, saw $passed"
+            exit 1
+          fi
+
+      - name: Native stdio and MCP sandbox (race)
+        if: steps.scope.outputs.tier == 'full' && steps.scope.outputs.draft != 'true'
+        shell: bash
+        env:
+          GO_LLM_REQUIRE_SEATBELT: "1"
+        run: |
+          set -o pipefail; go test -race -count=1 -v -run '^(TestStdioLauncher(Behavioral|Linux|Darwin)|TestNativeSandboxMCPBehavioral)' ./agent/tools ./mcpclient | tee "$RUNNER_TEMP/native-mcp-darwin-race.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/native-mcp-darwin-race.txt"; then
+            echo "::error::native stdio/MCP sandbox race tests skipped: a skip is not confinement evidence"
+            exit 1
+          fi
+          passed=$(grep -cE -- '^--- PASS: Test(StdioLauncher|NativeSandboxMCP)' "$RUNNER_TEMP/native-mcp-darwin-race.txt" || true)
+          if [ "$passed" -ne 8 ]; then
+            echo "::error::expected 8 passing top-level native stdio/MCP sandbox race tests, saw $passed"
+            exit 1
+          fi
+
       # Declared toolchain roots (#722) end to end: go build and go test with
       # an offline module cache, python3, git and VCS stamping through Golem
       # turns, and a denial with the active selection link's metadata grant

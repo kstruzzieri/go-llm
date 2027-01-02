@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
@@ -20,6 +22,7 @@ type connectionIdentity struct {
 	env                   []string // source:NAME, sorted
 	launcher, target, dir string
 	argv                  []string
+	sandbox               *agenttools.SandboxConfig // non-nil for v3 sandboxed stdio
 	// http
 	origin   string // canonical scheme://host[:port]
 	endpoint string // canonical path plus optional query
@@ -27,7 +30,9 @@ type connectionIdentity struct {
 
 const (
 	connectionFormat      = 1
+	connectionFormatV2    = 2
 	connectionDomain      = "go-llm/mcp-connection/v1"
+	connectionDomainV2    = "go-llm/mcp-connection/v2"
 	connectionFieldDomain = "go-llm/mcp-connection-field/v1/"
 	connectionKeyFile     = "connection-hmac.pem"
 )
@@ -37,18 +42,78 @@ var (
 	hexTagRE      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// connectionFieldNames lists each kind's digest-bearing fields in label order.
+// connectionFieldNames lists each v2 kind's digest-bearing fields in label order.
 var connectionFieldNames = map[string][]string{
 	"stdio": {"launcher", "target", "dir", "env", "env_baseline", "argv"},
 	"http":  {"origin", "endpoint"},
 }
 
-func (c connectionIdentity) fieldValues() map[string]any {
-	if c.kind == "http" {
-		return map[string]any{"origin": c.origin, "endpoint": c.endpoint}
+// stdioV3FieldNames lists v3 sandboxed stdio fields in label order. The first
+// six share connectionFieldDomain with v2 host stdio so host<->sandbox
+// transitions report connection_changed (sandbox).
+var stdioV3FieldNames = []string{"launcher", "target", "dir", "env", "env_baseline", "argv", "sandbox"}
+
+type sandboxEnvIdentity struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type sandboxIdentity struct {
+	AllowNetwork       bool                 `json:"allow_network"`
+	CPULimit           string               `json:"cpu_limit"`
+	DeveloperDirectory string               `json:"developer_directory"`
+	DropCaps           []string             `json:"drop_caps"`
+	Env                []sandboxEnvIdentity `json:"env"`
+	MemoryCapMB        int                  `json:"memory_cap_mb"`
+	ReadOnlyRoots      []string             `json:"read_only_roots"`
+	Runtime            string               `json:"runtime"`
+	TempEnv            []string             `json:"temp_env"`
+	WorkspaceWritable  bool                 `json:"workspace_writable"`
+}
+
+func buildSandboxIdentity(cfg agenttools.SandboxConfig) (sandboxIdentity, error) {
+	norm, err := canonicalizeSandboxConfig(cfg)
+	if err != nil {
+		return sandboxIdentity{}, err
 	}
-	return map[string]any{"launcher": c.launcher, "target": c.target, "dir": c.dir,
-		"env": nonNilStrings(c.env), "env_baseline": c.envBaseline, "argv": nonNilStrings(c.argv)}
+	env := make([]sandboxEnvIdentity, len(norm.Env))
+	for i, e := range norm.Env {
+		env[i] = sandboxEnvIdentity{Name: e.Name, Value: e.Value}
+	}
+	return sandboxIdentity{
+		AllowNetwork:       norm.AllowNetwork,
+		CPULimit:           strconv.FormatFloat(norm.CPULimit, 'g', -1, 64),
+		DeveloperDirectory: norm.DeveloperDirectory,
+		DropCaps:           nonNilStrings(norm.DropCaps),
+		Env:                env,
+		MemoryCapMB:        norm.MemoryCapMB,
+		ReadOnlyRoots:      nonNilStrings(norm.ReadOnlyRoots),
+		Runtime:            string(norm.Runtime),
+		TempEnv:            nonNilStrings(norm.TempEnv),
+		WorkspaceWritable:  false,
+	}, nil
+}
+
+func (c connectionIdentity) fieldValues() (map[string]any, error) {
+	if c.kind == "http" {
+		return map[string]any{"origin": c.origin, "endpoint": c.endpoint}, nil
+	}
+	vals := map[string]any{
+		"launcher":     c.launcher,
+		"target":       c.target,
+		"dir":          c.dir,
+		"env":          nonNilStrings(c.env),
+		"env_baseline": c.envBaseline,
+		"argv":         nonNilStrings(c.argv),
+	}
+	if c.sandbox != nil {
+		sb, err := buildSandboxIdentity(*c.sandbox)
+		if err != nil {
+			return nil, err
+		}
+		vals["sandbox"] = sb
+	}
+	return vals, nil
 }
 
 // nonNilStrings makes nil and empty lists encode identically, as [].
@@ -69,10 +134,22 @@ type connectionPin struct {
 }
 
 // digestConnection fingerprints c, overall and per field, with the store's
-// per-user key (spec §5.6).
+// per-user key (spec §5.6). Unsandboxed stdio and HTTP emit v2 connection pins
+// (unchanged domain and payload); sandboxed stdio emits v3 connection pins
+// binding the canonical "sandbox" field while preserving the six shared stdio
+// field-tag domains.
 func (s *PinStore) digestConnection(ctx context.Context, c connectionIdentity) (*connectionPin, error) {
-	values := c.fieldValues()
-	whole := map[string]any{"format": connectionFormat, "workspace": c.workspace, "alias": c.alias, "kind": c.kind}
+	values, err := c.fieldValues()
+	if err != nil {
+		return nil, err
+	}
+	format := connectionFormat
+	domain := connectionDomain
+	if c.kind == "stdio" && c.sandbox != nil {
+		format = connectionFormatV2
+		domain = connectionDomainV2
+	}
+	whole := map[string]any{"format": format, "workspace": c.workspace, "alias": c.alias, "kind": c.kind}
 	for name, v := range values {
 		whole[name] = v
 	}
@@ -83,7 +160,7 @@ func (s *PinStore) digestConnection(ctx context.Context, c connectionIdentity) (
 		}
 		return s.connKey.Sign(ctx, domain, payload)
 	}
-	sig, err := sign(connectionDomain, whole)
+	sig, err := sign(domain, whole)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +193,11 @@ func compareConnectionPins(pinned, candidate *connectionPin) []string {
 	if equalTag(pinned.fingerprint, candidate.fingerprint) {
 		return nil
 	}
-	for _, name := range connectionFieldNames[candidate.kind] {
+	fieldNames := connectionFieldNames[candidate.kind]
+	if candidate.kind == "stdio" {
+		fieldNames = stdioV3FieldNames
+	}
+	for _, name := range fieldNames {
 		if !equalTag(pinned.fields[name], candidate.fields[name]) {
 			labels = append(labels, name)
 		}

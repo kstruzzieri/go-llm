@@ -49,9 +49,15 @@ func (e *connectionChangedError) Error() string {
 	return "mcpclient: connection identity differs from trusted pin"
 }
 
-// pinRecordVersion is the record format this binary writes. Version 1
-// (catalogFormatVersion) records are read as "connection absent".
-const pinRecordVersion = 2
+// pinRecordVersion is the record format written for HTTP and unconfined host
+// stdio connections. Sandboxed stdio connections write pinRecordVersionV3 (#580)
+// so v2 fixtures remain byte-compatible while v3 records fail closed on older
+// binaries lacking native MCP confinement. Version 1 (catalogFormatVersion)
+// records are read as "connection absent".
+const (
+	pinRecordVersion   = 2
+	pinRecordVersionV3 = 3
+)
 
 // pinEntry is everything one pin record binds: the complete catalog and the
 // connection digests. conn is nil only for a version 1 record read from disk.
@@ -67,6 +73,15 @@ type connectionRecord struct {
 	Fields      map[string]string `json:"fields"`
 }
 
+func (p *connectionPin) recordVersion() int {
+	if p != nil && p.kind == "stdio" {
+		if _, ok := p.fields["sandbox"]; ok {
+			return pinRecordVersionV3
+		}
+	}
+	return pinRecordVersion
+}
+
 func (p *connectionPin) record() *connectionRecord {
 	fields := make(map[string]string, len(p.fields))
 	for k, v := range p.fields {
@@ -75,11 +90,26 @@ func (p *connectionPin) record() *connectionRecord {
 	return &connectionRecord{Fingerprint: p.fingerprint, KeyID: p.keyID, Kind: p.kind, Fields: fields}
 }
 
-func decodeConnection(r *connectionRecord) (*connectionPin, error) {
+func connectionFieldNamesForVersion(kind string, version int) ([]string, bool) {
+	switch version {
+	case pinRecordVersion:
+		names, ok := connectionFieldNames[kind]
+		return names, ok
+	case pinRecordVersionV3:
+		if kind == "stdio" {
+			return stdioV3FieldNames, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func decodeConnection(r *connectionRecord, version int) (*connectionPin, error) {
 	if r == nil {
 		return nil, errors.New("pin record lacks a connection")
 	}
-	names, ok := connectionFieldNames[r.Kind]
+	names, ok := connectionFieldNamesForVersion(r.Kind, version)
 	if !ok || !fingerprintRE.MatchString(r.Fingerprint) || !hexTagRE.MatchString(r.KeyID) || len(r.Fields) != len(names) {
 		return nil, errors.New("invalid pin connection")
 	}
@@ -112,7 +142,7 @@ func validatePinEntry(alias string, e pinEntry) error {
 	}
 	// Publish only what the reader accepts: a record it rejects would make the
 	// alias unreadable, and Approve could not replace it.
-	if _, err := decodeConnection(e.conn.record()); err != nil {
+	if _, err := decodeConnection(e.conn.record(), e.conn.recordVersion()); err != nil {
 		return err
 	}
 	return validatePinCatalog(alias, e.toolCatalog)
@@ -384,7 +414,7 @@ func decodePin(raw []byte, workspace, alias string) (pinEntry, error) {
 	keys := []string{"version", "workspace", "alias", "digest", "tools"}
 	switch version {
 	case catalogFormatVersion:
-	case pinRecordVersion:
+	case pinRecordVersion, pinRecordVersionV3:
 		keys = append(keys, "connection")
 	default:
 		return pinEntry{}, errors.New("unsupported pin record version")
@@ -397,7 +427,7 @@ func decodePin(raw []byte, workspace, alias string) (pinEntry, error) {
 			return pinEntry{}, fmt.Errorf("missing pin record field %s", key)
 		}
 	}
-	if version == pinRecordVersion {
+	if version == pinRecordVersion || version == pinRecordVersionV3 {
 		// Struct decoding matches keys case-insensitively, so the nested
 		// object's exact key set is checked here, as the top level's is above.
 		var conn map[string]json.RawMessage
@@ -436,8 +466,8 @@ func decodePin(raw []byte, workspace, alias string) (pinEntry, error) {
 		return pinEntry{}, err
 	}
 	entry := pinEntry{toolCatalog: c}
-	if version == pinRecordVersion {
-		if entry.conn, err = decodeConnection(record.Connection); err != nil {
+	if version == pinRecordVersion || version == pinRecordVersionV3 {
+		if entry.conn, err = decodeConnection(record.Connection, version); err != nil {
 			return pinEntry{}, err
 		}
 	}
