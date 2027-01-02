@@ -98,9 +98,51 @@ func listAllTools(ctx context.Context, l lister, alias string) ([]*gomcp.Tool, [
 	return reject(errors.New("tools/list exceeded page limit"))
 }
 
+// managedSession pairs a live SDK client session with any owned native stdio
+// process controller so shutdown terminates and reaps the subprocess even when
+// in-flight JSON-RPC calls or blocked pipe writes would keep ClientSession.Close
+// waiting on idle state.
+type managedSession struct {
+	*gomcp.ClientSession
+	conn   gomcp.Connection
+	native *nativeStdioConn
+}
+
+func (s *managedSession) Close() error {
+	if s == nil {
+		return nil
+	}
+	if s.native == nil {
+		if s.ClientSession == nil {
+			return nil
+		}
+		return s.ClientSession.Close()
+	}
+	// Close the underlying native stdio process and transport first so blocked
+	// pipe writes/reads unblock immediately and jsonrpc2 retires any active
+	// outgoing calls before ClientSession.Close waits for idle completion.
+	procErr := s.native.close()
+	var connErr error
+	if s.conn != nil {
+		connErr = s.conn.Close()
+		if connErr == procErr {
+			connErr = nil
+		}
+	}
+	var sessErr error
+	if s.ClientSession != nil {
+		sessErr = s.ClientSession.Close()
+		if sessErr == procErr || sessErr == connErr {
+			sessErr = nil
+		}
+	}
+	return errors.Join(procErr, connErr, sessErr)
+}
+
 // Manager holds live client sessions and the tools adapted from them.
 type Manager struct {
 	sessions []*gomcp.ClientSession
+	closers  []func() error
 	tools    []agent.Tool
 }
 
@@ -118,9 +160,17 @@ func (m *Manager) Tools() []agent.Tool {
 // reachable through errors.Is and errors.As.
 func (m *Manager) Close() error {
 	var errs []error
-	for _, s := range m.sessions {
-		if err := s.Close(); err != nil {
-			errs = append(errs, err)
+	if len(m.closers) == len(m.sessions) {
+		for _, closeFn := range m.closers {
+			if err := closeFn(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else {
+		for _, s := range m.sessions {
+			if err := s.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -215,7 +265,8 @@ func connectWithHooks(ctx context.Context, impl Implementation, servers []Server
 			warnings = append(warnings, failure)
 			continue
 		}
-		m.sessions = append(m.sessions, r.session)
+		m.sessions = append(m.sessions, r.session.ClientSession)
+		m.closers = append(m.closers, r.session.Close)
 		m.tools = append(m.tools, r.tools...)
 	}
 	return m, warnings, nil
@@ -223,12 +274,12 @@ func connectWithHooks(ctx context.Context, impl Implementation, servers []Server
 
 // connectResult is one server's dial outcome, slotted by config index.
 type connectResult struct {
-	session *gomcp.ClientSession
+	session *managedSession
 	tools   []agent.Tool
 	warns   []error
 }
 
-func connectOne(ctx context.Context, impl Implementation, s Server, opts ConnectOptions, le launchEnv, h *connectHooks) (*gomcp.ClientSession, []agent.Tool, []error) {
+func connectOne(ctx context.Context, impl Implementation, s Server, opts ConnectOptions, le launchEnv, h *connectHooks) (*managedSession, []agent.Tool, []error) {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	prepared, err := prepare(s, opts.Pins.workspace, le)
@@ -253,7 +304,7 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 	if h != nil && h.preflighted != nil {
 		h.preflighted(s.Alias)
 	}
-	session, remote, catalog, notices, err := discover(ctx, impl, prepared)
+	ms, remote, catalog, notices, err := discover(ctx, impl, prepared)
 	if err != nil {
 		return nil, nil, []error{err}
 	}
@@ -267,7 +318,7 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 		notices = append(notices, &FirstPinNotice{Alias: s.Alias, Digest: catalog.digest(), Tools: catalogNames(catalog)})
 	}
 	if err != nil {
-		closeErr := session.Close()
+		closeErr := ms.Close()
 		// Classify the refusal alone; a close error (even context.Canceled)
 		// stays in the chain but must not rename the reason.
 		failure := admissionFailure(s.Alias, "pin_unavailable", err)
@@ -289,11 +340,11 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 		if len(missing) > 0 {
 			// A cleanup error stays the cause; it never replaces the reason
 			// (admissionFailure would reclassify a canceled close).
-			failure := &AdmissionError{Alias: s.Alias, Reason: "selection_missing", Names: missing, cause: session.Close()}
+			failure := &AdmissionError{Alias: s.Alias, Reason: "selection_missing", Names: missing, cause: ms.Close()}
 			return nil, nil, append(notices, failure)
 		}
 	}
-	return session, adapters(session, s.Alias, remote, catalog), notices
+	return ms, adaptersWithSandbox(ms.ClientSession, s.Alias, remote, catalog, prepared.sandbox), notices
 }
 
 // preflightConnection decides before launch whether a server may be contacted:
@@ -317,18 +368,40 @@ func preflightConnection(current pinEntry, rev pinRevision, candidate *connectio
 // one the SDK already closed returns that close's error and waits no longer.
 type ownedTransport struct {
 	gomcp.Transport
-	conn gomcp.Connection
+	conn   gomcp.Connection
+	native *nativeStdioConn
 }
 
 func (t *ownedTransport) Connect(ctx context.Context) (gomcp.Connection, error) {
+	if nt, ok := t.Transport.(*nativeStdioTransport); ok {
+		res, err := nt.connectOwned(ctx)
+		t.conn = res.conn
+		t.native = res.ctrl
+		return res.conn, err
+	}
 	conn, err := t.Transport.Connect(ctx)
 	t.conn = conn
 	return conn, err
 }
 
+func (t *ownedTransport) closeTransport() error {
+	var procErr error
+	if t.native != nil {
+		procErr = t.native.close()
+	}
+	var connErr error
+	if t.conn != nil {
+		connErr = t.conn.Close()
+		if connErr == procErr {
+			connErr = nil
+		}
+	}
+	return errors.Join(procErr, connErr)
+}
+
 // discover owns the candidate session until a complete catalog is returned.
 // The caller closes successful candidates or transfers ownership to Manager.
-func discover(ctx context.Context, impl Implementation, p preparedServer) (*gomcp.ClientSession, []*gomcp.Tool, toolCatalog, []error, error) {
+func discover(ctx context.Context, impl Implementation, p preparedServer) (*managedSession, []*gomcp.Tool, toolCatalog, []error, error) {
 	fail := func(reason string, cause error) *AdmissionError {
 		failure := admissionFailure(p.alias, reason, cause)
 		if refused := p.refusal(); refused != "" {
@@ -341,30 +414,48 @@ func discover(ctx context.Context, impl Implementation, p preparedServer) (*gomc
 	owned := &ownedTransport{Transport: p.transport}
 	session, err := client.Connect(ctx, owned, nil)
 	if err != nil {
-		failure := fail("unavailable", err)
-		if owned.conn != nil {
+		cause := err
+		if owned.native != nil && owned.native.wasSetupCanceled() && ctx.Err() != nil {
+			cause = errors.Join(ctx.Err(), err)
+		}
+		failure := fail("unavailable", cause)
+		if owned.conn != nil || owned.native != nil {
 			// The close error stays in the chain; it must not rename the reason.
-			failure.cause = errors.Join(err, owned.conn.Close())
+			failure.cause = errors.Join(cause, owned.closeTransport())
 		}
 		return nil, nil, toolCatalog{}, nil, failure
 	}
+	ms := &managedSession{ClientSession: session, conn: owned.conn, native: owned.native}
 	remote, failures := listAllTools(ctx, session, p.alias)
 	var catalog toolCatalog
 	var notices []error
 	if len(failures) > 0 {
 		err = failures[0]
+		if ms.native != nil && ms.native.wasSetupCanceled() && ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
 	} else {
 		catalog, notices, err = validateCatalog(p.alias, remote)
+	}
+	if err == nil && ms.native != nil {
+		ms.native.admitSetup()
+		if ms.native.isClosed() {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			} else {
+				err = errors.New("mcpclient: sandboxed transport closed during setup")
+			}
+		}
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		failure := fail("invalid_catalog", err)
-		failure.cause = errors.Join(err, session.Close()) // as in connectOne
+		failure.cause = errors.Join(err, ms.Close()) // as in connectOne
 		return nil, nil, toolCatalog{}, nil, failure
 	}
-	return session, remote, catalog, notices, nil
+	return ms, remote, catalog, notices, nil
 }
 
 func validateCatalog(alias string, remote []*gomcp.Tool) (toolCatalog, []error, error) {
@@ -404,6 +495,10 @@ func validateCatalog(alias string, remote []*gomcp.Tool) (toolCatalog, []error, 
 }
 
 func adapters(caller toolCaller, alias string, remote []*gomcp.Tool, catalog toolCatalog) []agent.Tool {
+	return adaptersWithSandbox(caller, alias, remote, catalog, nil)
+}
+
+func adaptersWithSandbox(caller toolCaller, alias string, remote []*gomcp.Tool, catalog toolCatalog, sb *adapterSandboxBinding) []agent.Tool {
 	entries := make(map[string]catalogEntry, len(catalog.entries))
 	for _, entry := range catalog.entries {
 		entries[entry.Name] = entry
@@ -412,7 +507,7 @@ func adapters(caller toolCaller, alias string, remote []*gomcp.Tool, catalog too
 	for _, rt := range remote {
 		name, _ := composeName(alias, rt.Name)
 		entry := entries[name]
-		out = append(out, &toolAdapter{caller: caller, remoteName: rt.Name, prefixedName: name, description: entry.Description, schema: entry.InputSchema, timeout: defaultToolTimeout, outputCap: defaultToolOutputCap})
+		out = append(out, &toolAdapter{caller: caller, remoteName: rt.Name, prefixedName: name, description: entry.Description, schema: entry.InputSchema, timeout: defaultToolTimeout, outputCap: defaultToolOutputCap, sandbox: sb})
 	}
 	return out
 }

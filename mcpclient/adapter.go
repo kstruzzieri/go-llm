@@ -34,6 +34,7 @@ type toolAdapter struct {
 	schema       json.RawMessage
 	timeout      time.Duration
 	outputCap    int
+	sandbox      *adapterSandboxBinding // non-nil only for sandboxed stdio adapters
 }
 
 var _ agent.Tool = (*toolAdapter)(nil)

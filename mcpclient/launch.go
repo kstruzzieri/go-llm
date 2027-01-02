@@ -8,19 +8,28 @@ import (
 	"strings"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 )
 
 // launchEnv carries the process facts preparation reads. Production uses
 // hostLaunchEnv; tests inject their own through connectHooks.
 type launchEnv struct {
-	lookup   func(string) (string, bool)
-	lookPath func(string) (string, error)
-	getwd    func() (string, error)
-	policy   envPolicy
+	lookup      func(string) (string, bool)
+	lookPath    func(string) (string, error)
+	getwd       func() (string, error)
+	policy      envPolicy
+	newLauncher func(agenttools.SandboxConfig, string) (*agenttools.StdioProcessLauncher, error)
 }
 
 func hostLaunchEnv() launchEnv {
-	return launchEnv{lookup: os.LookupEnv, lookPath: exec.LookPath, getwd: os.Getwd, policy: hostEnvPolicy()}
+	return launchEnv{
+		lookup:      os.LookupEnv,
+		lookPath:    exec.LookPath,
+		getwd:       os.Getwd,
+		policy:      hostEnvPolicy(),
+		newLauncher: agenttools.NewStdioProcessLauncher,
+	}
 }
 
 // preparedServer is one server's frozen policy: the transport that will be
@@ -30,7 +39,8 @@ type preparedServer struct {
 	alias     string
 	identity  connectionIdentity
 	transport gomcp.Transport
-	refusals  *httpRefusals // HTTP only
+	refusals  *httpRefusals          // HTTP only
+	sandbox   *adapterSandboxBinding // non-nil only for real sandboxed stdio launches
 }
 
 // refusal names an HTTP policy refusal observed on this transport, if any.
@@ -68,13 +78,39 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 	p.identity.argv = argv
 	if s.tr != nil {
 		// Test-only transport: identity fields are taken verbatim and nothing
-		// is resolved or launched from the filesystem.
+		// is resolved or launched from the filesystem. Adapter sandbox
+		// provenance is deliberately left nil because no sandboxed subprocess
+		// was launched.
+		if s.sandbox != nil {
+			norm, err := canonicalizeSandboxConfig(*s.sandbox)
+			if err != nil {
+				return preparedServer{}, admissionFailure(s.Alias, "sandbox_unavailable", err)
+			}
+			p.identity.sandbox = &norm
+		}
 		if len(argv) > 0 {
 			p.identity.launcher, p.identity.target = argv[0], argv[0]
 		}
 		p.identity.dir = s.dir
 		p.transport = s.tr
 		return p, nil
+	}
+	var sbLauncher *agenttools.StdioProcessLauncher
+	if s.sandbox != nil {
+		// Fail closed wrapping ErrSandboxPolicy before touching the server
+		// executable or environment when the requested sandbox is invalid,
+		// unsupported on this OS, unavailable, or cannot bound the workspace.
+		newLauncher := le.newLauncher
+		if newLauncher == nil {
+			newLauncher = agenttools.NewStdioProcessLauncher
+		}
+		var sbErr error
+		sbLauncher, sbErr = newLauncher(*s.sandbox, p.identity.workspace)
+		if sbErr != nil {
+			return preparedServer{}, admissionFailure(s.Alias, "sandbox_unavailable", sbErr)
+		}
+		norm := sbLauncher.Config()
+		p.identity.sandbox = &norm
 	}
 	invalid := func(detail, repair string, cause error) (preparedServer, error) {
 		return preparedServer{}, launchInvalid(s.Alias, detail, repair, cause)
@@ -107,6 +143,17 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 	if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
 		return invalid(notDir, repairDir, statErr)
 	}
+	if sbLauncher != nil {
+		canonDir, canonErr := agenttools.CanonicalWorkspaceRoot(dir)
+		if canonErr != nil {
+			return invalid(notDir, repairDir, canonErr)
+		}
+		dir = canonDir
+		wsRoot := sbLauncher.WorkspaceRoot()
+		if dir != wsRoot && !strings.HasPrefix(dir, wsRoot+string(filepath.Separator)) {
+			return invalid("mcpclient: sandboxed working directory must be inside the workspace", "set the server working directory inside the workspace root", nil)
+		}
+	}
 	// Validation rejects an empty command; an unvalidated one reaches
 	// resolveLauncher's empty-executable refusal instead of panicking here.
 	var argv0 string
@@ -120,6 +167,36 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 	target, err := filepath.EvalSymlinks(launcher)
 	if err != nil {
 		return invalid("mcpclient: executable symlink target cannot be resolved", "point the server command at an existing executable", err)
+	}
+	if sbLauncher != nil {
+		launcher = filepath.Clean(launcher)
+		exeInfo, statErr := os.Stat(target)
+		if statErr != nil || !exeInfo.Mode().IsRegular() {
+			return invalid("mcpclient: executable target cannot be inspected or is not a regular file", "point the server command at an existing regular executable", statErr)
+		}
+		env, unset := buildSandboxedServerEnv(le.policy, s.env, le.lookup)
+		if len(unset) > 0 {
+			failure := admissionFailure(s.Alias, "env_unset", nil)
+			failure.Names = unset
+			return preparedServer{}, failure
+		}
+		p.identity.launcher, p.identity.target, p.identity.dir = launcher, target, dir
+		p.sandbox = newAdapterSandboxBinding(sbLauncher.WorkspaceRoot(), sbLauncher.Config(), false)
+		p.transport = &nativeStdioTransport{
+			launcher: sbLauncher,
+			spec: agenttools.StdioProcessSpec{
+				Path:          launcher,
+				Argv:          argv,
+				Dir:           dir,
+				WorkspaceRoot: sbLauncher.WorkspaceRoot(),
+				Env:           env,
+				ExeIdentity:   exeInfo,
+				StderrLimit:   nativeStderrLimit,
+			},
+			terminateDuration: s.terminateDuration,
+			onStart:           s.onNativeStart,
+		}
+		return p, nil
 	}
 	env, unset := buildServerEnv(le.policy, s.env, le.lookup)
 	if len(unset) > 0 {

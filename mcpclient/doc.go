@@ -44,15 +44,22 @@
 // (connection-hmac.pem beside the pin directories, created by NewPinStore when
 // missing; an unreadable, insecure or corrupt key fails NewPinStore and is
 // never replaced). Version 2 pin records store the fingerprint and per-field
-// keyed digests beside the catalog. Connect checks the connection before
-// anything is launched or contacted: a difference is connection_changed with
-// fixed field labels, and a version 1 record is connection_missing in every
-// mode until Approve. A recreated key reports every pin as connection_changed
-// (key). Fingerprints, argv, URL paths and queries, and environment values
-// never appear in AdmissionError text. Tool-call transport failures reach the
-// model only as fixed texts or the server's own JSON-RPC error message, and
-// Manager.Close reports a fixed text with causes available through errors.Is
-// and errors.As.
+// keyed digests beside the catalog for HTTP and unconfined host stdio servers.
+// Server.WithSandbox confines a stdio server under a native sandbox backend
+// (Seatbelt on macOS, Bubblewrap on Linux) with read-only workspace access and
+// backend-owned private temporary storage, failing closed with
+// sandbox_unavailable (wrapping agent/tools.ErrSandboxPolicy) when unavailable,
+// invalid or unsupported; sandboxed stdio servers publish version 3 pin records
+// binding the canonical sandbox policy, and IsSandboxedTool verifies concrete
+// read-only sandboxed adapter provenance for runtime admission. Connect checks
+// the connection before anything is launched or contacted: a difference is
+// connection_changed with fixed field labels, and a version 1 record is
+// connection_missing in every mode until Approve. A recreated key reports every
+// pin as connection_changed (key). Fingerprints, argv, URL paths and queries,
+// and environment values never appear in AdmissionError text. Tool-call
+// transport failures reach the model only as fixed texts or the server's own
+// JSON-RPC error message, and Manager.Close reports a fixed text with causes
+// available through errors.Is and errors.As.
 //
 // Inspect writes no pin record, launches or contacts the candidate (an explicit
 // operator action), and renders quoted definitions with the candidate
@@ -80,8 +87,9 @@
 // when wholly quoted); a PATH with none is omitted, leaving each program its
 // own default search path. PATH values are not identity: a wrapper (env, npx,
 // uvx, sh -c) or a script's #! interpreter binds only the launcher, not what it
-// later finds through those entries. Stdio servers keep the host user's
-// filesystem and network authority. A backup holding both the key and the pins
+// later finds through those entries. Without Server.WithSandbox, stdio servers
+// keep the host user's filesystem and network authority (ConnectionView.Sandbox
+// reports "unconfined"). A backup holding both the key and the pins
 // allows offline guessing of low-entropy argv or query secrets. New workspaces
 // and aliases have fresh trust namespaces. Live catalog-change notifications
 // are not handled. Foreign-result provenance and observation fencing remain
